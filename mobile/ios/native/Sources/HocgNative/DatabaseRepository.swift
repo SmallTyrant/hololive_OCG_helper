@@ -63,6 +63,7 @@ final class DatabaseRepository {
 
         do {
             needsUpdate = try withSQLite(path: dbPath, readOnly: true) { db in
+                try validateAppSchema(db: db)
                 guard try tableExists(db: db, table: "prints") else {
                     return true
                 }
@@ -71,10 +72,9 @@ final class DatabaseRepository {
                 guard columns.isSuperset(of: required) else {
                     return true
                 }
-                // prints 테이블 행 유무는 체크하지 않음.
-                // 행이 없어도 파일과 스키마가 정상이면 "DB 없음" 판정하지 않는다.
-                // (prints가 비어있는 상태를 "DB 없음"으로 오탐하는 버그 수정)
-                return false
+                let stmt = try sqlitePrepare(db: db, sql: "SELECT 1 FROM prints LIMIT 1")
+                defer { sqlite3_finalize(stmt) }
+                return sqlite3_step(stmt) != SQLITE_ROW
             }
         } catch {
             needsUpdate = true
@@ -88,7 +88,7 @@ final class DatabaseRepository {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return [] }
 
-        let like = "%\(q)%"
+        let like = "%\(escapeLike(q))%"
         let terms = buildSearchTerms(q)
         let normalizedTerms = unique(terms.map(normalizeTerm).filter { !$0.isEmpty })
 
@@ -98,7 +98,7 @@ final class DatabaseRepository {
                 let joins = try buildTagJoinSql(db: db, fingerprint: sessionFingerprint)
                 if let joins {
                     var params: [SQLiteBindValue] = [
-                        .text(like), .text(like), .text(like), .text(like), .text(like), .text(like),
+                        .text(like), .text(like), .text(like), .text(like), .text(like), .text(like), .text(like),
                     ]
 
                     var sql = """
@@ -109,19 +109,22 @@ final class DatabaseRepository {
                         COALESCE(ko.name,'') AS name_ko
                     FROM prints p
                     LEFT JOIN card_texts_ko ko ON ko.print_id = p.print_id
+                    LEFT JOIN card_texts_ja ja ON ja.print_id = p.print_id
                     \(joins)
                     WHERE
-                        UPPER(p.card_number) LIKE UPPER(?)
-                        OR COALESCE(p.name_ja,'') LIKE ?
-                        OR COALESCE(ko.name,'') LIKE ?
-                        OR COALESCE(ko.effect_text,'') LIKE ?
-                        OR (t.tag IS NOT NULL AND (t.tag LIKE ? OR COALESCE(t.normalized,'') LIKE ?))
+                        UPPER(p.card_number) LIKE UPPER(?) ESCAPE '\\'
+                        OR COALESCE(p.name_ja,'') LIKE ? ESCAPE '\\'
+                        OR COALESCE(ko.name,'') LIKE ? ESCAPE '\\'
+                        OR COALESCE(ko.effect_text,'') LIKE ? ESCAPE '\\'
+                        OR COALESCE(ja.effect_text,'') LIKE ? ESCAPE '\\'
+                        OR (t.tag IS NOT NULL AND (t.tag LIKE ? ESCAPE '\\' OR COALESCE(t.normalized,'') LIKE ? ESCAPE '\\'))
                     """
 
                     for term in terms {
-                        sql += " OR t.tag LIKE ? OR COALESCE(t.normalized,'') LIKE ?"
-                        params.append(.text("%\(term)%"))
-                        params.append(.text("%\(term)%"))
+                        let escaped = "%\(escapeLike(term))%"
+                        sql += " OR t.tag LIKE ? ESCAPE '\\' OR COALESCE(t.normalized,'') LIKE ? ESCAPE '\\'"
+                        params.append(.text(escaped))
+                        params.append(.text(escaped))
                     }
 
                     if !normalizedTerms.isEmpty {
@@ -131,15 +134,19 @@ final class DatabaseRepository {
                         let normNameJa = sqlNormalizeExpr("p.name_ja")
                         let normNameKo = sqlNormalizeExpr("ko.name")
                         let normEffectText = sqlNormalizeExpr("ko.effect_text")
+                        let normEffectTextJa = sqlNormalizeExpr("ja.effect_text")
                         for term in normalizedTerms {
-                            sql += " OR \(normCardNumber) LIKE ? OR \(normTag) LIKE ? OR \(normNormalized) LIKE ?"
-                            sql += " OR \(normNameJa) LIKE ? OR \(normNameKo) LIKE ? OR \(normEffectText) LIKE ?"
-                            params.append(.text("%\(term)%"))
-                            params.append(.text("%\(term)%"))
-                            params.append(.text("%\(term)%"))
-                            params.append(.text("%\(term)%"))
-                            params.append(.text("%\(term)%"))
-                            params.append(.text("%\(term)%"))
+                            let escaped = "%\(escapeLike(term))%"
+                            sql += " OR \(normCardNumber) LIKE ? ESCAPE '\\' OR \(normTag) LIKE ? ESCAPE '\\' OR \(normNormalized) LIKE ? ESCAPE '\\'"
+                            sql += " OR \(normNameJa) LIKE ? ESCAPE '\\' OR \(normNameKo) LIKE ? ESCAPE '\\' OR \(normEffectText) LIKE ? ESCAPE '\\'"
+                            sql += " OR \(normEffectTextJa) LIKE ? ESCAPE '\\'"
+                            params.append(.text(escaped))
+                            params.append(.text(escaped))
+                            params.append(.text(escaped))
+                            params.append(.text(escaped))
+                            params.append(.text(escaped))
+                            params.append(.text(escaped))
+                            params.append(.text(escaped))
                         }
                     }
 
@@ -151,7 +158,7 @@ final class DatabaseRepository {
                     return try runPrintRowsQuery(db: db, sql: sql, params: params)
                 }
 
-                var params: [SQLiteBindValue] = [.text(like), .text(like), .text(like), .text(like)]
+                var params: [SQLiteBindValue] = [.text(like), .text(like), .text(like), .text(like), .text(like)]
                 var sql = """
                 SELECT
                     p.print_id,
@@ -160,22 +167,27 @@ final class DatabaseRepository {
                     COALESCE(ko.name,'') AS name_ko
                 FROM prints p
                 LEFT JOIN card_texts_ko ko ON ko.print_id = p.print_id
-                WHERE UPPER(p.card_number) LIKE UPPER(?)
-                   OR COALESCE(p.name_ja,'') LIKE ?
-                   OR COALESCE(ko.name,'') LIKE ?
-                   OR COALESCE(ko.effect_text,'') LIKE ?
+                LEFT JOIN card_texts_ja ja ON ja.print_id = p.print_id
+                WHERE UPPER(p.card_number) LIKE UPPER(?) ESCAPE '\\'
+                   OR COALESCE(p.name_ja,'') LIKE ? ESCAPE '\\'
+                   OR COALESCE(ko.name,'') LIKE ? ESCAPE '\\'
+                   OR COALESCE(ko.effect_text,'') LIKE ? ESCAPE '\\'
+                   OR COALESCE(ja.effect_text,'') LIKE ? ESCAPE '\\'
                 """
                 if !normalizedTerms.isEmpty {
                     let normCardNumber = sqlNormalizeExpr("p.card_number")
                     let normNameJa = sqlNormalizeExpr("p.name_ja")
                     let normNameKo = sqlNormalizeExpr("ko.name")
                     let normEffectText = sqlNormalizeExpr("ko.effect_text")
+                    let normEffectTextJa = sqlNormalizeExpr("ja.effect_text")
                     for term in normalizedTerms {
-                        sql += " OR \(normCardNumber) LIKE ? OR \(normNameJa) LIKE ? OR \(normNameKo) LIKE ? OR \(normEffectText) LIKE ?"
-                        params.append(.text("%\(term)%"))
-                        params.append(.text("%\(term)%"))
-                        params.append(.text("%\(term)%"))
-                        params.append(.text("%\(term)%"))
+                        let escaped = "%\(escapeLike(term))%"
+                        sql += " OR \(normCardNumber) LIKE ? ESCAPE '\\' OR \(normNameJa) LIKE ? ESCAPE '\\' OR \(normNameKo) LIKE ? ESCAPE '\\' OR \(normEffectText) LIKE ? ESCAPE '\\' OR \(normEffectTextJa) LIKE ? ESCAPE '\\'"
+                        params.append(.text(escaped))
+                        params.append(.text(escaped))
+                        params.append(.text(escaped))
+                        params.append(.text(escaped))
+                        params.append(.text(escaped))
                     }
                 }
                 sql += " ORDER BY p.card_number"
@@ -287,9 +299,16 @@ final class DatabaseRepository {
         }
     }
 
+    private func escapeLike(_ value: String) -> String {
+        value
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "%", with: "\\%")
+            .replacingOccurrences(of: "_", with: "\\_")
+    }
+
     func listDeckCards(query: String, limit: Int = 240) -> [DeckCardCandidate] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let like = "%\(q)%"
+        let like = "%\(escapeLike(q))%"
         do {
             return try withSQLite(path: paths.dbURL.path, readOnly: true) { db in
                 let sql = """
@@ -347,26 +366,30 @@ final class DatabaseRepository {
                         END,
                         ''
                     ) AS color,
-                    CASE
-                        WHEN instr(COALESCE(ja.effect_text,''), 'レアリティ ') > 0 THEN
-                            TRIM(
-                                substr(
+                    COALESCE(
+                        NULLIF(TRIM(COALESCE(p.rarity,'')), ''),
+                        CASE
+                            WHEN instr(COALESCE(ja.effect_text,''), 'レアリティ ') > 0 THEN
+                                TRIM(
                                     substr(
-                                        COALESCE(ja.effect_text,''),
-                                        instr(COALESCE(ja.effect_text,''), 'レアリティ ') + length('レアリティ ')
-                                    ),
-                                    1,
-                                    instr(
                                         substr(
                                             COALESCE(ja.effect_text,''),
                                             instr(COALESCE(ja.effect_text,''), 'レアリティ ') + length('レアリティ ')
-                                        ) || char(10),
-                                        char(10)
-                                    ) - 1
+                                        ),
+                                        1,
+                                        instr(
+                                            substr(
+                                                COALESCE(ja.effect_text,''),
+                                                instr(COALESCE(ja.effect_text,''), 'レアリティ ') + length('レアリティ ')
+                                            ) || char(10),
+                                            char(10)
+                                        ) - 1
+                                    )
                                 )
-                            )
-                        ELSE ''
-                    END AS rarity,
+                            ELSE ''
+                        END,
+                        ''
+                    ) AS rarity,
                     COALESCE(ko.effect_text,'') AS ko_text,
                     COALESCE(ja.effect_text,'') AS ja_text,
                     (SELECT GROUP_CONCAT(ci.rarity || '|' || COALESCE(ci.manage_id_jp,'') || '|' || COALESCE(ci.image_url,''), ';;')
@@ -377,9 +400,9 @@ final class DatabaseRepository {
                 LEFT JOIN card_texts_ja ja ON ja.print_id = p.print_id
                 WHERE
                     ? = '%%'
-                    OR UPPER(COALESCE(p.card_number,'')) LIKE UPPER(?)
-                    OR LOWER(COALESCE(ko.name,'')) LIKE LOWER(?)
-                    OR LOWER(COALESCE(p.name_ja,'')) LIKE LOWER(?)
+                    OR UPPER(COALESCE(p.card_number,'')) LIKE UPPER(?) ESCAPE '\\'
+                    OR LOWER(COALESCE(ko.name,'')) LIKE LOWER(?) ESCAPE '\\'
+                    OR LOWER(COALESCE(p.name_ja,'')) LIKE LOWER(?) ESCAPE '\\'
                 ORDER BY p.card_number
                 LIMIT ?
                 """

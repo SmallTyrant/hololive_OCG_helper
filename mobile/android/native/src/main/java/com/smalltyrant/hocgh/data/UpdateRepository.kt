@@ -9,6 +9,9 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.IOException
 import java.time.Duration
+import android.system.Os
+import kotlin.concurrent.withLock
+import java.security.MessageDigest
 
 private const val GITHUB_REPO = "SmallTyrant/hololive_OCG_helper"
 private const val DB_RELEASE_TAG = "DB"
@@ -93,7 +96,7 @@ class UpdateRepository {
         }
 
         targetDbFile.parentFile?.mkdirs()
-        val tempFile = File(targetDbFile.parentFile, "${targetDbFile.name}.download")
+        val tempFile = File.createTempFile("hocg-db-", ".download", targetDbFile.parentFile)
 
         try {
             val request = Request.Builder()
@@ -115,8 +118,21 @@ class UpdateRepository {
             }
 
             validateSqlite(tempFile)
+            if (releaseInfo.assetDigest.isNotBlank()) {
+                val digest = MessageDigest.getInstance("SHA-256")
+                tempFile.inputStream().use { input ->
+                    val buffer = ByteArray(64 * 1024)
+                    while (true) {
+                        val count = input.read(buffer)
+                        if (count < 0) break
+                        digest.update(buffer, 0, count)
+                    }
+                }
+                val actual = digest.digest().joinToString("") { "%02x".format(it) }
+                if (actual != releaseInfo.assetDigest) throw IOException("DB SHA-256 mismatch")
+            }
+            writeReleaseMeta(tempFile, releaseInfo)
             replaceFile(tempFile, targetDbFile)
-            writeReleaseMeta(targetDbFile, releaseInfo)
             return releaseInfo
         } finally {
             if (tempFile.exists()) {
@@ -203,7 +219,7 @@ class UpdateRepository {
             }
         }
 
-        return "hololive_ocg.sqlite" to DB_DIRECT_URL
+        throw IOException("no sqlite asset in release")
     }
 
     private fun fetchVersionJsonApkInfo(): ReleaseApkInfo {
@@ -278,6 +294,10 @@ class UpdateRepository {
             null,
             SQLiteDatabase.OPEN_READONLY,
         ).useDb { db ->
+            validateAppSchema(db)
+            db.rawQuery("PRAGMA quick_check", null).useCursor { cursor ->
+                if (!cursor.moveToFirst() || cursor.getString(0) != "ok") throw IOException("DB integrity check failed")
+            }
             val hasPrints = db.rawQuery(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='prints'",
                 null,
@@ -329,17 +349,22 @@ class UpdateRepository {
         }
     }
 
-    private fun replaceFile(source: File, target: File) {
-        if (target.exists() && !target.delete()) {
-            throw IOException("failed to replace existing DB file")
-        }
-        if (!source.renameTo(target)) {
-            source.inputStream().use { input ->
-                target.outputStream().use { output ->
-                    input.copyTo(output)
+    internal fun replaceFile(source: File, target: File) = databaseFileLock.withLock {
+        if (!source.isFile || source.length() == 0L) throw IOException("Replacement DB is missing or empty")
+        val sidecars = listOf("-wal", "-shm", "-journal").map { File(target.path + it) }
+        if (target.exists() && sidecars.any { it.exists() }) {
+            SQLiteDatabase.openDatabase(target.path, null, SQLiteDatabase.OPEN_READWRITE).useDb { db ->
+                db.rawQuery("PRAGMA wal_checkpoint(TRUNCATE)", null).useCursor { cursor ->
+                    if (cursor.moveToFirst() && cursor.getInt(0) != 0) throw IOException("DB is busy")
+                }
+                db.rawQuery("PRAGMA journal_mode=DELETE", null).useCursor { cursor ->
+                    if (!cursor.moveToFirst() || cursor.getString(0) != "delete") throw IOException("DB is busy")
                 }
             }
-            source.delete()
         }
+        if (sidecars.any { it.exists() }) throw IOException("DB has active journal files")
+        java.io.RandomAccessFile(source, "rw").use { it.fd.sync() }
+        // Same-directory rename replaces atomically; never delete the working DB first.
+        Os.rename(source.absolutePath, target.absolutePath)
     }
 }

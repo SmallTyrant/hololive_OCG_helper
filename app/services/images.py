@@ -2,12 +2,16 @@
 import os
 import re
 import hashlib
+import tempfile
+import threading
+import time
 from pathlib import Path
 from urllib.parse import urljoin
 from urllib.request import Request, urlopen
 
 BASE = "https://hololive-official-cardgame.com"
 SAFE_CARD_NUMBER_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_replace_lock = threading.Lock()
 
 def _sanitize_card_number(card_number: str) -> str:
     safe = card_number.strip()
@@ -26,7 +30,7 @@ def local_image_path(data_root: Path, card_number: str, variant: str | None = No
     safe = _sanitize_card_number(card_number)
     if variant and variant.strip():
         variant_hash = hashlib.sha1(variant.strip().encode("utf-8")).hexdigest()[:10]
-        safe = f"{safe}__{_sanitize_card_number(variant)}__{variant_hash}"
+        safe = f"{safe}__{variant_hash}"
     return images_dir(data_root) / f"{safe}.png"
 
 def resolve_url(image_url: str) -> str:
@@ -43,7 +47,8 @@ def download_image(url: str, dest: Path, timeout: int = 30) -> None:
     if not u:
         raise ValueError("empty image url")
 
-    tmp = dest.with_suffix(dest.suffix + ".tmp")
+    with tempfile.NamedTemporaryFile(dir=dest.parent, prefix=dest.name + ".", suffix=".tmp", delete=False) as staged:
+        tmp = Path(staged.name)
     try:
         req = Request(u, headers={"User-Agent": "hOCG_H/1.1"})
         # 원자적 저장(임시→교체)
@@ -53,7 +58,16 @@ def download_image(url: str, dest: Path, timeout: int = 30) -> None:
                 if not chunk:
                     break
                 f.write(chunk)
-        os.replace(tmp, dest)
+        # Windows may deny concurrent replacements or a briefly open cache file.
+        with _replace_lock:
+            for attempt in range(3):
+                try:
+                    os.replace(tmp, dest)
+                    break
+                except PermissionError:
+                    if attempt == 2:
+                        raise
+                    time.sleep(0.05 * (attempt + 1))
     finally:
         if tmp.exists():
             try:

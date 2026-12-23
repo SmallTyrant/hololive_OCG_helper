@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import re
 import sqlite3
 import threading
@@ -33,6 +32,17 @@ from app.services.pipeline import (
 from app.paths import get_default_data_root, get_project_root
 from app.services.images import local_image_path, download_image, resolve_url
 from app.services.verify import run_startup_checks
+from app.services.schema import validate_app_schema
+from app.services.decks import (
+    extract_card_type,
+    get_deck_slot_counts,
+    is_oshi_card as _is_oshi_card,
+    is_yell_card as _is_yell_card,
+    load_decks as read_deck_file,
+    max_per_card_limit,
+    next_deck_slot_error,
+    save_decks as write_deck_file,
+)
 
 COLORS = ft.Colors if hasattr(ft, "Colors") else ft.colors
 ICONS = ft.Icons if hasattr(ft, "Icons") else ft.icons
@@ -514,10 +524,13 @@ def launch_app(db_path: str) -> None:
 
         selected_print_id = {"id": None}
         selected_card_number = {"no": ""}
+        selected_card_name = {"value": ""}
         selected_image_url = {"url": ""}
         selected_image_variant = {"value": ""}
         selected_rarity_state = {"value": "", "selected_key": "", "options": []}
         results_state = {"rows": []}
+        recent_cards_state: list[dict] = []
+        mobile_dropdown_state = {"open": False}
         image_panel_state = {"collapsed": False}
         search_mode_state = {"value": SEARCH_MODE_PARTIAL}
         update_state = {"running": False}
@@ -534,66 +547,27 @@ def launch_app(db_path: str) -> None:
         deck_file = data_root / "deck_lists.json"
 
         def load_decks() -> list[dict]:
-            if not deck_file.exists():
-                return []
+            return read_deck_file(deck_file)
+
+        def save_decks(decks: list[dict]) -> bool:
             try:
-                return json.loads(deck_file.read_text(encoding="utf-8"))
-            except Exception:
-                return []
-
-        def save_decks(decks: list[dict]) -> None:
-            deck_file.parent.mkdir(parents=True, exist_ok=True)
-            deck_file.write_text(json.dumps(decks, ensure_ascii=False, indent=2), encoding="utf-8")
-
-        def _normalize_rule_text(text: str) -> str:
-            src = (text or "").lower().strip()
-            return re.sub(r"\s+", "", src)
-
-        def card_limit_from_text(ko_text: str, ja_text: str = "") -> int:
-            ko_src = (ko_text or "").lower()
-            ja_src = (ja_text or "").lower()
-            ko_norm = _normalize_rule_text(ko_src)
-            ja_norm = _normalize_rule_text(ja_src)
-
-            if "덱에몇장이라도넣을수있" in ko_norm:
-                return 50
-            if "デッキに何枚でも入れられる" in ja_norm:
-                return 50
-
-            return 4
+                write_deck_file(deck_file, decks)
+                return True
+            except (OSError, ValueError) as ex:
+                show_toast(f"덱 저장 실패: {ex}")
+                return False
 
         def is_oshi(card: dict) -> bool:
-            card_type = (card.get("card_type") or "").lower()
-            return "오시" in card_type or "推し" in card_type
+            return _is_oshi_card(card)
 
         def is_yell(card: dict) -> bool:
-            color = (card.get("color") or "").lower()
-            card_type = (card.get("card_type") or "").lower()
-            return "엘" in color or "yell" in color or "エール" in color or "yell" in card_type
+            return _is_yell_card(card)
 
         def get_entry_counts(entries: list[dict]) -> tuple[int, int, int]:
-            oshi = 0
-            yell = 0
-            main = 0
-            for entry in entries:
-                qty = int(entry.get("qty", 0) or 0)
-                if entry.get("is_oshi"):
-                    oshi += qty
-                elif entry.get("is_yell"):
-                    yell += qty
-                else:
-                    main += qty
-            return oshi, yell, main
+            return get_deck_slot_counts(entries)
 
-        def next_deck_count_error(is_oshi_card: bool, is_yell_card: bool, entries: list[dict]) -> str | None:
-            oshi_count, yell_count, main_count = get_entry_counts(entries)
-            if is_oshi_card and oshi_count + 1 > 1:
-                return "오시카드는 1장만 선택 가능합니다."
-            if is_yell_card and yell_count + 1 > 20:
-                return "엘 카드는 최대 20장까지 가능합니다."
-            if not is_oshi_card and not is_yell_card and main_count + 1 > 50:
-                return "오시/엘 제외 카드는 최대 50장까지 가능합니다."
-            return None
+        def next_deck_count_error(is_oshi_flag: bool, is_yell_flag: bool, entries: list[dict]) -> str | None:
+            return next_deck_slot_error(is_oshi_flag, is_yell_flag, entries)
 
         def rebuild_deck_entries_for_rules(entries: list[dict]) -> list[dict]:
             if not entries:
@@ -606,15 +580,33 @@ def launch_app(db_path: str) -> None:
             if print_ids:
                 try:
                     conn = get_conn()
+                    has_illustrations = (
+                        conn.execute(
+                            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='card_illustrations'"
+                        ).fetchone()
+                        is not None
+                    )
+                    illustrations_sql = (
+                        """COALESCE((
+                            SELECT GROUP_CONCAT(DISTINCT UPPER(COALESCE(ci.rarity, '')))
+                            FROM card_illustrations ci
+                            WHERE UPPER(ci.card_number) = UPPER(p.card_number)
+                        ), '') AS illustration_rarities"""
+                        if has_illustrations
+                        else "'' AS illustration_rarities"
+                    )
                     placeholders = ",".join(["?"] * len(print_ids))
                     rows = conn.execute(
                         f"""
                         SELECT
                             p.print_id,
+                            COALESCE(p.card_number,'') AS card_number,
                             COALESCE(p.card_type,'') AS card_type,
                             COALESCE(p.color,'') AS color,
+                            COALESCE(p.rarity,'') AS rarity,
                             COALESCE(ko.effect_text,'') AS ko_text,
-                            COALESCE(ja.effect_text,'') AS ja_text
+                            COALESCE(ja.effect_text,'') AS ja_text,
+                            {illustrations_sql}
                         FROM prints p
                         LEFT JOIN card_texts_ko ko ON ko.print_id = p.print_id
                         LEFT JOIN card_texts_ja ja ON ja.print_id = p.print_id
@@ -632,27 +624,38 @@ def launch_app(db_path: str) -> None:
                 meta = meta_by_pid.get(pid, {})
 
                 probe = {
+                    "card_number": meta.get("card_number") or entry.get("card_number") or "",
                     "card_type": meta.get("card_type") or entry.get("card_type") or "",
                     "color": meta.get("color") or entry.get("color") or "",
+                    "rarity": meta.get("rarity") or entry.get("rarity") or "",
+                    "selected_rarity": entry.get("selected_rarity") or "",
+                    "illustration_rarities": meta.get("illustration_rarities") or entry.get("illustration_rarities") or "",
+                    "ko_text": meta.get("ko_text") or entry.get("ko_text") or "",
+                    "ja_text": meta.get("ja_text") or entry.get("ja_text") or "",
                 }
-                is_oshi_card = is_oshi(probe) or bool(entry.get("is_oshi"))
-                is_yell_card = is_yell(probe) or bool(entry.get("is_yell"))
+                is_oshi_flag = is_oshi(probe) or bool(entry.get("is_oshi"))
+                is_yell_flag = False if is_oshi_flag else (is_yell(probe) or bool(entry.get("is_yell")))
 
-                if is_oshi_card:
+                if meta:
+                    max_per_card = max_per_card_limit(probe)
+                elif is_oshi_flag:
                     max_per_card = 1
-                elif meta:
-                    max_per_card = card_limit_from_text(meta.get("ko_text") or "", meta.get("ja_text") or "")
+                elif is_yell_flag:
+                    max_per_card = 50
                 else:
                     old_limit = int(entry.get("max_per_card", 4) or 4)
-                    max_per_card = 50 if old_limit >= 50 else 4
+                    max_per_card = 1 if old_limit == 1 else (50 if old_limit >= 50 else 4)
 
                 qty = max(0, int(entry.get("qty", 0) or 0))
-                qty = min(qty, max_per_card)
+                cap = 20 if is_yell_flag else max_per_card
+                qty = min(qty, cap)
                 if qty <= 0:
                     continue
 
-                entry["is_oshi"] = is_oshi_card
-                entry["is_yell"] = is_yell_card
+                entry["card_type"] = extract_card_type(probe["card_type"], probe["ja_text"])
+                entry["rarity"] = str(probe["rarity"] or "").strip().upper()
+                entry["is_oshi"] = is_oshi_flag
+                entry["is_yell"] = is_yell_flag
                 entry["max_per_card"] = max_per_card
                 normalized.append(entry)
 
@@ -660,20 +663,21 @@ def launch_app(db_path: str) -> None:
 
         def try_add_card_to_deck(card: dict) -> str | None:
             entries = deck_editor_state["entries"]
-            is_oshi_card = is_oshi(card)
-            is_yell_card = is_yell(card)
-            max_per_card = 1 if is_oshi_card else card_limit_from_text(card.get("ko_text") or "", card.get("ja_text") or "")
+            is_oshi_flag = is_oshi(card)
+            is_yell_flag = is_yell(card)
+            max_per_card = max_per_card_limit(card)
             card_id = int(card.get("print_id") or 0)
             found = next((entry for entry in entries if int(entry.get("print_id") or 0) == card_id), None)
 
-            count_error = next_deck_count_error(is_oshi_card, is_yell_card, entries)
+            count_error = next_deck_count_error(is_oshi_flag, is_yell_flag, entries)
             if count_error:
                 return count_error
 
             if found:
                 found["max_per_card"] = max_per_card
-                found["is_oshi"] = is_oshi_card
-                found["is_yell"] = is_yell_card
+                found["is_oshi"] = is_oshi_flag
+                found["is_yell"] = is_yell_flag
+                found["rarity"] = (card.get("rarity") or found.get("rarity") or "").strip().upper()
                 if (card.get("image_url") or "").strip():
                     found["image_url"] = resolve_url((card.get("image_url") or "").strip())
                 found["selected_rarity"] = (card.get("selected_rarity") or found.get("selected_rarity") or "").strip().upper()
@@ -689,12 +693,13 @@ def launch_app(db_path: str) -> None:
                     "card_number": (card.get("card_number") or "").strip(),
                     "name": (card.get("name_ko") or card.get("name_ja") or "(이름 없음)").strip(),
                     "image_url": resolve_url((card.get("image_url") or "").strip()),
+                    "rarity": (card.get("rarity") or "").strip().upper(),
                     "selected_rarity": (card.get("selected_rarity") or "").strip().upper(),
                     "selected_rarity_key": (card.get("selected_rarity_key") or "").strip(),
-                    "is_oshi": is_oshi_card,
-                    "is_yell": is_yell_card,
+                    "is_oshi": is_oshi_flag,
+                    "is_yell": is_yell_flag,
                     "max_per_card": max_per_card,
-                    "card_type": (card.get("card_type") or "").strip(),
+                    "card_type": extract_card_type(card.get("card_type") or "", card.get("ja_text") or ""),
                     "color": (card.get("color") or "").strip(),
                     "qty": 1,
                 }
@@ -809,6 +814,7 @@ def launch_app(db_path: str) -> None:
             try:
                 conn = sqlite3.connect(path)
                 try:
+                    validate_app_schema(conn)
                     row = conn.execute(
                         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='prints'"
                     ).fetchone()
@@ -1249,6 +1255,7 @@ def launch_app(db_path: str) -> None:
         def clear_selection() -> None:
             selected_print_id["id"] = None
             selected_card_number["no"] = ""
+            selected_card_name["value"] = ""
             selected_image_url["url"] = ""
             selected_image_variant["value"] = ""
             selected_rarity_state["value"] = ""
@@ -1259,8 +1266,11 @@ def launch_app(db_path: str) -> None:
             clear_image("카드를 검색 후 선택하면 이미지가 표시됩니다.")
             try:
                 build_layout(force=True)
-            except Exception:
-                pass
+            except Exception as ex:
+                layout_state["size"] = None
+                append_log(f"[ERROR] 화면 구성 실패: {ex}")
+                page.controls.clear()
+                page.add(ft.Text(f"화면 구성 실패: {ex}", color=COLORS.RED_300))
 
         def render_result_list() -> None:
             lv.controls.clear()
@@ -1296,7 +1306,7 @@ def launch_app(db_path: str) -> None:
                             bgcolor=with_opacity(0.22, COLORS.BLUE_GREY_700) if is_selected else None,
                             padding=ft.padding.only(left=0 if is_selected else 10, right=10, top=6, bottom=6),
                             border_radius=6,
-                            on_click=lambda e, _pid=pid: show_detail(_pid),
+                            on_click=lambda e, _pid=pid: show_detail(_pid, close_mobile_dropdown=True),
                         )
                     )
                 else:
@@ -1312,14 +1322,28 @@ def launch_app(db_path: str) -> None:
                         )
                     )
 
-        def show_detail(pid: int) -> None:
+        def record_recent_card(pid: int, card_number: str, name: str) -> None:
+            if not pid:
+                return
+            recent_cards_state[:] = [item for item in recent_cards_state if int(item.get("print_id") or 0) != int(pid)]
+            recent_cards_state.insert(0, {"print_id": int(pid), "card_number": card_number, "name": name})
+            if len(recent_cards_state) > 8:
+                del recent_cards_state[8:]
+
+        def show_detail(pid: int, *, close_mobile_dropdown: bool = False) -> None:
             selected_print_id["id"] = pid
+            if close_mobile_dropdown:
+                mobile_dropdown_state["open"] = False
             render_result_list()
 
             try:
                 conn = get_conn()
                 brief = get_print_brief(conn, pid) or {}
-                selected_card_number["no"] = (brief.get("card_number") or "").strip()
+                card_number = (brief.get("card_number") or "").strip()
+                display_name = (brief.get("name_ko") or brief.get("name_ja") or card_number).strip()
+                selected_card_number["no"] = card_number
+                selected_card_name["value"] = display_name
+                record_recent_card(pid, card_number, display_name)
                 rarity_options = get_rarity_options(conn, selected_card_number["no"], (brief.get("image_url") or "").strip())
                 selected_rarity_state["options"] = rarity_options
                 default_option = get_default_rarity_option(rarity_options, (brief.get("image_url") or ""))
@@ -1415,6 +1439,10 @@ def launch_app(db_path: str) -> None:
             page.update()
 
         def on_search_change(e) -> None:
+            if (tf_search.value or "").strip():
+                mobile_dropdown_state["open"] = True
+            else:
+                mobile_dropdown_state["open"] = False
             refresh_list()
 
         tf_search.on_change = on_search_change
@@ -1831,7 +1859,7 @@ def launch_app(db_path: str) -> None:
                 return
             try:
                 conn = get_conn()
-                deck_cards_state["rows"] = list_cards_for_deck(conn, limit=800)
+                deck_cards_state["rows"] = list_cards_for_deck(conn, limit=5000)
             except Exception as ex:
                 show_toast(f"카드 목록 로드 실패: {ex}", duration_ms=2000)
                 return
@@ -1999,7 +2027,8 @@ def launch_app(db_path: str) -> None:
                     decks.append(payload)
                 else:
                     decks = [payload if int(d.get("id", -1)) == int(deck_id) else d for d in decks]
-                save_decks(decks)
+                if not save_decks(decks):
+                    return
                 show_toast("덱이 저장되었습니다.", duration_ms=1200)
                 open_deck_list_screen()
 
@@ -2018,7 +2047,7 @@ def launch_app(db_path: str) -> None:
                             ft.Row(
                                 [
                                     ft.Text(f"오시 {oshi_count}/1"),
-                                    ft.Text(f"엘 {yell_count}/20"),
+                                    ft.Text(f"옐 {yell_count}/20"),
                                     ft.Text(f"기타 {main_count}/50"),
                                 ],
                                 spacing=14,
@@ -2042,7 +2071,7 @@ def launch_app(db_path: str) -> None:
                 tablet_tab_state["tab"] = tab_idx
                 if tab_idx == 1:
                     try:
-                        rows = list_cards_for_deck(get_conn(), limit=800)
+                        rows = list_cards_for_deck(get_conn(), limit=5000)
                         deck_cards_state["rows"] = rows
                     except Exception:
                         pass
@@ -2053,7 +2082,7 @@ def launch_app(db_path: str) -> None:
                 is_active = active_tab == idx
                 return ft.Container(
                     content=ft.TextButton(
-                        text=label,
+                        label,
                         on_click=lambda e, i=idx: switch_tablet_tab(i),
                         style=ft.ButtonStyle(
                             color=COLORS.WHITE if is_active else COLORS.GREY_400,
@@ -2064,40 +2093,179 @@ def launch_app(db_path: str) -> None:
                     ),
                 )
 
+            def _set_search_mode(mode: str) -> None:
+                if search_mode_state["value"] == mode:
+                    return
+                search_mode_state["value"] = mode
+                show_toast(
+                    "검색 모드: 정확 일치(태그/카드번호/이름)"
+                    if mode == SEARCH_MODE_EXACT
+                    else "검색 모드: 일부 일치",
+                    duration_ms=1300,
+                )
+                refresh_list()
+
+            def build_search_mode_chips() -> ft.Control:
+                current = search_mode_state["value"]
+                chips: list[ft.Control] = []
+                for mode_val, label in ((SEARCH_MODE_PARTIAL, "일부 일치"), (SEARCH_MODE_EXACT, "정확 일치")):
+                    is_active = current == mode_val
+                    chips.append(
+                        ft.Container(
+                            content=ft.Text(
+                                label,
+                                size=11,
+                                weight=ft.FontWeight.BOLD if is_active else ft.FontWeight.NORMAL,
+                                color=COLORS.WHITE if is_active else COLORS.GREY_400,
+                            ),
+                            bgcolor=with_opacity(0.28, COLORS.BLUE_400) if is_active else with_opacity(0.08, COLORS.WHITE),
+                            border=ft.border.all(1, COLORS.BLUE_400 if is_active else with_opacity(0.2, COLORS.WHITE)),
+                            border_radius=14,
+                            padding=ft.padding.symmetric(horizontal=10, vertical=4),
+                            on_click=lambda e, _m=mode_val: _set_search_mode(_m),
+                        )
+                    )
+                return ft.Row(chips, spacing=6, tight=True)
+
+            def build_recent_cards_bar() -> ft.Control:
+                if not recent_cards_state:
+                    return ft.Container(height=0)
+                chips: list[ft.Control] = [ft.Text("최근", size=11, color=COLORS.GREY_400)]
+                for item in recent_cards_state:
+                    pid = int(item.get("print_id") or 0)
+                    label = (item.get("card_number") or item.get("name") or "").strip()
+                    if not label:
+                        continue
+                    is_active = selected_print_id["id"] == pid
+                    chips.append(
+                        ft.Container(
+                            content=ft.Text(
+                                label,
+                                size=11,
+                                weight=ft.FontWeight.BOLD if is_active else ft.FontWeight.NORMAL,
+                            ),
+                            bgcolor=with_opacity(0.25, COLORS.BLUE_400) if is_active else with_opacity(0.08, COLORS.WHITE),
+                            border=ft.border.all(1, COLORS.BLUE_400 if is_active else with_opacity(0.2, COLORS.WHITE)),
+                            border_radius=14,
+                            padding=ft.padding.symmetric(horizontal=10, vertical=4),
+                            on_click=lambda e, _pid=pid: show_detail(_pid, close_mobile_dropdown=True),
+                        )
+                    )
+                return ft.Container(
+                    content=ft.Row(chips, scroll=ft.ScrollMode.AUTO, spacing=6),
+                    padding=ft.padding.only(top=4),
+                )
+
+            tf_search.border_radius = 28
+            tf_search.border = ft.InputBorder.OUTLINE
+            tf_search.content_padding = ft.padding.symmetric(horizontal=20, vertical=10)
+            btn_menu.visible = True
+
             tab_bar = ft.Row(
                 [
                     tab_button("카드검색", 0),
                     tab_button("덱빌더", 1),
                     tab_button("덱목록", 2),
+                    ft.Container(content=tf_search, expand=True, padding=ft.padding.only(left=8)),
+                    build_search_mode_chips(),
+                    btn_menu,
                 ],
-                spacing=4,
+                spacing=6,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
             )
 
-            # --- Tab 0: 카드검색 ---
+            # --- Tab 0: 카드검색 (시안 2 히어로 뷰) ---
             if active_tab == 0:
                 lv.expand = True
                 lv.scroll = ft.ScrollMode.AUTO
                 detail_lv.expand = True
                 detail_lv.scroll = ft.ScrollMode.AUTO
 
-                tf_search.border_radius = 28
-                tf_search.border = ft.InputBorder.OUTLINE
-                tf_search.content_padding = ft.padding.symmetric(horizontal=20, vertical=10)
-
                 left_panel = ft.Column(
                     [
-                        tf_search,
-                        build_search_rarity_selector(),
+                        ft.Text(f"목록 ({len(results_state['rows'])})", weight=ft.FontWeight.BOLD, size=12),
                         ft.Container(lv, expand=True, padding=4),
                     ],
-                    spacing=8,
+                    spacing=6,
                     expand=True,
                 )
 
+                if has_selected_card():
+                    if image_panel_state["collapsed"]:
+                        hero_area: ft.Control = ft.Container(
+                            content=ft.Row(
+                                [
+                                    ft.Text(
+                                        f"{selected_card_number['no']} · {selected_card_name['value']}",
+                                        weight=ft.FontWeight.BOLD,
+                                        expand=True,
+                                    ),
+                                    ft.TextButton("이미지 펼치기", on_click=toggle_image_panel),
+                                ],
+                                alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                            ),
+                            border=ft.border.all(1, with_opacity(0.15, COLORS.WHITE)),
+                            border_radius=10,
+                            padding=ft.padding.symmetric(horizontal=12, vertical=8),
+                        )
+                    else:
+                        hero_area = ft.Container(
+                            content=ft.Row(
+                                [
+                                    ft.Container(content=img_container, width=190, height=266),
+                                    ft.Column(
+                                        [
+                                            ft.Text(
+                                                selected_card_number["no"],
+                                                size=12,
+                                                color=COLORS.BLUE_200,
+                                                weight=ft.FontWeight.W_600,
+                                            ),
+                                            ft.Text(
+                                                selected_card_name["value"] or selected_card_number["no"],
+                                                size=18,
+                                                weight=ft.FontWeight.BOLD,
+                                            ),
+                                            build_search_rarity_selector(),
+                                            ft.Row(
+                                                [
+                                                    ft.TextButton("확대/원본", on_click=on_image_tap),
+                                                    ft.TextButton("접기", on_click=toggle_image_panel),
+                                                ],
+                                                spacing=6,
+                                            ),
+                                        ],
+                                        spacing=8,
+                                        expand=True,
+                                    ),
+                                ],
+                                spacing=14,
+                                vertical_alignment=ft.CrossAxisAlignment.START,
+                            ),
+                            border=ft.border.all(1, with_opacity(0.15, COLORS.WHITE)),
+                            border_radius=10,
+                            padding=10,
+                        )
+                else:
+                    hero_area = ft.Container(
+                        content=ft.Text("상단 검색창에서 카드번호·이름·태그를 검색하세요.", color=COLORS.GREY_400),
+                        border=ft.border.all(1, with_opacity(0.15, COLORS.WHITE)),
+                        border_radius=10,
+                        padding=14,
+                    )
+
                 right_panel = ft.Column(
                     [
-                        ft.Container(content=img_container, expand=4),
-                        ft.Container(detail_lv, expand=6, padding=4),
+                        hero_area,
+                        ft.Text("효과", weight=ft.FontWeight.BOLD, size=13),
+                        ft.Container(
+                            content=detail_lv,
+                            expand=True,
+                            padding=10,
+                            border=ft.border.all(1, with_opacity(0.15, COLORS.WHITE)),
+                            border_radius=10,
+                        ),
+                        build_recent_cards_bar(),
                     ],
                     spacing=8,
                     expand=True,
@@ -2105,9 +2273,9 @@ def launch_app(db_path: str) -> None:
 
                 content = ft.Row(
                     [
-                        ft.Container(left_panel, expand=4),
+                        ft.Container(left_panel, expand=3),
                         ft.VerticalDivider(width=1),
-                        ft.Container(right_panel, expand=6),
+                        ft.Container(right_panel, expand=7),
                     ],
                     expand=True,
                     vertical_alignment=ft.CrossAxisAlignment.STRETCH,
@@ -2115,61 +2283,70 @@ def launch_app(db_path: str) -> None:
 
             # --- Tab 1: 덱빌더 ---
             elif active_tab == 1:
+                picker_column = ft.Column(
+                    scroll=ft.ScrollMode.AUTO,
+                    expand=True,
+                    spacing=0,
+                )
+
+                def _tablet_add_card(row: dict) -> None:
+                    err = try_add_card_to_deck(row)
+                    if err:
+                        show_toast(err, duration_ms=1200)
+                    build_layout(force=True)
+                    page.update()
+
+                def _render_tablet_picker_items(card_rows: list[dict]) -> None:
+                    items: list[ft.Control] = []
+                    for row in card_rows:
+                        display_name = (row.get("name_ko") or row.get("name_ja") or row.get("name") or "(이름 없음)").strip()
+                        items.append(
+                            ft.Container(
+                                content=ft.Row(
+                                    [
+                                        ft.Text(row.get("card_number") or "", width=90, size=12),
+                                        ft.Text(display_name, expand=True, size=12),
+                                        ft.ElevatedButton(
+                                            "추가",
+                                            on_click=lambda e, _row=row: _tablet_add_card(_row),
+                                            height=32,
+                                        ),
+                                    ],
+                                    spacing=6,
+                                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                                ),
+                                padding=ft.padding.symmetric(horizontal=6, vertical=4),
+                                border=ft.border.only(bottom=ft.BorderSide(1, with_opacity(0.1, COLORS.WHITE))),
+                            )
+                        )
+                    picker_column.controls = items or [ft.Text("카드 없음")]
+
+                def _on_tablet_deck_search_change(e) -> None:
+                    query = e.control.value or ""
+                    deck_search_state["query"] = query
+                    try:
+                        rows = list_cards_for_deck(get_conn(), limit=5000, query=query.strip())
+                        deck_cards_state["rows"] = rows
+                    except Exception:
+                        rows = []
+                    _render_tablet_picker_items(rows)
+                    page.update()
+
                 tf_deck_search = ft.TextField(
                     label="카드 검색",
+                    value=deck_search_state.get("query") or "",
                     border_radius=28,
                     border=ft.InputBorder.OUTLINE,
                     content_padding=ft.padding.symmetric(horizontal=20, vertical=10),
-                    on_change=lambda e: _on_tablet_deck_search_change(e),
+                    on_change=_on_tablet_deck_search_change,
                 )
 
-                def _on_tablet_deck_search_change(e) -> None:
-                    query = (e.control.value or "").strip()
-                    try:
-                        rows = list_cards_for_deck(get_conn(), limit=800, query=query)
-                        deck_cards_state["rows"] = rows
-                    except Exception:
-                        pass
-                    build_layout(force=True)
-                    page.update()
-
-                card_rows = deck_cards_state.get("rows") or []
-                picker_items: list[ft.Control] = []
-                for row in card_rows:
-                    picker_items.append(
-                        ft.Container(
-                            content=ft.Row(
-                                [
-                                    ft.Text(row.get("card_number") or "", width=90, size=12),
-                                    ft.Text(row.get("name") or "", expand=True, size=12),
-                                    ft.ElevatedButton(
-                                        "추가",
-                                        on_click=lambda e, _row=row: _tablet_add_card(_row),
-                                        height=32,
-                                    ),
-                                ],
-                                spacing=6,
-                                vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                            ),
-                            padding=ft.padding.symmetric(horizontal=6, vertical=4),
-                            border=ft.border.only(bottom=ft.BorderSide(1, with_opacity(0.1, COLORS.WHITE))),
-                        )
-                    )
-
-                def _tablet_add_card(row: dict) -> None:
-                    try_add_card_to_deck(row)
-                    build_layout(force=True)
-                    page.update()
+                _render_tablet_picker_items(deck_cards_state.get("rows") or [])
 
                 left_panel = ft.Column(
                     [
                         tf_deck_search,
-                        ft.Column(
-                            picker_items or [ft.Text("카드 없음")],
-                            scroll=ft.ScrollMode.AUTO,
-                            expand=True,
-                            spacing=0,
-                        ),
+                        picker_column,
                     ],
                     spacing=8,
                     expand=True,
@@ -2213,7 +2390,8 @@ def launch_app(db_path: str) -> None:
                         decks.append(payload)
                     else:
                         decks = [payload if int(d.get("id", -1)) == int(deck_id) else d for d in decks]
-                    save_decks(decks)
+                    if not save_decks(decks):
+                        return
                     show_toast("덱이 저장되었습니다.", duration_ms=1200)
                     deck_screen_state["deck_id"] = None
                     deck_editor_state["title"] = ""
@@ -2234,7 +2412,7 @@ def launch_app(db_path: str) -> None:
                         ft.Row(
                             [
                                 ft.Text(f"오시 {oshi_count}/1"),
-                                ft.Text(f"엘 {yell_count}/20"),
+                                ft.Text(f"옐 {yell_count}/20"),
                                 ft.Text(f"기타 {main_count}/50"),
                             ],
                             spacing=14,
@@ -2313,7 +2491,7 @@ def launch_app(db_path: str) -> None:
                     deck_editor_state["title"] = "새 덱"
                     deck_editor_state["entries"] = []
                     try:
-                        rows = list_cards_for_deck(get_conn(), limit=800)
+                        rows = list_cards_for_deck(get_conn(), limit=5000)
                         deck_cards_state["rows"] = rows
                     except Exception:
                         pass
@@ -2339,7 +2517,7 @@ def launch_app(db_path: str) -> None:
                         open_deck_editor(int(selected_deck.get("id")))
                         tablet_tab_state["tab"] = 1
                         try:
-                            rows = list_cards_for_deck(get_conn(), limit=800)
+                            rows = list_cards_for_deck(get_conn(), limit=5000)
                             deck_cards_state["rows"] = rows
                         except Exception:
                             pass
@@ -2349,7 +2527,8 @@ def launch_app(db_path: str) -> None:
                     def _tablet_delete_deck(e=None) -> None:
                         did = int(selected_deck.get("id", -1))
                         decks2 = [d for d in load_decks() if int(d.get("id", -1)) != did]
-                        save_decks(decks2)
+                        if not save_decks(decks2):
+                            return
                         tablet_deck_preview_state["deck"] = None
                         build_layout(force=True)
                         page.update()
@@ -2452,7 +2631,20 @@ def launch_app(db_path: str) -> None:
                 return
 
             if mobile:
-                btn_menu.visible = show_hamburger_menu
+                def _toggle_mobile_dropdown(e=None) -> None:
+                    mobile_dropdown_state["open"] = not mobile_dropdown_state["open"]
+                    build_layout(force=True)
+                    page.update()
+
+                def _set_mobile_search_mode(mode: str) -> None:
+                    if search_mode_state["value"] == mode:
+                        return
+                    search_mode_state["value"] = mode
+                    if (tf_search.value or "").strip():
+                        mobile_dropdown_state["open"] = True
+                    refresh_list()
+
+                btn_menu.visible = True
                 lv.expand = True
                 lv.scroll = ft.ScrollMode.AUTO
                 detail_lv.expand = True
@@ -2465,108 +2657,164 @@ def launch_app(db_path: str) -> None:
                 top_row = ft.Row(
                     [
                         tf_search,
+                        ft.TextButton("덱", on_click=lambda e: open_deck_list_screen()),
                         btn_menu,
                     ],
-                    spacing=8,
+                    spacing=4,
                     vertical_alignment=ft.CrossAxisAlignment.CENTER,
                 )
 
-                if image_zoom_state["enabled"] and not image_panel_state["collapsed"]:
-                    list_expand = 18
-                    image_expand = 64
-                    detail_expand = 18
-                else:
-                    list_expand = 34
-                    image_expand = 38
-                    detail_expand = 28
-
-                list_section = ft.Container(
-                    content=ft.Column(
-                        [
-                            ft.Column([ft.Text("목록", weight=ft.FontWeight.BOLD, size=13), ft.Divider(height=1, thickness=1)], spacing=2),
-                            ft.Container(
-                                content=lv,
-                                expand=True,
-                                padding=10,
-                                border=ft.border.all(1, with_opacity(0.15, COLORS.WHITE)),
-                                border_radius=10,
+                mode_chips: list[ft.Control] = []
+                for mode_val, label in ((SEARCH_MODE_PARTIAL, "일부 일치"), (SEARCH_MODE_EXACT, "정확 일치")):
+                    is_active = search_mode_state["value"] == mode_val
+                    mode_chips.append(
+                        ft.Container(
+                            content=ft.Text(
+                                label,
+                                size=11,
+                                weight=ft.FontWeight.BOLD if is_active else ft.FontWeight.NORMAL,
+                                color=COLORS.WHITE if is_active else COLORS.GREY_400,
                             ),
-                        ],
-                        spacing=6,
-                        expand=True,
-                    ),
-                    expand=list_expand,
+                            bgcolor=with_opacity(0.28, COLORS.BLUE_400) if is_active else with_opacity(0.08, COLORS.WHITE),
+                            border=ft.border.all(1, COLORS.BLUE_400 if is_active else with_opacity(0.2, COLORS.WHITE)),
+                            border_radius=14,
+                            padding=ft.padding.symmetric(horizontal=10, vertical=4),
+                            on_click=lambda e, _m=mode_val: _set_mobile_search_mode(_m),
+                        )
+                    )
+
+                dropdown_toggle = ft.TextButton(
+                    f"목록 {len(results_state['rows'])}건 {'▴' if mobile_dropdown_state['open'] else '▾'}",
+                    on_click=_toggle_mobile_dropdown,
+                )
+                mode_row = ft.Row(
+                    [ft.Row(mode_chips, spacing=6), dropdown_toggle],
+                    alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
                 )
 
-                image_section: ft.Control
+                body_items: list[ft.Control] = []
+                if mobile_dropdown_state["open"]:
+                    body_items.append(
+                        ft.Container(
+                            content=lv,
+                            height=230,
+                            padding=8,
+                            border=ft.border.all(1, with_opacity(0.25, COLORS.BLUE_200)),
+                            border_radius=10,
+                        )
+                    )
+
                 if has_selected_card():
-                    image_content: ft.Control
                     if image_panel_state["collapsed"]:
-                        image_content = ft.Container(
-                            content=ft.Text("이미지를 접었습니다.", color=COLORS.GREY_400),
-                            alignment=ALIGN_CENTER,
-                            expand=True,
+                        hero_block: ft.Control = ft.Container(
+                            content=ft.Row(
+                                [
+                                    ft.Text(
+                                        f"{selected_card_number['no']} · {selected_card_name['value']}",
+                                        weight=ft.FontWeight.BOLD,
+                                        expand=True,
+                                    ),
+                                    ft.TextButton("이미지 펼치기", on_click=toggle_image_panel),
+                                ],
+                                alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                            ),
                             border=ft.border.all(1, with_opacity(0.15, COLORS.WHITE)),
                             border_radius=10,
+                            padding=ft.padding.symmetric(horizontal=10, vertical=6),
                         )
                     else:
-                        image_content = ft.Container(
-                            content=img_container,
+                        hero_block = ft.Container(
+                            content=ft.Row(
+                                [
+                                    ft.Container(content=img_container, width=124, height=174),
+                                    ft.Column(
+                                        [
+                                            ft.Text(
+                                                selected_card_number["no"],
+                                                size=11,
+                                                color=COLORS.BLUE_200,
+                                                weight=ft.FontWeight.W_600,
+                                            ),
+                                            ft.Text(
+                                                selected_card_name["value"] or selected_card_number["no"],
+                                                size=15,
+                                                weight=ft.FontWeight.BOLD,
+                                            ),
+                                            build_search_rarity_selector(),
+                                            ft.Row(
+                                                [
+                                                    ft.TextButton("확대", on_click=on_image_tap),
+                                                    ft.TextButton("접기", on_click=toggle_image_panel),
+                                                ],
+                                                spacing=4,
+                                            ),
+                                        ],
+                                        spacing=6,
+                                        expand=True,
+                                    ),
+                                ],
+                                spacing=10,
+                                vertical_alignment=ft.CrossAxisAlignment.START,
+                            ),
+                            border=ft.border.all(1, with_opacity(0.15, COLORS.WHITE)),
+                            border_radius=10,
+                            padding=8,
+                        )
+                    body_items.append(hero_block)
+                    body_items.append(ft.Text("효과", weight=ft.FontWeight.BOLD, size=13))
+                    body_items.append(
+                        ft.Container(
+                            content=detail_lv,
                             expand=True,
+                            padding=10,
                             border=ft.border.all(1, with_opacity(0.15, COLORS.WHITE)),
                             border_radius=10,
                         )
-
-                    image_section = ft.Container(
-                        content=ft.Column(
-                            [
-                                image_section_header_mobile(),
-                                build_search_rarity_selector(),
-                                image_content,
-                            ],
-                            spacing=6,
-                            expand=True,
-                        ),
-                        expand=12 if image_panel_state["collapsed"] else image_expand,
                     )
                 else:
-                    image_section = ft.Container(content=ft.Column([], spacing=0), expand=0)
+                    body_items.append(
+                        ft.Container(
+                            content=ft.Text("상단 검색창에서 카드번호·이름·태그를 검색하세요.", color=COLORS.GREY_400),
+                            border=ft.border.all(1, with_opacity(0.15, COLORS.WHITE)),
+                            border_radius=10,
+                            padding=12,
+                        )
+                    )
 
-                detail_section = ft.Container(
-                    content=ft.Column(
-                        [
-                            ft.Column([ft.Text("효과", weight=ft.FontWeight.BOLD, size=13), ft.Divider(height=1, thickness=1)], spacing=2),
+                mobile_controls: list[ft.Control] = [
+                    top_row,
+                    mode_row,
+                    update_status,
+                    ft.Divider(height=1),
+                    ft.Column(body_items, expand=True, spacing=8),
+                ]
+                if recent_cards_state:
+                    recent_chips: list[ft.Control] = [ft.Text("최근", size=11, color=COLORS.GREY_400)]
+                    for item in recent_cards_state:
+                        pid = int(item.get("print_id") or 0)
+                        label = (item.get("card_number") or item.get("name") or "").strip()
+                        if not label:
+                            continue
+                        is_active = selected_print_id["id"] == pid
+                        recent_chips.append(
                             ft.Container(
-                                content=detail_lv,
-                                expand=True,
-                                padding=10,
-                                border=ft.border.all(1, with_opacity(0.15, COLORS.WHITE)),
-                                border_radius=10,
-                            ),
-                        ],
-                        spacing=6,
-                        expand=True,
-                    ),
-                    expand=detail_expand if not image_panel_state["collapsed"] else 54,
-                )
+                                content=ft.Text(
+                                    label,
+                                    size=11,
+                                    weight=ft.FontWeight.BOLD if is_active else ft.FontWeight.NORMAL,
+                                ),
+                                bgcolor=with_opacity(0.25, COLORS.BLUE_400) if is_active else with_opacity(0.08, COLORS.WHITE),
+                                border=ft.border.all(1, COLORS.BLUE_400 if is_active else with_opacity(0.2, COLORS.WHITE)),
+                                border_radius=14,
+                                padding=ft.padding.symmetric(horizontal=10, vertical=4),
+                                on_click=lambda e, _pid=pid: show_detail(_pid, close_mobile_dropdown=True),
+                            )
+                        )
+                    mobile_controls.append(ft.Divider(height=1))
+                    mobile_controls.append(ft.Row(recent_chips, scroll=ft.ScrollMode.AUTO, spacing=6))
 
-                mobile_controls = [list_section]
-                if has_selected_card():
-                    mobile_controls.append(image_section)
-                mobile_controls.append(detail_section)
-
-                mobile_sections = ft.Column(mobile_controls, expand=True, spacing=8)
-
-                mobile_root = ft.Column(
-                    [
-                        top_row,
-                        update_status,
-                        ft.Divider(height=1),
-                        mobile_sections,
-                    ],
-                    expand=True,
-                    spacing=8,
-                )
+                mobile_root = ft.Column(mobile_controls, expand=True, spacing=6)
 
                 page.add(
                     ft.SafeArea(

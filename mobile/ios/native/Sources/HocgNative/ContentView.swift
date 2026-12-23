@@ -2,6 +2,7 @@ import SwiftUI
 import Foundation
 import Photos
 import UniformTypeIdentifiers
+import ImageIO
 
 private let sectionLabels: [String] = [
     "서포트 / 아이템",
@@ -200,6 +201,8 @@ struct ContentView: View {
     @StateObject private var viewModel = HocgViewModel()
     @State private var showingMenu = false
     @State private var imageExpanded = false
+    @State private var searchDropdownOpen = false
+    @State private var recentCards: [PrintRow] = []
     @State private var koExpanded = true
     @State private var jaExpanded = false
     @State private var showingDeckList = false
@@ -291,34 +294,46 @@ struct ContentView: View {
         let url: URL
     }
 
+    private func isYellCardNumber(_ cardNumber: String) -> Bool {
+        let trimmed = cardNumber.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 3 else { return false }
+        let prefix = trimmed.prefix(2).uppercased()
+        let thirdIndex = trimmed.index(trimmed.startIndex, offsetBy: 2)
+        return prefix == "HY" && trimmed[thirdIndex].isNumber
+    }
+
     private func isOshi(_ card: DeckCardCandidate) -> Bool {
         card.cardType.contains("오시") || card.cardType.contains("推し")
     }
 
     private func isYell(_ card: DeckCardCandidate) -> Bool {
-        if card.cardNumber.uppercased().hasPrefix("HY") {
+        if isOshi(card) {
+            return false
+        }
+        if isYellCardNumber(card.cardNumber) {
             return true
         }
         let c = card.color.lowercased()
         let t = card.cardType.lowercased()
-        return c.contains("옐") || c.contains("yell") || c.contains("エール") || t.contains("yell") || t.contains("エール")
+        return c.contains("옐") || c.contains("엘") || c.contains("yell") || c.contains("エール")
+            || t.contains("옐") || t.contains("엘") || t.contains("yell") || t.contains("エール")
     }
 
     private func hasUnlimitedPerCardRule(_ card: DeckCardCandidate) -> Bool {
         let normalizedKo = card.koText
             .lowercased()
-            .replacingOccurrences(of: " ", with: "")
-            .replacingOccurrences(of: "　", with: "")
+            .filter { !$0.isWhitespace }
         let normalizedJa = card.jaText
-            .replacingOccurrences(of: " ", with: "")
-            .replacingOccurrences(of: "　", with: "")
-        return normalizedKo.contains("이카드는갯수제한이없다")
+            .filter { !$0.isWhitespace }
+        return normalizedKo.contains("덱에몇장이라도넣을수있")
+            || normalizedKo.contains("이카드는갯수제한이없다")
             || normalizedKo.contains("이카드는수량제한이없다")
             || normalizedKo.contains("갯수제한이없다")
             || normalizedKo.contains("수량제한이없다")
             || normalizedKo.contains("몇장이라도넣을수있다")
             || normalizedKo.contains("갯수상관없이여러장넣을수있다")
             || normalizedKo.contains("수량상관없이여러장넣을수있다")
+            || normalizedJa.contains("デッキに何枚でも入れられる")
             || (normalizedJa.contains("何枚でも") && normalizedJa.contains("入れられる"))
     }
 
@@ -345,20 +360,27 @@ struct ContentView: View {
         return 4
     }
 
+    private func totalQuantity(_ entries: [DeckEntryState]) -> Int {
+        entries.reduce(0) { total, entry in
+            let (next, overflow) = total.addingReportingOverflow(max(0, entry.qty))
+            return overflow ? Int.max : next
+        }
+    }
+
     private var deckOshiCount: Int {
-        deckEntries.filter { isOshi($0.card) }.map(\.qty).reduce(0, +)
+        totalQuantity(deckEntries.filter { isOshi($0.card) })
     }
 
     private var deckYellCount: Int {
-        deckEntries.filter { isYell($0.card) }.map(\.qty).reduce(0, +)
+        totalQuantity(deckEntries.filter { !isOshi($0.card) && isYell($0.card) })
     }
 
     private var deckMainCount: Int {
-        deckEntries.filter { !isOshi($0.card) && !isYell($0.card) }.map(\.qty).reduce(0, +)
+        totalQuantity(deckEntries.filter { !isOshi($0.card) && !isYell($0.card) })
     }
 
     private var deckTotalCount: Int {
-        deckEntries.map(\.qty).reduce(0, +)
+        totalQuantity(deckEntries)
     }
 
     private func openDeckBuilder() {
@@ -499,9 +521,9 @@ struct ContentView: View {
 
     private func unresolvedDeckCard(for entry: DeckEntryRecord) -> DeckCardCandidate {
         let cardNumber = entry.cardNumber.isEmpty ? "UNKNOWN-\(entry.printId)" : entry.cardNumber
-        let inferredType = cardNumber.uppercased().hasPrefix("HY") ? "エール" : ""
+        let inferredType = isYellCardNumber(cardNumber) ? "エール" : ""
         let inferredRarity = entry.selectedRarity ?? ""
-        let inferredId = entry.printId > 0 ? entry.printId : Int64(-abs(cardNumber.hashValue == 0 ? 1 : cardNumber.hashValue))
+        let inferredId = entry.printId > 0 ? entry.printId : Int64(cardNumber.hashValue | Int.min)
         return DeckCardCandidate(
             printId: inferredId,
             cardNumber: cardNumber,
@@ -509,7 +531,7 @@ struct ContentView: View {
             nameKo: "미복원 카드",
             imageUrl: "",
             cardType: inferredType,
-            color: inferredType.isEmpty ? "" : "엘",
+            color: inferredType.isEmpty ? "" : "옐",
             rarity: inferredRarity,
             koText: "업데이트 후 현재 DB와 매칭되지 않아 원본 덱 엔트리를 보존한 카드입니다.",
             jaText: "",
@@ -518,8 +540,8 @@ struct ContentView: View {
     }
 
     private func resolveDeckStates(from records: [SavedDeckRecord], cards: [DeckCardCandidate]) -> [SavedDeckState] {
-        let byPrintId = Dictionary(uniqueKeysWithValues: cards.map { ($0.printId, $0) })
-        let byCardNumber = Dictionary(uniqueKeysWithValues: cards.map { ($0.cardNumber.uppercased(), $0) })
+        let byPrintId = Dictionary(cards.map { ($0.printId, $0) }, uniquingKeysWith: { first, _ in first })
+        let byCardNumber = Dictionary(cards.map { ($0.cardNumber.uppercased(), $0) }, uniquingKeysWith: { first, _ in first })
         return records.compactMap { record in
             let resolvedEntries = record.entries.compactMap { entry -> DeckEntryState? in
                 guard entry.qty > 0 else { return nil }
@@ -550,9 +572,17 @@ struct ContentView: View {
         }
     }
 
-    private func persistSavedDecks() {
+    @discardableResult
+    private func persistSavedDecks(revertingTo previous: [SavedDeckState]? = nil) -> Bool {
         let records = makeDeckRecords(from: savedDecks)
-        _ = deckStorage.saveLibrary(DeckLibraryRecord(decks: records))
+        let saved = deckStorage.saveLibrary(DeckLibraryRecord(decks: records))
+        if !saved {
+            if let previous {
+                savedDecks = previous
+            }
+            showDeckToast("덱 저장에 실패했습니다. 저장 공간과 권한을 확인해 주세요.")
+        }
+        return saved
     }
 
     private func loadSavedDecks() async {
@@ -567,6 +597,7 @@ struct ContentView: View {
         let cards = await viewModel.searchDeckCards("", limit: 5000)
         let importedStates = resolveDeckStates(from: records, cards: cards)
         guard !importedStates.isEmpty else { return 0 }
+        let previous = savedDecks
         for deck in importedStates {
             if let idx = savedDecks.firstIndex(where: { $0.id == deck.id }) {
                 savedDecks[idx] = deck
@@ -574,8 +605,7 @@ struct ContentView: View {
                 savedDecks.append(deck)
             }
         }
-        persistSavedDecks()
-        return importedStates.count
+        return persistSavedDecks(revertingTo: previous) ? importedStates.count : 0
     }
 
     private func importDeckLibraryFromText() {
@@ -713,7 +743,7 @@ struct ContentView: View {
         }
 
         let allCards = await viewModel.searchDeckCards("", limit: 5000)
-        let byCardNumber = Dictionary(uniqueKeysWithValues: allCards.map { ($0.cardNumber.uppercased(), $0) })
+        let byCardNumber = Dictionary(allCards.map { ($0.cardNumber.uppercased(), $0) }, uniquingKeysWith: { first, _ in first })
 
         var entries: [(cardNumber: String, qty: Int, card: DeckCardCandidate)] = []
         if let card = byCardNumber[holoDuelDeck.oshiCardNumber.uppercased()] {
@@ -762,7 +792,7 @@ struct ContentView: View {
         }
 
         let allCards = await viewModel.searchDeckCards("", limit: 5000)
-        let byCardNumber = Dictionary(uniqueKeysWithValues: allCards.map { ($0.cardNumber.uppercased(), $0) })
+        let byCardNumber = Dictionary(allCards.map { ($0.cardNumber.uppercased(), $0) }, uniquingKeysWith: { first, _ in first })
         var entries: [(cardNumber: String, qty: Int, card: DeckCardCandidate)] = []
 
         if let card = byCardNumber[holoDeltaDeck.oshiCardNumber.uppercased()] {
@@ -811,7 +841,7 @@ struct ContentView: View {
         do {
             let bushiDeck = try await DeckCodeConverter.fetchBushiDeck(codeOrURL: raw)
             let allCards = await viewModel.searchDeckCards("", limit: 5000)
-            let byCardNumber = Dictionary(uniqueKeysWithValues: allCards.map { ($0.cardNumber.uppercased(), $0) })
+            let byCardNumber = Dictionary(allCards.map { ($0.cardNumber.uppercased(), $0) }, uniquingKeysWith: { first, _ in first })
             let entries: [(cardNumber: String, qty: Int, card: DeckCardCandidate)] =
                 (bushiDeck.pList + bushiDeck.list + bushiDeck.subList).compactMap { bc in
                     guard let card = byCardNumber[bc.cardNumber.uppercased()] else { return nil }
@@ -840,7 +870,7 @@ struct ContentView: View {
 
     private func mergeHoloDuelDeck(_ holoDuelDeck: DeckCodeConverter.HoloDuelDeck) async -> Bool {
         let allCards = await viewModel.searchDeckCards("", limit: 5000)
-        let byCardNumber = Dictionary(uniqueKeysWithValues: allCards.map { ($0.cardNumber.uppercased(), $0) })
+        let byCardNumber = Dictionary(allCards.map { ($0.cardNumber.uppercased(), $0) }, uniquingKeysWith: { first, _ in first })
 
         var entries: [DeckEntryState] = []
 
@@ -863,15 +893,15 @@ struct ContentView: View {
 
         guard !entries.isEmpty else { return false }
 
+        let previous = savedDecks
         let newDeck = SavedDeckState(id: UUID(), title: "가져온 덱", entries: entries)
         savedDecks.append(newDeck)
-        persistSavedDecks()
-        return true
+        return persistSavedDecks(revertingTo: previous)
     }
 
     private func mergeBushiDeck(_ bushiDeck: DeckCodeConverter.BushiDeck) async -> Bool {
         let allCards = await viewModel.searchDeckCards("", limit: 5000)
-        let byCardNumber = Dictionary(uniqueKeysWithValues: allCards.map { ($0.cardNumber.uppercased(), $0) })
+        let byCardNumber = Dictionary(allCards.map { ($0.cardNumber.uppercased(), $0) }, uniquingKeysWith: { first, _ in first })
 
         var entries: [DeckEntryState] = []
         for bc in bushiDeck.pList + bushiDeck.list + bushiDeck.subList {
@@ -883,15 +913,15 @@ struct ContentView: View {
         guard !entries.isEmpty else { return false }
 
         let title = bushiDeck.title.isEmpty ? "부시나비 덱" : bushiDeck.title
+        let previous = savedDecks
         let newDeck = SavedDeckState(id: UUID(), title: title, entries: entries)
         savedDecks.append(newDeck)
-        persistSavedDecks()
-        return true
+        return persistSavedDecks(revertingTo: previous)
     }
 
     private func mergeHoloDeltaDeck(_ holoDeltaDeck: DeckCodeConverter.HoloDeltaDeck) async -> Bool {
         let allCards = await viewModel.searchDeckCards("", limit: 5000)
-        let byCardNumber = Dictionary(uniqueKeysWithValues: allCards.map { ($0.cardNumber.uppercased(), $0) })
+        let byCardNumber = Dictionary(allCards.map { ($0.cardNumber.uppercased(), $0) }, uniquingKeysWith: { first, _ in first })
 
         func selectedRarity(for card: DeckCardCandidate, artIndex: Int) -> String? {
             guard artIndex >= 0, artIndex < card.illustrations.count else { return nil }
@@ -943,10 +973,10 @@ struct ContentView: View {
 
         guard !entries.isEmpty else { return false }
         let title = (holoDeltaDeck.deckName ?? "홀로델타 덱").trimmingCharacters(in: .whitespacesAndNewlines)
+        let previous = savedDecks
         let newDeck = SavedDeckState(id: UUID(), title: title.isEmpty ? "홀로델타 덱" : title, entries: entries)
         savedDecks.append(newDeck)
-        persistSavedDecks()
-        return true
+        return persistSavedDecks(revertingTo: previous)
     }
 
     // MARK: - 홀로듀얼 코드 내보내기
@@ -1014,6 +1044,10 @@ struct ContentView: View {
     }
 
     private func exportDeckImage(_ deck: SavedDeckState) {
+        guard !deck.entries.isEmpty, deck.entries.count <= 200 else {
+            showDeckToast("이미지로 내보낼 수 있는 카드 항목 수를 초과했습니다.")
+            return
+        }
         Task {
             await MainActor.run {
                 showDeckToast("덱 이미지를 생성하는 중입니다...")
@@ -1059,18 +1093,31 @@ struct ContentView: View {
     }
 
     private func loadDeckImages(for deck: SavedDeckState) async -> [Int64: UIImage] {
-        let unique = Dictionary(uniqueKeysWithValues: deck.entries.map { ($0.card.printId, $0.effectiveImageUrl) })
+        let unique = Dictionary(deck.entries.map { ($0.card.printId, $0.effectiveImageUrl) }, uniquingKeysWith: { first, _ in first })
         return await withTaskGroup(of: (Int64, UIImage?).self) { group in
             for (printId, imageURL) in unique {
                 group.addTask {
                     guard let url = URL(string: imageURL) else {
                         return (printId, nil)
                     }
-                    guard let (data, _) = try? await URLSession.shared.data(from: url),
-                          let image = UIImage(data: data) else {
+                    var request = URLRequest(url: url)
+                    request.timeoutInterval = 20
+                    guard let (file, response) = try? await URLSession.shared.download(for: request) else {
                         return (printId, nil)
                     }
-                    return (printId, image)
+                    defer { try? FileManager.default.removeItem(at: file) }
+                    guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                          let attributes = try? FileManager.default.attributesOfItem(atPath: file.path),
+                          let size = attributes[.size] as? NSNumber, size.int64Value <= 5 * 1024 * 1024,
+                          let source = CGImageSourceCreateWithURL(file as CFURL, nil),
+                          let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                              kCGImageSourceCreateThumbnailFromImageAlways: true,
+                              kCGImageSourceThumbnailMaxPixelSize: 210,
+                              kCGImageSourceCreateThumbnailWithTransform: true,
+                          ] as CFDictionary) else {
+                        return (printId, nil)
+                    }
+                    return (printId, UIImage(cgImage: thumbnail))
                 }
             }
             var result: [Int64: UIImage] = [:]
@@ -1085,7 +1132,7 @@ struct ContentView: View {
 
     private func buildDeckGridImage(deck: SavedDeckState, images: [Int64: UIImage]) -> UIImage? {
         let entries = deck.entries
-        guard !entries.isEmpty else { return nil }
+        guard !entries.isEmpty, entries.count <= 200 else { return nil }
 
         let oshiEntries = entries.filter { isOshi($0.card) }
         let yellEntries = entries.filter { !isOshi($0.card) && isYell($0.card) }
@@ -1145,7 +1192,11 @@ struct ContentView: View {
             sectionSpacing +
             mainGridHeight +
             padding
-        let renderer = UIGraphicsImageRenderer(size: CGSize(width: canvasWidth, height: canvasHeight))
+        guard canvasWidth * canvasHeight * 4 <= 32 * 1024 * 1024 else { return nil }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: canvasWidth, height: canvasHeight), format: format)
 
         return renderer.image { context in
             let cg = context.cgContext
@@ -1343,20 +1394,29 @@ struct ContentView: View {
             return
         }
         if let idx = savedDecks.firstIndex(where: { $0.id == id }) {
+            let previous = savedDecks
             savedDecks[idx].title = title
-            persistSavedDecks()
+            persistSavedDecks(revertingTo: previous)
         }
         renamingDeckID = nil
     }
 
     private func removeDeck(_ id: UUID) {
+        let previous = savedDecks
+        let previousEditingID = editingDeckID
+        let previousEntries = deckEntries
+        let previousTitle = deckTitle
         savedDecks.removeAll { $0.id == id }
         if editingDeckID == id {
             editingDeckID = nil
             deckEntries = []
             deckTitle = "새 덱"
         }
-        persistSavedDecks()
+        if !persistSavedDecks(revertingTo: previous) {
+            editingDeckID = previousEditingID
+            deckEntries = previousEntries
+            deckTitle = previousTitle
+        }
     }
 
     var body: some View {
@@ -1663,26 +1723,77 @@ struct ContentView: View {
         cachedHighlightRegex = highlight
     }
 
-    private func mobileLayout(screenHeight: CGFloat) -> some View {
-        let rawListHeight = scaledHeight(screenHeight: screenHeight, ratio: 0.30, minHeight: 190, maxHeight: 360)
-        let listHeight = snappedListPanelHeight(rawListHeight)
-        let imageHeight = scaledHeight(screenHeight: screenHeight, ratio: 0.45, minHeight: 240, maxHeight: 560)
+    private func recordRecentCard(printId: Int64) {
+        guard let matched = viewModel.state.results.first(where: { $0.printId == printId }) else { return }
+        recentCards.removeAll { $0.printId == printId }
+        recentCards.insert(matched, at: 0)
+        if recentCards.count > 8 {
+            recentCards.removeLast(recentCards.count - 8)
+        }
+    }
 
-        return ScrollView {
-            VStack(alignment: .leading, spacing: 8) {
+    private func pickCard(_ printId: Int64) {
+        searchDropdownOpen = false
+        dismissKeyboard()
+        recordRecentCard(printId: printId)
+        viewModel.onSelectPrint(printId)
+    }
+
+    private func displayName(for row: PrintRow) -> String {
+        switch selectedPreferredLanguage {
+        case .korean:
+            let k = DatabaseRepository.cleanDisplayName(row.nameKo)
+            return k.isEmpty ? (row.nameJa.isEmpty ? "(이름 없음)" : row.nameJa) : k
+        case .japanese:
+            return row.nameJa.isEmpty ? (row.nameKo.isEmpty ? "(이름 없음)" : DatabaseRepository.cleanDisplayName(row.nameKo)) : row.nameJa
+        }
+    }
+
+    private func mobileLayout(screenHeight: CGFloat) -> some View {
+        let selectedRow = viewModel.state.results.first(where: { $0.printId == viewModel.state.selectedPrintId })
+            ?? recentCards.first(where: { $0.printId == viewModel.state.selectedPrintId })
+        let heroName = selectedRow.map(displayName(for:)) ?? viewModel.state.selectedCardNumber
+
+        return VStack(spacing: 0) {
+            // 항시 상단 고정 검색 헤더
+            VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 8) {
-                    TextField(
-                        "카드번호 / 이름 / 태그 / 한국어 본문 검색",
-                        text: Binding(
-                            get: { viewModel.state.searchQuery },
-                            set: { viewModel.onSearchQueryChanged($0) }
+                    HStack(spacing: 6) {
+                        Image(systemName: "magnifyingglass")
+                            .foregroundColor(.secondary)
+                        TextField(
+                            "카드번호 / 이름 / 태그 검색",
+                            text: Binding(
+                                get: { viewModel.state.searchQuery },
+                                set: { next in
+                                    viewModel.onSearchQueryChanged(next)
+                                    searchDropdownOpen = !next.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                }
+                            )
                         )
-                    )
-                    .textFieldStyle(.plain)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 9)
+                        .textFieldStyle(.plain)
+                        .disabled(viewModel.state.updateRunning)
+
+                        if !viewModel.state.searchQuery.isEmpty {
+                            Button {
+                                searchDropdownOpen = false
+                                viewModel.onSearchQueryChanged("")
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundColor(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
                     .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
                     .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).stroke(Color(.separator), lineWidth: 1))
+
+                    ModernActionButton("덱", compact: true) {
+                        dismissKeyboard()
+                        openDeckBuilder()
+                    }
                     .disabled(viewModel.state.updateRunning)
 
                     Button {
@@ -1695,44 +1806,176 @@ struct ContentView: View {
                     .disabled(viewModel.state.updateRunning)
                 }
 
-                updateStatusBlock
+                // 검색 모드 + 목록 드롭다운 토글
+                HStack(spacing: 6) {
+                    ForEach([(SearchMode.partial, "일부 일치"), (SearchMode.exact, "정확 일치")], id: \.1) { mode, label in
+                        let selected = viewModel.state.searchMode == mode
+                        Button {
+                            viewModel.onSearchModeChanged(mode)
+                            if !viewModel.state.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                searchDropdownOpen = true
+                            }
+                        } label: {
+                            Text(label)
+                                .font(.caption.weight(selected ? .bold : .regular))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .background(selected ? Color.accentColor.opacity(0.22) : Color(.secondarySystemBackground), in: Capsule())
+                                .overlay(Capsule().stroke(selected ? Color.accentColor : Color(.separator), lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(viewModel.state.updateRunning)
+                    }
 
-                Divider()
-
-                Text("목록")
-                    .font(.headline)
-                panel(height: listHeight) {
-                    resultsList
-                }
-
-                HStack {
-                    Text("이미지")
-                        .font(.headline)
                     Spacer()
-                    ModernActionButton(viewModel.state.imageCollapsed ? "이미지 펼치기" : "이미지 접기", compact: true) {
-                        viewModel.onToggleImagePanel()
+
+                    if !viewModel.state.results.isEmpty || !viewModel.state.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Button {
+                            searchDropdownOpen.toggle()
+                        } label: {
+                            HStack(spacing: 3) {
+                                Text("목록 \(viewModel.state.results.count)건")
+                                    .font(.caption.weight(.semibold))
+                                Image(systemName: searchDropdownOpen ? "chevron.up" : "chevron.down")
+                                    .font(.caption2)
+                            }
+                            .foregroundColor(.accentColor)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                        }
+                        .buttonStyle(.plain)
                     }
                 }
 
-                if viewModel.state.imageCollapsed {
-                    Text("이미지를 접었습니다.")
-                        .font(.footnote)
-                        .foregroundColor(.secondary)
-                } else {
-                    searchRaritySelector
-                    panel(height: imageHeight) {
-                        imagePanel
-                    }
-                }
-
-                Text("효과")
-                    .font(.headline)
-                panel(height: nil) {
-                    detailPanel(scrollable: false)
-                }
+                updateStatusBlock
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
+
+            Divider()
+
+            // 본문: 히어로 카드 뷰 + 넉넉한 효과 영역 + 드롭다운 오버레이
+            ZStack(alignment: .top) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 10) {
+                        if viewModel.state.selectedPrintId == nil {
+                            panel(height: nil) {
+                                Text("상단 검색창에서 카드번호·이름·태그를 검색하세요.")
+                                    .font(.subheadline)
+                                    .foregroundColor(.secondary)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        } else {
+                            if viewModel.state.imageCollapsed {
+                                panel(height: nil) {
+                                    HStack {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            if !viewModel.state.selectedCardNumber.isEmpty {
+                                                Text(viewModel.state.selectedCardNumber)
+                                                    .font(.caption2)
+                                                    .foregroundColor(.accentColor)
+                                            }
+                                            Text(heroName)
+                                                .font(.subheadline.weight(.bold))
+                                                .lineLimit(1)
+                                        }
+                                        Spacer()
+                                        ModernActionButton("이미지 펼치기", compact: true) {
+                                            viewModel.onToggleImagePanel()
+                                        }
+                                    }
+                                }
+                            } else {
+                                panel(height: nil) {
+                                    HStack(alignment: .top, spacing: 12) {
+                                        imagePanel
+                                            .frame(width: 132, height: 185)
+                                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                                        VStack(alignment: .leading, spacing: 8) {
+                                            if !viewModel.state.selectedCardNumber.isEmpty {
+                                                Text(viewModel.state.selectedCardNumber)
+                                                    .font(.caption.weight(.semibold))
+                                                    .padding(.horizontal, 8)
+                                                    .padding(.vertical, 3)
+                                                    .background(Color.blue.opacity(0.18), in: RoundedRectangle(cornerRadius: 8))
+                                            }
+                                            Text(heroName)
+                                                .font(.headline)
+                                                .lineLimit(2)
+
+                                            searchRaritySelector
+
+                                            HStack(spacing: 6) {
+                                                ModernActionButton("확대", compact: true) {
+                                                    imageExpanded = true
+                                                }
+                                                ModernActionButton("접기", compact: true) {
+                                                    viewModel.onToggleImagePanel()
+                                                }
+                                            }
+                                        }
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                    }
+                                }
+                            }
+
+                            Text("효과")
+                                .font(.headline)
+                            panel(height: nil) {
+                                detailPanel(scrollable: false)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                }
+
+                if searchDropdownOpen && (!viewModel.state.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !viewModel.state.results.isEmpty) {
+                    resultsList
+                        .padding(8)
+                        .frame(maxWidth: .infinity, maxHeight: 280, alignment: .top)
+                        .background(Color(.systemBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color(.separator), lineWidth: 1))
+                        .shadow(color: Color.black.opacity(0.16), radius: 8, x: 0, y: 4)
+                        .padding(.horizontal, 10)
+                        .padding(.top, 4)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .onChange(of: viewModel.state.selectedPrintId) { newId in
+                if let newId {
+                    recordRecentCard(printId: newId)
+                }
+            }
+
+            if !recentCards.isEmpty {
+                Divider()
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        Text("최근")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                        ForEach(recentCards) { item in
+                            let active = viewModel.state.selectedPrintId == item.printId
+                            let label = item.cardNumber.isEmpty ? displayName(for: item) : item.cardNumber
+                            Button {
+                                pickCard(item.printId)
+                            } label: {
+                                Text(label)
+                                    .font(.caption2.weight(active ? .bold : .regular))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 4)
+                                    .background(active ? Color.accentColor.opacity(0.22) : Color(.secondarySystemBackground), in: Capsule())
+                                    .overlay(Capsule().stroke(active ? Color.accentColor : Color(.separator), lineWidth: 1))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                }
+            }
         }
     }
 
@@ -1800,7 +2043,7 @@ struct ContentView: View {
                             }
                             .background(isSelected ? Color.blue.opacity(0.20) : Color.clear, in: RoundedRectangle(cornerRadius: 8))
                             .contentShape(Rectangle())
-                            .onTapGesture { viewModel.onSelectPrint(row.printId) }
+                            .onTapGesture { pickCard(row.printId) }
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -2649,15 +2892,17 @@ struct ContentView: View {
                         title: deckTitle.isEmpty ? "덱" : deckTitle,
                         entries: normalized
                     )
+                    let previous = savedDecks
                     if let idx = savedDecks.firstIndex(where: { $0.id == targetID }) {
                         savedDecks[idx] = snapshot
                     } else {
                         savedDecks.append(snapshot)
                     }
                     editingDeckID = targetID
-                    persistSavedDecks()
-                    showingDeckEditor = false
-                    showingDeckList = true
+                    if persistSavedDecks(revertingTo: previous) {
+                        showingDeckEditor = false
+                        showingDeckList = true
+                    }
                 }
             }
             HStack {

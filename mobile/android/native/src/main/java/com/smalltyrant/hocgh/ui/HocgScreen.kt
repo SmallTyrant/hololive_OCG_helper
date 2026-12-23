@@ -35,6 +35,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -47,9 +48,11 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.BrokenImage
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Remove
@@ -68,6 +71,7 @@ import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
@@ -122,6 +126,7 @@ import com.smalltyrant.hocgh.model.IllustrationOption
 import com.smalltyrant.hocgh.model.ImageState
 import com.smalltyrant.hocgh.model.DeckLibraryRecord
 import com.smalltyrant.hocgh.model.PrintRow
+import com.smalltyrant.hocgh.model.SearchMode
 import com.smalltyrant.hocgh.model.DeckCardCandidate
 import com.smalltyrant.hocgh.model.SavedDeckRecord
 import kotlinx.coroutines.Dispatchers
@@ -315,7 +320,7 @@ private data class DeckUi(
 
 private fun unresolvedDeckCard(entry: DeckEntryRecord): DeckCardCandidate {
     val cardNumber = entry.cardNumber.ifBlank { "UNKNOWN-${entry.printId}" }
-    val inferredType = if (cardNumber.uppercase().startsWith("HY")) "エール" else ""
+    val inferredType = if (isYellCardNumber(cardNumber)) "エール" else ""
     val inferredRarity = entry.selectedRarity.orEmpty()
     val inferredId = if (entry.printId > 0) entry.printId else -kotlin.math.abs(cardNumber.hashCode().toLong()).coerceAtLeast(1L)
     return DeckCardCandidate(
@@ -325,7 +330,7 @@ private fun unresolvedDeckCard(entry: DeckEntryRecord): DeckCardCandidate {
         nameKo = "미복원 카드",
         imageUrl = "",
         cardType = inferredType,
-        color = if (inferredType.isNotEmpty()) "엘" else "",
+        color = if (inferredType.isNotEmpty()) "옐" else "",
         rarity = inferredRarity,
         koText = "업데이트 후 현재 DB와 매칭되지 않아 원본 덱 엔트리를 보존한 카드입니다.",
         jaText = "",
@@ -333,31 +338,40 @@ private fun unresolvedDeckCard(entry: DeckEntryRecord): DeckCardCandidate {
     )
 }
 
+private fun isYellCardNumber(cardNumber: String): Boolean {
+    val cn = cardNumber.trim()
+    return cn.length >= 3 && cn.startsWith("HY", ignoreCase = true) && cn[2].isDigit()
+}
+
 private fun isOshi(card: DeckCardCandidate): Boolean = card.cardType.contains("오시") || card.cardType.contains("推し")
 private fun isYell(card: DeckCardCandidate): Boolean {
-    if (card.cardNumber.uppercase().startsWith("HY")) {
+    if (isOshi(card)) {
+        return false
+    }
+    if (isYellCardNumber(card.cardNumber)) {
         return true
     }
     val c = card.color.lowercase()
     val t = card.cardType.lowercase()
-    return c.contains("옐") || c.contains("yell") || c.contains("エール") || t.contains("yell") || t.contains("エール")
+    return c.contains("옐") || c.contains("엘") || c.contains("yell") || c.contains("エール") ||
+        t.contains("옐") || t.contains("엘") || t.contains("yell") || t.contains("エール")
 }
 
 private fun hasUnlimitedPerCardRule(card: DeckCardCandidate): Boolean {
     val normalizedKo = card.koText
         .lowercase()
-        .replace(" ", "")
-        .replace("　", "")
+        .filterNot { it.isWhitespace() }
     val normalizedJa = card.jaText
-        .replace(" ", "")
-        .replace("　", "")
-    return normalizedKo.contains("이카드는갯수제한이없다") ||
+        .filterNot { it.isWhitespace() }
+    return normalizedKo.contains("덱에몇장이라도넣을수있") ||
+        normalizedKo.contains("이카드는갯수제한이없다") ||
         normalizedKo.contains("이카드는수량제한이없다") ||
         normalizedKo.contains("갯수제한이없다") ||
         normalizedKo.contains("수량제한이없다") ||
         normalizedKo.contains("몇장이라도넣을수있다") ||
         normalizedKo.contains("갯수상관없이여러장넣을수있다") ||
         normalizedKo.contains("수량상관없이여러장넣을수있다") ||
+        normalizedJa.contains("デッキに何枚でも入れられる") ||
         (normalizedJa.contains("何枚でも") && normalizedJa.contains("入れられる"))
 }
 
@@ -388,7 +402,7 @@ private fun blockReason(entries: List<DeckEntryUi>, card: DeckCardCandidate): St
         return "이 카드는 최대 ${perCardLimit}장까지만 편성 가능합니다."
     }
     val oshi = entries.filter { isOshi(it.card) }.sumOf { it.qty }
-    val yell = entries.filter { isYell(it.card) }.sumOf { it.qty }
+    val yell = entries.filter { !isOshi(it.card) && isYell(it.card) }.sumOf { it.qty }
     val main = entries.filter { !isOshi(it.card) && !isYell(it.card) }.sumOf { it.qty }
     if (isOshi(card) && oshi >= 1) {
         return "오시는 1장만 편성 가능합니다."
@@ -540,6 +554,7 @@ private suspend fun buildDeckExportBitmap(
 ): Bitmap? {
     val entries = deck.entries
     if (entries.isEmpty()) return null
+    if (entries.size > 200) return null
 
     val oshiEntries = entries.filter { isOshi(it.card) }
     val yellEntries = entries.filter { !isOshi(it.card) && isYell(it.card) }
@@ -594,7 +609,16 @@ private suspend fun buildDeckExportBitmap(
         sectionSpacing +
         mainGridH +
         padding
-    val bitmap = Bitmap.createBitmap(canvasW, canvasH, Bitmap.Config.ARGB_8888)
+    // Bound the canvas and retained card thumbnails before allocating either.
+    val estimatedBytes = canvasW.toLong() * canvasH * 4L +
+        entries.size.toLong() * cardW * cardH * 4L
+    val budget = minOf(32L * 1024 * 1024, Runtime.getRuntime().maxMemory() / 8)
+    if (canvasH <= 0 || estimatedBytes > budget) return null
+    val bitmap = try {
+        Bitmap.createBitmap(canvasW, canvasH, Bitmap.Config.ARGB_8888)
+    } catch (_: OutOfMemoryError) {
+        return null
+    }
     val canvas = Canvas(bitmap)
     canvas.drawColor(Color.WHITE)
 
@@ -1049,9 +1073,10 @@ fun HocgScreen(
                     entries = entries,
                     updatedAt = System.currentTimeMillis(),
                 )
+                val previous = savedDecks.toList()
                 savedDecks.add(deck)
-                withContext(Dispatchers.IO) {
-                    deckStorage.saveLibrary(DeckLibraryRecord(decks = toDeckRecords(savedDecks)))
+                if (!persistSavedDecks(previous)) {
+                    error("덱 저장에 실패했습니다.")
                 }
                 deckImportText = ""
                 showingDeckImportDialog = false
@@ -1061,6 +1086,21 @@ fun HocgScreen(
                 snackbarHostState.showSnackbar("홀로델타 불러오기 실패: ${e.message?.take(80)}")
             }
         }
+    }
+
+    suspend fun persistSavedDecks(previous: List<DeckUi>? = null): Boolean {
+        val snapshot = toDeckRecords(savedDecks.toList())
+        val saved = withContext(Dispatchers.IO) {
+            deckStorage.saveLibrary(DeckLibraryRecord(decks = snapshot))
+        }
+        if (!saved) {
+            if (previous != null) {
+                savedDecks.clear()
+                savedDecks.addAll(previous)
+            }
+            snackbarHostState.showSnackbar("덱 저장에 실패했습니다. 저장 공간과 권한을 확인해 주세요.")
+        }
+        return saved
     }
 
     val openDeckBuilder: () -> Unit = {
@@ -1175,10 +1215,9 @@ fun HocgScreen(
                         if (targetId != null && title.isNotEmpty()) {
                             val idx = savedDecks.indexOfFirst { it.id == targetId }
                             if (idx >= 0) {
+                                val previous = savedDecks.toList()
                                 savedDecks[idx] = savedDecks[idx].copy(title = title, updatedAt = System.currentTimeMillis())
-                                scope.launch(Dispatchers.IO) {
-                                    deckStorage.saveLibrary(DeckLibraryRecord(decks = toDeckRecords(savedDecks)))
-                                }
+                                scope.launch { persistSavedDecks(previous) }
                             }
                         }
                         renamingDeckId = null
@@ -1417,10 +1456,12 @@ fun HocgScreen(
                                         snackbarHostState.showSnackbar("카드 정보를 찾을 수 없습니다.")
                                     } else {
                                         val deck = DeckUi(id = java.util.UUID.randomUUID().toString(), title = "가져온 덱", entries = entries, updatedAt = System.currentTimeMillis())
+                                        val previous = savedDecks.toList()
                                         savedDecks.add(deck)
-                                        withContext(Dispatchers.IO) { deckStorage.saveLibrary(DeckLibraryRecord(decks = toDeckRecords(savedDecks))) }
-                                        deckImportText = ""
-                                        snackbarHostState.showSnackbar("홀로듀얼 덱 가져오기가 완료되었습니다.")
+                                        if (persistSavedDecks(previous)) {
+                                            deckImportText = ""
+                                            snackbarHostState.showSnackbar("홀로듀얼 덱 가져오기가 완료되었습니다.")
+                                        }
                                     }
                                     return@launch
                                 }
@@ -1436,9 +1477,10 @@ fun HocgScreen(
                                     val existing = savedDecks.indexOfFirst { it.id == deck.id }
                                     if (existing >= 0) savedDecks[existing] = deck else savedDecks.add(deck)
                                 }
-                                withContext(Dispatchers.IO) { deckStorage.saveLibrary(DeckLibraryRecord(decks = toDeckRecords(savedDecks))) }
-                                deckImportText = ""
-                                snackbarHostState.showSnackbar("덱 가져오기가 완료되었습니다.")
+                                if (persistSavedDecks()) {
+                                    deckImportText = ""
+                                    snackbarHostState.showSnackbar("덱 가져오기가 완료되었습니다.")
+                                }
                             }
                             DeckImportMode.HOLODELTA -> scope.launch {
                                 runCatching {
@@ -1492,9 +1534,10 @@ fun HocgScreen(
                                         entries = entries,
                                         updatedAt = System.currentTimeMillis(),
                                     )
+                                    val previous = savedDecks.toList()
                                     savedDecks.add(deck)
-                                    withContext(Dispatchers.IO) {
-                                        deckStorage.saveLibrary(DeckLibraryRecord(decks = toDeckRecords(savedDecks)))
+                                    if (!persistSavedDecks(previous)) {
+                                        error("덱 저장에 실패했습니다.")
                                     }
                                     deckImportText = ""
                                 }.onSuccess {
@@ -1515,10 +1558,12 @@ fun HocgScreen(
                                     if (entries.isEmpty()) error("카드 정보를 찾을 수 없습니다.")
                                     val title = bushiDeck.title.ifBlank { "부시나비 덱" }
                                     val deck = DeckUi(id = java.util.UUID.randomUUID().toString(), title = title, entries = entries, updatedAt = System.currentTimeMillis())
+                                    val previous = savedDecks.toList()
                                     savedDecks.add(deck)
-                                    withContext(Dispatchers.IO) { deckStorage.saveLibrary(DeckLibraryRecord(decks = toDeckRecords(savedDecks))) }
-                                    deckImportText = ""
-                                    snackbarHostState.showSnackbar("부시나비 덱 가져오기가 완료되었습니다.")
+                                    if (persistSavedDecks(previous)) {
+                                        deckImportText = ""
+                                        snackbarHostState.showSnackbar("부시나비 덱 가져오기가 완료되었습니다.")
+                                    }
                                 }.onFailure { e ->
                                     snackbarHostState.showSnackbar("부시나비 불러오기 실패: ${e.message?.take(80)}")
                                 }
@@ -1733,21 +1778,33 @@ fun HocgScreen(
                         scope.launch {
                             snackbarHostState.showSnackbar("덱 이미지를 생성하는 중입니다...")
                             val bitmap = withContext(Dispatchers.IO) {
-                                buildDeckExportBitmap(
-                                    context = context,
-                                    imageLoader = imageLoader,
-                                    deck = deck,
-                                )
+                                try {
+                                    buildDeckExportBitmap(
+                                        context = context,
+                                        imageLoader = imageLoader,
+                                        deck = deck,
+                                    )
+                                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                                    throw cancelled
+                                } catch (_: OutOfMemoryError) {
+                                    null
+                                } catch (_: Exception) {
+                                    null
+                                }
                             }
                             if (bitmap == null) {
                                 snackbarHostState.showSnackbar("덱 이미지 생성에 실패했습니다.")
                                 return@launch
                             }
-                            val ok = saveDeckBitmapToGallery(
-                                context = context,
-                                deckTitle = deck.title,
-                                bitmap = bitmap,
-                            )
+                            val ok = try {
+                                saveDeckBitmapToGallery(
+                                    context = context,
+                                    deckTitle = deck.title,
+                                    bitmap = bitmap,
+                                )
+                            } finally {
+                                bitmap.recycle()
+                            }
                             snackbarHostState.showSnackbar(
                                 if (ok) "덱 이미지가 갤러리에 저장되었습니다." else "덱 이미지 저장에 실패했습니다. 권한을 확인해 주세요."
                             )
@@ -1771,15 +1828,14 @@ fun HocgScreen(
                         renamingDeckTitle = deck.title
                     },
                     onDelete = { deck ->
+                        val previous = savedDecks.toList()
                         savedDecks.removeAll { it.id == deck.id }
                         if (editingDeckId == deck.id) {
                             editingDeckId = null
                             deckDraft.clear()
                             deckTitle = "새 덱"
                         }
-                        scope.launch(Dispatchers.IO) {
-                            deckStorage.saveLibrary(DeckLibraryRecord(decks = toDeckRecords(savedDecks)))
-                        }
+                        scope.launch { persistSavedDecks(previous) }
                     },
                 )
             } else if (showDeckEditor) {
@@ -1808,6 +1864,7 @@ fun HocgScreen(
                             entries = snapshot,
                             updatedAt = now,
                         )
+                        val previous = savedDecks.toList()
                         val existing = savedDecks.indexOfFirst { it.id == targetId }
                         if (existing >= 0) {
                             savedDecks[existing] = deck
@@ -1815,11 +1872,12 @@ fun HocgScreen(
                             savedDecks.add(deck)
                         }
                         editingDeckId = targetId
-                        scope.launch(Dispatchers.IO) {
-                            deckStorage.saveLibrary(DeckLibraryRecord(decks = toDeckRecords(savedDecks)))
+                        scope.launch {
+                            if (persistSavedDecks(previous)) {
+                                showDeckEditor = false
+                                showDeckList = true
+                            }
                         }
-                        showDeckEditor = false
-                        showDeckList = true
                     },
                     onSearchQueryChange = {
                         deckSearchQuery = it
@@ -1854,6 +1912,11 @@ fun HocgScreen(
                     state = state,
                     innerPadding = innerPadding,
                     onSearchQueryChanged = viewModel::onSearchQueryChanged,
+                    onSearchModeChanged = viewModel::onSearchModeChanged,
+                    onOpenDeckBuilder = {
+                        focusManager.clearFocus()
+                        openDeckBuilder()
+                    },
                     onOpenMenu = { scope.launch { drawerState.open() } },
                     onDismissKeyboard = { focusManager.clearFocus() },
                     onSelectPrint = viewModel::onSelectPrint,
@@ -2057,7 +2120,7 @@ private fun DeckEditorScreen(
 ) {
     val focusManager = LocalFocusManager.current
     val oshi = entries.filter { isOshi(it.card) }.sumOf { it.qty }
-    val yell = entries.filter { isYell(it.card) }.sumOf { it.qty }
+    val yell = entries.filter { !isOshi(it.card) && isYell(it.card) }.sumOf { it.qty }
     val main = entries.filter { !isOshi(it.card) && !isYell(it.card) }.sumOf { it.qty }
     val total = entries.sumOf { it.qty }
     Column(modifier = Modifier.fillMaxSize().padding(innerPadding).padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -2262,6 +2325,8 @@ private fun MobileLayout(
     state: HocgUiState,
     innerPadding: androidx.compose.foundation.layout.PaddingValues,
     onSearchQueryChanged: (String) -> Unit,
+    onSearchModeChanged: (SearchMode) -> Unit,
+    onOpenDeckBuilder: () -> Unit,
     onOpenMenu: () -> Unit,
     onDismissKeyboard: () -> Unit,
     onSelectPrint: (Long) -> Unit,
@@ -2270,9 +2335,35 @@ private fun MobileLayout(
     preferredLanguage: PreferredLanguage,
     multiWordTags: List<String> = emptyList(),
 ) {
-    val listHeight = snappedListHeightDp(scaledHeightDp(ratio = 0.30f, minPx = 190, maxPx = 360))
-    val imageHeight = scaledHeightDp(ratio = 0.45f, minPx = 240, maxPx = 560)
     var imageExpanded by rememberSaveable { mutableStateOf(false) }
+    var dropdownExpanded by rememberSaveable { mutableStateOf(false) }
+    val recentCards = remember { mutableStateListOf<PrintRow>() }
+
+    LaunchedEffect(state.searchQuery) {
+        if (state.searchQuery.isNotBlank()) {
+            dropdownExpanded = true
+        }
+    }
+
+    LaunchedEffect(state.selectedPrintId, state.results) {
+        val pid = state.selectedPrintId ?: return@LaunchedEffect
+        val matched = state.results.firstOrNull { it.printId == pid } ?: return@LaunchedEffect
+        recentCards.removeAll { it.printId == pid }
+        recentCards.add(0, matched)
+        while (recentCards.size > 8) {
+            recentCards.removeAt(recentCards.lastIndex)
+        }
+    }
+
+    val selectedRow = state.results.firstOrNull { it.printId == state.selectedPrintId }
+        ?: recentCards.firstOrNull { it.printId == state.selectedPrintId }
+    val selectedDisplayName = selectedRow?.let { row ->
+        when (preferredLanguage) {
+            PreferredLanguage.KOREAN -> DbRepository.cleanDisplayName(row.nameKo).ifBlank { row.nameJa }
+            PreferredLanguage.JAPANESE -> row.nameJa.ifBlank { DbRepository.cleanDisplayName(row.nameKo) }
+        }
+    }.orEmpty().ifBlank { state.selectedCardNumber }
+
     val selectAdjacentRarity = remember(state.selectedRarity, state.selectedImageUrl, state.selectedIllustrations) {
         { direction: Int ->
             selectAdjacentIllustration(
@@ -2285,29 +2376,52 @@ private fun MobileLayout(
         }
     }
 
-    Box(modifier = Modifier.fillMaxSize()) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-                .padding(horizontal = 10.dp, vertical = 6.dp)
-                .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
+    val onPickCard: (Long) -> Unit = { printId ->
+        dropdownExpanded = false
+        onDismissKeyboard()
+        onSelectPrint(printId)
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(innerPadding)
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        // 항시 상단 고정 검색 헤더
         Row(
+            modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             OutlinedTextField(
                 modifier = Modifier.weight(1f),
                 value = state.searchQuery,
-                onValueChange = onSearchQueryChanged,
-                label = { Text("카드번호 / 이름 / 태그 / 한국어 본문 검색") },
+                onValueChange = { next ->
+                    onSearchQueryChanged(next)
+                    if (next.isNotBlank()) dropdownExpanded = true
+                },
+                label = { Text("카드번호 / 이름 / 태그 검색") },
                 enabled = !state.updateRunning,
                 singleLine = true,
                 shape = RoundedCornerShape(28.dp),
+                trailingIcon = {
+                    if (state.searchQuery.isNotEmpty()) {
+                        IconButton(onClick = {
+                            dropdownExpanded = false
+                            onSearchQueryChanged("")
+                        }) {
+                            Icon(Icons.Default.Close, contentDescription = "검색어 지우기")
+                        }
+                    }
+                },
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
                 keyboardActions = KeyboardActions(onDone = { onDismissKeyboard() }),
+            )
+            ModernActionButton(
+                text = "덱",
+                onClick = onOpenDeckBuilder,
             )
             IconButton(
                 onClick = {
@@ -2320,92 +2434,295 @@ private fun MobileLayout(
             }
         }
 
-        UpdateStatusBlock(state)
-
-        HorizontalDivider()
-
-        Text("목록", style = MaterialTheme.typography.titleSmall)
-        Panel(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(listHeight),
-        ) {
-            ResultsList(
-                state = state,
-                onSelect = onSelectPrint,
-                preferredLanguage = preferredLanguage,
-                multiWordTags = multiWordTags,
-            )
-        }
-
+        // 콤팩트 검색 모드 + 결과 드롭다운 토글
         Row(
             modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text("이미지", style = MaterialTheme.typography.titleSmall)
-            ModernActionButton(
-                text = if (state.imageCollapsed) "이미지 펼치기" else "이미지 접기",
-                onClick = onToggleImagePanel,
-            )
-        }
-
-        if (state.imageCollapsed) {
-            Text("이미지를 접었습니다.", style = MaterialTheme.typography.bodySmall)
-        } else {
-            SearchRaritySelector(
-                selectedRarity = state.selectedRarity,
-                illustrations = state.selectedIllustrations,
-                fallbackImageUrl = state.selectedImageUrl,
-                onSelect = onSelectIllustration,
-            )
-            Panel(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(imageHeight),
-            ) {
-                ImagePanel(
-                    imageState = state.imageState,
-                    onTap = { imageExpanded = true },
-                    onSwipeRarity = selectAdjacentRarity,
-                )
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                listOf(
+                    SearchMode.PARTIAL to "일부 일치",
+                    SearchMode.EXACT to "정확 일치",
+                ).forEach { (mode, label) ->
+                    val selected = state.searchMode == mode
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(
+                                if (selected) MaterialTheme.colorScheme.primaryContainer
+                                else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+                            )
+                            .border(
+                                BorderStroke(
+                                    1.dp,
+                                    if (selected) MaterialTheme.colorScheme.primary
+                                    else MaterialTheme.colorScheme.outlineVariant,
+                                ),
+                                RoundedCornerShape(16.dp),
+                            )
+                            .clickable(enabled = !state.updateRunning) {
+                                onSearchModeChanged(mode)
+                                if (state.searchQuery.isNotBlank()) dropdownExpanded = true
+                            }
+                            .padding(horizontal = 10.dp, vertical = 4.dp),
+                    ) {
+                        Text(
+                            text = label,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                            color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
             }
-        }
-
-        Text("효과", style = MaterialTheme.typography.titleSmall)
-        Panel(modifier = Modifier.fillMaxWidth()) {
-            DetailPanel(
-                koText = state.detailKoText,
-                jaText = state.detailJaText,
-                detailLoading = state.detailLoading,
-                preferredLanguage = preferredLanguage,
-                scrollable = false,
-                multiWordTags = multiWordTags,
-            )
-        }
-
-        if (imageExpanded) {
-            Dialog(
-                onDismissRequest = { imageExpanded = false },
-                properties = DialogProperties(usePlatformDefaultWidth = false),
-            ) {
-                Box(
+            if (state.results.isNotEmpty() || state.searchQuery.isNotBlank()) {
+                Row(
                     modifier = Modifier
-                        .fillMaxSize()
-                        .background(androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.92f))
-                        .padding(16.dp),
-                    contentAlignment = Alignment.Center,
+                        .clip(RoundedCornerShape(16.dp))
+                        .clickable { dropdownExpanded = !dropdownExpanded }
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
-                    ImagePanel(
-                        imageState = state.imageState,
-                        onTap = { imageExpanded = false },
-                        onSwipeRarity = selectAdjacentRarity,
+                    Text(
+                        text = "목록 ${state.results.size}건",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    Icon(
+                        imageVector = if (dropdownExpanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
+                        contentDescription = if (dropdownExpanded) "목록 접기" else "목록 펼치기",
+                        modifier = Modifier.size(16.dp),
+                        tint = MaterialTheme.colorScheme.primary,
                     )
                 }
             }
         }
+
+        UpdateStatusBlock(state)
+        HorizontalDivider()
+
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (state.selectedPrintId == null) {
+                    Panel(modifier = Modifier.fillMaxWidth()) {
+                        Text(
+                            text = "상단 검색창에서 카드번호·이름·태그를 검색하세요.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.outline,
+                        )
+                    }
+                } else {
+                    if (state.imageCollapsed) {
+                        Panel(modifier = Modifier.fillMaxWidth()) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    if (state.selectedCardNumber.isNotBlank()) {
+                                        Text(
+                                            text = state.selectedCardNumber,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.primary,
+                                        )
+                                    }
+                                    Text(
+                                        text = selectedDisplayName,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                ModernActionButton(
+                                    text = "이미지 펼치기",
+                                    onClick = onToggleImagePanel,
+                                )
+                            }
+                        }
+                    } else {
+                        Panel(modifier = Modifier.fillMaxWidth()) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                verticalAlignment = Alignment.Top,
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .width(132.dp)
+                                        .height(185.dp)
+                                        .clip(RoundedCornerShape(8.dp)),
+                                ) {
+                                    ImagePanel(
+                                        imageState = state.imageState,
+                                        onTap = { imageExpanded = true },
+                                        onSwipeRarity = selectAdjacentRarity,
+                                    )
+                                }
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    if (state.selectedCardNumber.isNotBlank()) {
+                                        Box(
+                                            modifier = Modifier
+                                                .background(MaterialTheme.colorScheme.secondaryContainer, RoundedCornerShape(8.dp))
+                                                .padding(horizontal = 8.dp, vertical = 3.dp),
+                                        ) {
+                                            Text(
+                                                text = state.selectedCardNumber,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.SemiBold,
+                                            )
+                                        }
+                                    }
+                                    Text(
+                                        text = selectedDisplayName,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    SearchRaritySelector(
+                                        selectedRarity = state.selectedRarity,
+                                        illustrations = state.selectedIllustrations,
+                                        fallbackImageUrl = state.selectedImageUrl,
+                                        onSelect = onSelectIllustration,
+                                    )
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        ModernActionButton(
+                                            text = "확대",
+                                            onClick = { imageExpanded = true },
+                                        )
+                                        ModernActionButton(
+                                            text = "접기",
+                                            onClick = onToggleImagePanel,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Text("효과", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                    Panel(modifier = Modifier.fillMaxWidth()) {
+                        DetailPanel(
+                            koText = state.detailKoText,
+                            jaText = state.detailJaText,
+                            detailLoading = state.detailLoading,
+                            preferredLanguage = preferredLanguage,
+                            scrollable = false,
+                            multiWordTags = multiWordTags,
+                        )
+                    }
+                }
+            }
+
+            if (dropdownExpanded && (state.searchQuery.isNotBlank() || state.results.isNotEmpty())) {
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 280.dp)
+                        .align(Alignment.TopCenter),
+                    shape = RoundedCornerShape(12.dp),
+                    shadowElevation = 6.dp,
+                    tonalElevation = 2.dp,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                ) {
+                    Box(modifier = Modifier.padding(8.dp)) {
+                        ResultsList(
+                            state = state,
+                            onSelect = onPickCard,
+                            preferredLanguage = preferredLanguage,
+                            multiWordTags = multiWordTags,
+                        )
+                    }
+                }
+            }
+        }
+
+        if (recentCards.isNotEmpty()) {
+            HorizontalDivider()
+            LazyRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                item {
+                    Text(
+                        text = "최근",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.outline,
+                    )
+                }
+                items(recentCards, key = { it.printId }) { item ->
+                    val label = item.cardNumber.ifBlank {
+                        DbRepository.cleanDisplayName(item.nameKo).ifBlank { item.nameJa }
+                    }
+                    val active = state.selectedPrintId == item.printId
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(
+                                if (active) MaterialTheme.colorScheme.primaryContainer
+                                else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f)
+                            )
+                            .border(
+                                BorderStroke(
+                                    1.dp,
+                                    if (active) MaterialTheme.colorScheme.primary
+                                    else MaterialTheme.colorScheme.outlineVariant,
+                                ),
+                                RoundedCornerShape(14.dp),
+                            )
+                            .clickable { onPickCard(item.printId) }
+                            .padding(horizontal = 10.dp, vertical = 4.dp),
+                    ) {
+                        Text(
+                            text = label,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+        }
     }
-}
+
+    if (imageExpanded) {
+        Dialog(
+            onDismissRequest = { imageExpanded = false },
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.92f))
+                    .padding(16.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                ImagePanel(
+                    imageState = state.imageState,
+                    onTap = { imageExpanded = false },
+                    onSwipeRarity = selectAdjacentRarity,
+                )
+            }
+        }
+    }
 }
 
 @Composable

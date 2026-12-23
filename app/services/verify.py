@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import sqlite3
+from app.services.schema import validate_app_schema
 
 
 def inspect_db(path: str) -> list[str]:
@@ -10,26 +11,14 @@ def inspect_db(path: str) -> list[str]:
         return ["DB 경로가 비어있습니다."]
 
     db_path = Path(path)
-    if not db_path.exists() or not db_path.is_file() or db_path.stat().st_size == 0:
-        return ["DB 파일이 없거나 비어 있습니다."]
-
     try:
-        conn = sqlite3.connect(path)
+        if not db_path.exists() or not db_path.is_file() or db_path.stat().st_size == 0:
+            return ["DB 파일이 없거나 비어 있습니다."]
+        conn = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)
         try:
-            row = conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='prints'"
-            ).fetchone()
-            if not row:
-                issues.append("prints 테이블이 없습니다.")
-            else:
-                cols = {
-                    r[1]
-                    for r in conn.execute("PRAGMA table_info(prints)").fetchall()
-                }
-                required = {"print_id", "card_number", "name_ja", "image_url"}
-                missing = required - cols
-                if missing:
-                    issues.append(f"prints 컬럼 누락: {', '.join(sorted(missing))}")
+            validate_app_schema(conn)
+            if conn.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+                issues.append("DB 무결성 검사를 통과하지 못했습니다.")
         finally:
             conn.close()
     except Exception as ex:

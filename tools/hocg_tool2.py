@@ -1,11 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-hocg_tool.py (fixed parser + safer upsert)
-- Prevents "CARDLIST ーカードリストー" name pollution
-- Skips non-detail pages (must contain カードナンバー with valid card_no)
-- Prevents silent overwrites when card_number duplicates happen
-- Keeps progress logs for Android/Pydroid
+Compatibility CLI and parsing/storage helpers for older maintenance scripts.
+The scrape command delegates to card_pipeline's validated transaction.
 
 Requirements:
   pip install requests beautifulsoup4
@@ -20,14 +17,17 @@ import re
 import sqlite3
 import sys
 import time
-import threading
-from concurrent.futures import ThreadPoolExecutor, as_completed, wait, FIRST_COMPLETED
+from pathlib import Path
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from app.services.schema import init_db
 from dataclasses import dataclass
 from datetime import datetime
 from typing import List, Optional, Set, Tuple
 
 import requests
-from requests.adapters import HTTPAdapter
 from bs4 import BeautifulSoup
 
 BASE = "https://hololive-official-cardgame.com"
@@ -51,151 +51,6 @@ def mask_card_numbers(text: str) -> str:
 def log(msg: str, verbose: bool) -> None:
     if verbose:
         print(mask_card_numbers(msg), flush=True)
-
-_thread_local = threading.local()
-
-def _get_thread_session() -> requests.Session:
-    sess = getattr(_thread_local, "session", None)
-    if sess is None:
-        sess = requests.Session()
-        # Increase connection pool size for parallel fetches.
-        adapter = HTTPAdapter(pool_connections=32, pool_maxsize=32, max_retries=0)
-        sess.mount("https://", adapter)
-        sess.mount("http://", adapter)
-        _thread_local.session = sess
-    return sess
-
-def init_db(conn: sqlite3.Connection) -> None:
-    conn.execute("PRAGMA journal_mode=WAL;")
-    conn.execute("PRAGMA synchronous=NORMAL;")
-    conn.execute("PRAGMA cache_size=-32768;")  # 32 MiB page cache
-    conn.execute("PRAGMA temp_store=MEMORY;")
-    conn.execute("PRAGMA foreign_keys=ON;")
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS meta(
-          key TEXT PRIMARY KEY,
-          value TEXT NOT NULL
-        );
-        """
-    )
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS prints(
-          print_id INTEGER PRIMARY KEY AUTOINCREMENT,
-          card_number TEXT NOT NULL UNIQUE,
-          set_code TEXT,
-          rarity TEXT,
-          color TEXT,
-          card_type TEXT,
-          product TEXT,
-          name_ja TEXT,
-          image_url TEXT,
-          image_sha256 TEXT,
-          detail_id INTEGER,
-          detail_url TEXT,
-          updated_at TEXT NOT NULL
-        );
-        """
-    )
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS card_texts_ja(
-          print_id INTEGER PRIMARY KEY,
-          name TEXT,
-          effect_text TEXT,
-          raw_text TEXT,
-          updated_at TEXT NOT NULL,
-          FOREIGN KEY(print_id) REFERENCES prints(print_id) ON DELETE CASCADE
-        );
-        """
-    )
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS card_texts_ko(
-          print_id INTEGER PRIMARY KEY,
-          name TEXT,
-          effect_text TEXT,
-          memo TEXT,
-          source TEXT DEFAULT 'manual',
-          version INTEGER DEFAULT 1,
-          updated_at TEXT NOT NULL,
-          FOREIGN KEY(print_id) REFERENCES prints(print_id) ON DELETE CASCADE
-        );
-        """
-    )
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS tags(
-          tag_id INTEGER PRIMARY KEY AUTOINCREMENT,
-          tag TEXT NOT NULL UNIQUE,
-          normalized TEXT NOT NULL
-        );
-        """
-    )
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS tags_ja(
-          tag_id INTEGER PRIMARY KEY AUTOINCREMENT,
-          tag TEXT NOT NULL UNIQUE,
-          normalized TEXT NOT NULL
-        );
-        """
-    )
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS tags_ko(
-          tag_id INTEGER PRIMARY KEY AUTOINCREMENT,
-          tag TEXT NOT NULL UNIQUE,
-          normalized TEXT NOT NULL
-        );
-        """
-    )
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS print_tags(
-          print_id INTEGER NOT NULL,
-          tag_id INTEGER NOT NULL,
-          PRIMARY KEY(print_id, tag_id),
-          FOREIGN KEY(print_id) REFERENCES prints(print_id) ON DELETE CASCADE,
-          FOREIGN KEY(tag_id) REFERENCES tags(tag_id) ON DELETE CASCADE
-        );
-        """
-    )
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS raw_snapshots(
-          snapshot_id INTEGER PRIMARY KEY AUTOINCREMENT,
-          print_id INTEGER NOT NULL,
-          fetched_at TEXT NOT NULL,
-          url TEXT NOT NULL,
-          content_sha256 TEXT NOT NULL,
-          raw_html BLOB NOT NULL,
-          FOREIGN KEY(print_id) REFERENCES prints(print_id) ON DELETE CASCADE
-        );
-        """
-    )
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS card_illustrations(
-          illustration_id INTEGER PRIMARY KEY AUTOINCREMENT,
-          card_number     TEXT NOT NULL,
-          rarity          TEXT NOT NULL,
-          manage_id_jp    INTEGER,
-          manage_id_en    INTEGER,
-          image_url       TEXT,
-          is_default      INTEGER NOT NULL DEFAULT 0,
-          UNIQUE(card_number, rarity)
-        );
-        """
-    )
-    conn.execute(
-        """
-        CREATE INDEX IF NOT EXISTS idx_card_illustrations_cn
-        ON card_illustrations(card_number);
-        """
-    )
-    conn.commit()
 
 def normalize_tag(tag: str) -> str:
     t = (tag or "").strip()
@@ -764,288 +619,20 @@ def fetch(
                 continue
             raise last_err
 
-def _fetch_detail_worker(
-    detail_url: str,
-    card_number: str,
-    card_id: str,
-    delay: float,
-    verbose: bool,
-    connect_timeout: float,
-    read_timeout: float,
-    retries: int,
-):
-    if delay:
-        time.sleep(delay)
-    sess = _get_thread_session()
-    if verbose:
-        log(f"[FETCH] detail id={card_id} card={card_number}", True)
-    detail_html = fetch(
-        sess,
-        detail_url,
-        verbose,
-        connect_timeout=connect_timeout,
-        read_timeout=read_timeout,
-        retries=retries,
-    )
-    detail = parse_detail(detail_html, fallback_card_no=card_number, verbose=verbose)
-    return {
-        "detail": detail,
-        "detail_url": detail_url,
-        "card_number": card_number,
-        "card_id": card_id,
-    }
-
-def process_list_page(expansion: str | None, page: int, html: bytes, args, session: requests.Session, conn: sqlite3.Connection) -> Tuple[int, int]:
-    items = parse_list_page(html)
-    exp_label = expansion if expansion else "ALL"
-    log(f"[PAGE] exp={exp_label} page={page} items={len(items)} seen_total={args._seen_total}", True)
-
-    new_items = 0
-    def _log_progress(idx: int, total_in_page: int):
-        elapsed = max(1e-6, time.time() - args._t0)
-        rate = args._seen_total / elapsed
-        log(
-            f"[PROGRESS] exp={exp_label} page={page} ({idx}/{total_in_page}) total={args._seen_total} rate={rate:.2f}/s",
-            True,
-        )
-        if args._total_items:
-            total_seen = max(1, args._seen_total)
-            progress = min(1.0, max(0.0, total_seen / args._total_items))
-            eta = int((args._total_items - total_seen) / rate) if rate > 0 else 0
-            log(
-                f"[PROGRESS_PCT] stage=scrape exp={exp_label} pct={progress*100:.2f} eta={eta}",
-                True,
-            )
-
-    def _handle_detail(detail, it_card_number: str, it_card_id: str, detail_url: str):
-        nonlocal new_items
-        if not detail:
-            log(f"[SKIP] exp={exp_label} id={it_card_id} (no valid card detail)", True)
-            return 0
-
-        detail["detail_id"] = int(it_card_id)
-        detail["detail_url"] = detail_url
-        if expansion:
-            detail["set_code"] = expansion
-        else:
-            card_no = (detail.get("card_number") or it_card_number or "").strip()
-            detail["set_code"] = card_no.split("-", 1)[0] if "-" in card_no else ""
-
-        final_card_number = detail.get("card_number") or it_card_number
-        print_id = upsert_print(conn, final_card_number, detail)
-        upsert_text_ja(conn, print_id, detail.get("name") or "", detail.get("raw_text") or "")
-        replace_print_tags(conn, print_id, detail.get("tags") or [])
-        # 크롤링 시 card_illustrations 테이블도 동시 업데이트
-        upsert_illustration_from_crawl(
-            conn,
-            final_card_number,
-            detail.get("detail_id"),
-            detail.get("image_url") or "",
-        )
-
-        return 1
-
-    if args.workers > 1:
-        futures = []
-        future_meta = {}
-        future_started = {}
-        with ThreadPoolExecutor(max_workers=args.workers) as ex:
-            for idx, it in enumerate(items, 1):
-                if it.card_id in args._seen_ids:
-                    continue
-                args._seen_ids.add(it.card_id)
-                new_items += 1
-
-                if idx == 1 or idx % 20 == 0 or idx == len(items):
-                    _log_progress(idx, len(items))
-
-                detail_url = f"{BASE}/cardlist/?id={it.card_id}&view=text"
-                f = ex.submit(
-                    _fetch_detail_worker,
-                    detail_url,
-                    it.card_number,
-                    it.card_id,
-                    args.delay,
-                    args.verbose,
-                    args.connect_timeout,
-                    args.read_timeout,
-                    args.retries,
-                )
-                futures.append(f)
-                future_meta[f] = (it.card_id, it.card_number, detail_url)
-                future_started[f] = time.monotonic()
-
-            pending = set(futures)
-            while pending:
-                done, pending = wait(pending, timeout=0.5, return_when=FIRST_COMPLETED)
-                for f in done:
-                    try:
-                        result = f.result()
-                    except Exception as e:
-                        log(f"[ERROR] fetch detail failed: exp={exp_label} err={e}", True)
-                        continue
-
-                    detail = result["detail"]
-                    detail_url = result["detail_url"]
-                    card_number = result["card_number"]
-                    card_id = result["card_id"]
-                    added = _handle_detail(detail, card_number, card_id, detail_url)
-                    if added:
-                        args._seen_total += 1
-                        if args._seen_total % 50 == 0:
-                            elapsed = max(1e-6, time.time() - args._t0)
-                            rate = args._seen_total / elapsed
-                            log(f"[PROGRESS] total={args._seen_total} rate={rate:.2f}/s", True)
-                            conn.commit()
-                    if args.max_cards and args._seen_total >= args.max_cards:
-                        log(f"[DONE] reached max_cards={args.max_cards}", True)
-                        return new_items, 1
-
-                if args.detail_timeout > 0 and pending:
-                    now = time.monotonic()
-                    timed_out = []
-                    for f in pending:
-                        if now - future_started.get(f, now) > args.detail_timeout:
-                            timed_out.append(f)
-                    for f in timed_out:
-                        card_id, card_number, detail_url = future_meta.get(f, ("?", "?", "?"))
-                        log(
-                            f"[TIMEOUT] detail fetch skipped: exp={exp_label} id={card_id} card={card_number}",
-                            True,
-                        )
-                        f.cancel()
-                        pending.discard(f)
-
-            # all pending handled
-    else:
-        for idx, it in enumerate(items, 1):
-            if it.card_id in args._seen_ids:
-                continue
-            args._seen_ids.add(it.card_id)
-            new_items += 1
-
-            if idx == 1 or idx % 20 == 0 or idx == len(items):
-                _log_progress(idx, len(items))
-
-            detail_url = f"{BASE}/cardlist/?id={it.card_id}&view=text"
-            time.sleep(args.delay)
-
-            try:
-                if args.verbose:
-                    log(f"[FETCH] detail id={it.card_id} card={it.card_number}", True)
-                detail_html = fetch(
-                    session,
-                    detail_url,
-                    args.verbose,
-                    connect_timeout=args.connect_timeout,
-                    read_timeout=args.read_timeout,
-                    retries=args.retries,
-                )
-            except Exception as e:
-                log(f"[ERROR] fetch detail failed: exp={exp_label} {it.card_number} id={it.card_id} err={e}", True)
-                continue
-
-            detail = parse_detail(detail_html, fallback_card_no=it.card_number, verbose=args.verbose)
-            added = _handle_detail(detail, it.card_number, it.card_id, detail_url)
-            if added:
-                args._seen_total += 1
-                if args.max_cards and args._seen_total >= args.max_cards:
-                    log(f"[DONE] reached max_cards={args.max_cards}", True)
-                    return new_items, 1
-
-                if args._seen_total % 50 == 0:
-                    elapsed = max(1e-6, time.time() - args._t0)
-                    rate = args._seen_total / elapsed
-                    log(f"[PROGRESS] total={args._seen_total} rate={rate:.2f}/s", True)
-                    conn.commit()
-
-    conn.commit()
-    return new_items, 0
-
-def scrape_expansion(conn: sqlite3.Connection, session: requests.Session, expansion: str | None, args) -> int:
-    first_url = build_list_url(expansion, 1, "page")
-    first_html = fetch(
-        session,
-        first_url,
-        args.verbose,
-        connect_timeout=args.connect_timeout,
-        read_timeout=args.read_timeout,
-        retries=args.retries,
-    )
-
-    page_param = detect_pagination_param(first_html)
-    exp_label = expansion if expansion else "ALL"
-    log(f"[PAGINATION] exp={exp_label} param='{page_param}'", True)
-    total_pages = detect_max_page(first_html, page_param)
-    args._total_pages = total_pages
-    if total_pages:
-        log(f"[PAGES] exp={exp_label} total_pages={total_pages}", True)
-    total_items = detect_total_count(first_html)
-    args._total_items = total_items
-    if total_items:
-        log(f"[TOTAL] exp={exp_label} items={total_items}", True)
-
-    for page in range(1, args.max_pages + 1):
-        url = build_list_url(expansion, page, page_param)
-        html = first_html if page == 1 else fetch(
-            session,
-            url,
-            args.verbose,
-            connect_timeout=args.connect_timeout,
-            read_timeout=args.read_timeout,
-            retries=args.retries,
-        )
-        new_items, stop = process_list_page(expansion, page, html, args, session, conn)
-        if stop:
-            return 1
-        if new_items == 0:
-            log(f"[DONE] exp={expansion} no new items on page {page}", args.verbose)
-            break
-    return 0
-
 def cmd_scrape(args) -> int:
-    conn = sqlite3.connect(args.db)
-    conn.row_factory = sqlite3.Row
-    init_db(conn)
+    # Keep the old entry point, but use the same validated, transactional importer.
+    from tools.card_pipeline import run_import
+    import json
 
-    args._seen_ids = set()
-    args._seen_total = 0
-    args._t0 = time.time()
-
-    session = requests.Session()
-
-    if args.expansion == "all":
-        exps = sorted(
-            parse_expansion_codes(
-                fetch(
-                    session,
-                    f"{CARDSEARCH_BASE}?view=text",
-                    args.verbose,
-                    connect_timeout=args.connect_timeout,
-                    read_timeout=args.read_timeout,
-                    retries=args.retries,
-                )
-            )
-        )
-        if exps:
-            log(f"[INFO] expansions={len(exps)}", True)
-            for exp in exps:
-                if args.max_cards and args._seen_total >= args.max_cards:
-                    break
-                log(f"[EXP] {exp}", True)
-                stop = scrape_expansion(conn, session, exp, args)
-                if stop:
-                    break
-        else:
-            # Fallback: crawl all cards without expansion filter
-            log("[WARN] expansions not found; fallback to ALL cards", True)
-            scrape_expansion(conn, session, None, args)
-    else:
-        scrape_expansion(conn, session, args.expansion, args)
-
-    conn.commit()
-    conn.close()
+    if args.max_cards:
+        raise ValueError("Partial imports are disabled; use --dry-run to validate a complete expansion")
+    report = run_import(args.db, expansion=args.expansion, delay=args.delay,
+                        timeout=args.read_timeout, retries=args.retries,
+                        max_pages=args.max_pages, cache_dir=args.cache_dir,
+                        offline=args.offline, dry_run=args.dry_run)
+    print(json.dumps(report, ensure_ascii=True, indent=2))
     return 0
+
 
 def cmd_list_exps(args) -> int:
     session = requests.Session()
@@ -1078,13 +665,16 @@ def main() -> int:
     s.set_defaults(func=cmd_scrape)
     s.add_argument("--expansion", default="all", help="Expansion code (or 'all' if your build supports it)")
     s.add_argument("--delay", type=float, default=0.1, help="Delay seconds between detail fetches")
-    s.add_argument("--workers", type=int, default=8, help="Parallel fetch workers (default: 8)")
+    s.add_argument("--workers", type=int, default=8, help="Legacy option; list-page importer is sequential")
     s.add_argument("--max-pages", type=int, default=999)
-    s.add_argument("--max-cards", type=int, default=0)
+    s.add_argument("--max-cards", type=int, default=0, help="Must be 0; partial imports are disabled")
     s.add_argument("--connect-timeout", type=float, default=5.0, help="Connect timeout seconds")
     s.add_argument("--read-timeout", type=float, default=20.0, help="Read timeout seconds")
     s.add_argument("--retries", type=int, default=1, help="Retry count for network errors")
-    s.add_argument("--detail-timeout", type=float, default=15.0, help="Max seconds to wait per detail page")
+    s.add_argument("--detail-timeout", type=float, default=15.0, help="Legacy option; detail fetches are no longer used")
+    s.add_argument("--cache-dir")
+    s.add_argument("--offline", action="store_true")
+    s.add_argument("--dry-run", action="store_true")
     s.add_argument("--verbose", action="store_true")
 
     args = ap.parse_args()
@@ -1092,12 +682,11 @@ def main() -> int:
     if args.cmd == "scrape":
         print(f"[START] db={args.db} delay={args.delay}s max_pages={args.max_pages} max_cards={args.max_cards}", flush=True)
 
-    if args.cmd == "scrape" and args.expansion == "all":
-        # If you want: iterate over expansions. Keeping simple here.
-        # Users can run list-exps then scrape each exp.
-        pass
-
-    return args.func(args)
+    try:
+        return args.func(args)
+    except (ValueError, requests.RequestException, sqlite3.Error, OSError) as ex:
+        print(f"[ERROR] {ex}", file=sys.stderr)
+        return 1
 
 if __name__ == "__main__":
     sys.exit(main())

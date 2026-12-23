@@ -50,6 +50,12 @@ final class HocgViewModel: ObservableObject {
         refreshList()
     }
 
+    func onSearchModeChanged(_ mode: SearchMode) {
+        guard state.searchMode != mode else { return }
+        state.searchMode = mode
+        refreshList()
+    }
+
     func onSelectPrint(_ printId: Int64) {
         if state.selectedPrintId == printId, state.detailLoading {
             return
@@ -297,7 +303,9 @@ final class HocgViewModel: ObservableObject {
             }
 
             let rows = await runIO {
-                self.dbRepository.querySuggest(query)
+                self.state.searchMode == .exact
+                    ? self.dbRepository.queryExact(query)
+                    : self.dbRepository.querySuggest(query)
             }
             guard !Task.isCancelled else {
                 return

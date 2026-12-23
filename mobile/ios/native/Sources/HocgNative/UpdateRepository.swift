@@ -1,5 +1,6 @@
 import Foundation
 import SQLite3
+import CryptoKit
 
 private let githubRepo = "SmallTyrant/hololive_OCG_helper"
 private let dbReleaseTag = "DB"
@@ -74,7 +75,7 @@ final class UpdateRepository {
         }
 
         let fm = FileManager.default
-        let tempTarget = targetDBURL.appendingPathExtension("download")
+        let tempTarget = targetDBURL.appendingPathExtension(UUID().uuidString + ".download")
         if fm.fileExists(atPath: tempTarget.path) {
             try? fm.removeItem(at: tempTarget)
         }
@@ -83,15 +84,21 @@ final class UpdateRepository {
         }
 
         try fm.copyItem(at: tempDownloadedURL, to: tempTarget)
+        defer { try? fm.removeItem(at: tempTarget) }
 
         do {
             try validateSQLite(fileURL: tempTarget)
-            if fm.fileExists(atPath: targetDBURL.path) {
-                _ = try fm.replaceItemAt(targetDBURL, withItemAt: tempTarget)
-            } else {
-                try fm.moveItem(at: tempTarget, to: targetDBURL)
+            if !releaseInfo.assetDigest.isEmpty {
+                let bytes = try Data(contentsOf: tempTarget, options: .mappedIfSafe)
+                let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+                guard digest == releaseInfo.assetDigest else {
+                    throw SQLiteError.execute("DB SHA-256 mismatch")
+                }
             }
-            try? writeReleaseMeta(dbURL: targetDBURL, info: releaseInfo)
+            try writeReleaseMeta(dbURL: tempTarget, info: releaseInfo)
+            try replaceDatabase(sourceURL: tempTarget, targetURL: targetDBURL)
+            // Repository fingerprints must change even when the DB uses WAL.
+            try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: targetDBURL.path)
             return releaseInfo
         } catch {
             try? fm.removeItem(at: tempTarget)
@@ -105,7 +112,9 @@ final class UpdateRepository {
         let createdAt = payload["created_at"] as? String ?? ""
 
         let assets = payload["assets"] as? [[String: Any]] ?? []
-        let asset = pickAsset(from: assets)
+        guard let asset = pickAsset(from: assets) else {
+            throw URLError(.resourceUnavailable)
+        }
 
         let assetName = asset.name
         let assetURL = asset.url
@@ -134,7 +143,7 @@ final class UpdateRepository {
         )
     }
 
-    private func pickAsset(from assets: [[String: Any]]) -> (name: String, url: URL) {
+    private func pickAsset(from assets: [[String: Any]]) -> (name: String, url: URL)? {
         for item in assets {
             let name = item["name"] as? String ?? ""
             let urlString = item["browser_download_url"] as? String ?? ""
@@ -152,7 +161,7 @@ final class UpdateRepository {
             }
         }
 
-        return ("hololive_ocg.sqlite", dbDirectURL)
+        return nil
     }
 
     private func validateSQLite(fileURL: URL) throws {
@@ -163,6 +172,38 @@ final class UpdateRepository {
         let header = Data("SQLite format 3\u{0}".utf8)
         guard data.prefix(16) == header else {
             throw URLError(.cannotDecodeContentData)
+        }
+        try withSQLite(path: fileURL.path, readOnly: true) { db in
+            try validateAppSchema(db: db)
+            let check = try sqlitePrepare(db: db, sql: "PRAGMA quick_check")
+            defer { sqlite3_finalize(check) }
+            guard sqlite3_step(check) == SQLITE_ROW, sqliteColumnString(check, index: 0) == "ok" else {
+                throw SQLiteError.execute("DB integrity check failed")
+            }
+        }
+    }
+
+    private func replaceDatabase(sourceURL: URL, targetURL: URL) throws {
+        try withSQLite(path: sourceURL.path, readOnly: true) { source in
+            try withSQLite(path: targetURL.path, readOnly: false) { target in
+                sqlite3_busy_timeout(target, 100)
+                guard let backup = sqlite3_backup_init(target, "main", source, "main") else {
+                    throw SQLiteError.execute(sqliteErrorMessage(target))
+                }
+                let deadline = Date().addingTimeInterval(15)
+                var status: Int32
+                repeat {
+                    status = sqlite3_backup_step(backup, 128)
+                    if status == SQLITE_BUSY || status == SQLITE_LOCKED {
+                        Thread.sleep(forTimeInterval: 0.05)
+                    }
+                } while (status == SQLITE_OK || status == SQLITE_BUSY || status == SQLITE_LOCKED) && Date() < deadline
+                // Finishing an incomplete backup rolls back its destination transaction.
+                let finished = sqlite3_backup_finish(backup)
+                guard status == SQLITE_DONE, finished == SQLITE_OK else {
+                    throw SQLiteError.execute("DB replacement failed or timed out")
+                }
+            }
         }
     }
 

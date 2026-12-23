@@ -6,6 +6,7 @@ import com.smalltyrant.hocgh.model.CardDetail
 import com.smalltyrant.hocgh.model.CardSnapshot
 import com.smalltyrant.hocgh.model.PrintBrief
 import com.smalltyrant.hocgh.model.PrintRow
+import kotlin.concurrent.withLock
 import java.time.Instant
 import java.time.ZoneOffset
 
@@ -69,19 +70,19 @@ class DbRepository(private val paths: AppPaths) {
         cachedNeedsDbUpdate(fingerprint)?.let { return it }
 
         val needsUpdate = try {
-            openReadOnly().useDb { db ->
+            withReadOnlyDb { db ->
+                validateAppSchema(db)
                 if (!tableExists(db, "prints")) {
                     true
                 } else {
                     val cols = tableColumns(db, "prints", fingerprint)
                     val required = setOf("print_id", "card_number", "name_ja", "image_url")
                     if (!cols.containsAll(required)) {
-                        return@useDb true
+                        return@withReadOnlyDb true
                     }
-                    // prints 테이블 행 유무는 체크하지 않음.
-                    // 행이 없어도 파일과 스키마가 정상이면 "DB 없음" 판정하지 않는다.
-                    // (prints가 비어있는 상태를 "DB 없음"으로 오탐하는 버그 수정)
-                    false
+                    db.rawQuery("SELECT 1 FROM prints LIMIT 1", null).useCursor { cursor ->
+                        !cursor.moveToFirst()
+                    }
                 }
             }
         } catch (_: Throwable) {
@@ -98,16 +99,16 @@ class DbRepository(private val paths: AppPaths) {
             return emptyList()
         }
 
-        val like = "%$q%"
+        val like = "%${escapeLike(q)}%"
         val terms = buildSearchTerms(q)
         val normalizedTerms = terms.map(::normalizeTerm).filter { it.isNotEmpty() }.distinct()
 
         return try {
-            openReadOnly().useDb { db ->
+            withReadOnlyDb { db ->
                 val sessionFingerprint = dbFingerprint()
                 val joins = buildTagJoinSql(db, sessionFingerprint)
                 if (joins != null) {
-                    val params = mutableListOf(like, like, like, like, like, like)
+                    val params = mutableListOf(like, like, like, like, like, like, like)
                     val sql = buildString {
                         append(
                             """
@@ -118,19 +119,22 @@ class DbRepository(private val paths: AppPaths) {
                                 COALESCE(ko.name,'') AS name_ko
                             FROM prints p
                             LEFT JOIN card_texts_ko ko ON ko.print_id = p.print_id
+                            LEFT JOIN card_texts_ja ja ON ja.print_id = p.print_id
                             $joins
                             WHERE
-                                UPPER(p.card_number) LIKE UPPER(?)
-                                OR COALESCE(p.name_ja,'') LIKE ?
-                                OR COALESCE(ko.name,'') LIKE ?
-                                OR COALESCE(ko.effect_text,'') LIKE ?
-                                OR (t.tag IS NOT NULL AND (t.tag LIKE ? OR COALESCE(t.normalized,'') LIKE ?))
+                                UPPER(p.card_number) LIKE UPPER(?) ESCAPE '\'
+                                OR COALESCE(p.name_ja,'') LIKE ? ESCAPE '\'
+                                OR COALESCE(ko.name,'') LIKE ? ESCAPE '\'
+                                OR COALESCE(ko.effect_text,'') LIKE ? ESCAPE '\'
+                                OR COALESCE(ja.effect_text,'') LIKE ? ESCAPE '\'
+                                OR (t.tag IS NOT NULL AND (t.tag LIKE ? ESCAPE '\' OR COALESCE(t.normalized,'') LIKE ? ESCAPE '\'))
                             """.trimIndent()
                         )
                         for (term in terms) {
-                            append(" OR t.tag LIKE ? OR COALESCE(t.normalized,'') LIKE ?")
-                            params += "%$term%"
-                            params += "%$term%"
+                            val escaped = "%${escapeLike(term)}%"
+                            append(" OR t.tag LIKE ? ESCAPE '\\' OR COALESCE(t.normalized,'') LIKE ? ESCAPE '\\'")
+                            params += escaped
+                            params += escaped
                         }
 
                         if (normalizedTerms.isNotEmpty()) {
@@ -140,17 +144,21 @@ class DbRepository(private val paths: AppPaths) {
                             val normNameJa = sqlNormalizeExpr("p.name_ja")
                             val normNameKo = sqlNormalizeExpr("ko.name")
                             val normEffectText = sqlNormalizeExpr("ko.effect_text")
+                            val normEffectTextJa = sqlNormalizeExpr("ja.effect_text")
                             for (term in normalizedTerms) {
+                                val escaped = "%${escapeLike(term)}%"
                                 append(
-                                    " OR $normCardNumber LIKE ? OR $normTag LIKE ? OR $normNormalized LIKE ?" +
-                                        " OR $normNameJa LIKE ? OR $normNameKo LIKE ? OR $normEffectText LIKE ?",
+                                    " OR $normCardNumber LIKE ? ESCAPE '\\' OR $normTag LIKE ? ESCAPE '\\' OR $normNormalized LIKE ? ESCAPE '\\'" +
+                                        " OR $normNameJa LIKE ? ESCAPE '\\' OR $normNameKo LIKE ? ESCAPE '\\' OR $normEffectText LIKE ? ESCAPE '\\'" +
+                                        " OR $normEffectTextJa LIKE ? ESCAPE '\\'",
                                 )
-                                params += "%$term%"
-                                params += "%$term%"
-                                params += "%$term%"
-                                params += "%$term%"
-                                params += "%$term%"
-                                params += "%$term%"
+                                params += escaped
+                                params += escaped
+                                params += escaped
+                                params += escaped
+                                params += escaped
+                                params += escaped
+                                params += escaped
                             }
                         }
 
@@ -160,10 +168,10 @@ class DbRepository(private val paths: AppPaths) {
                             params += limit.toString()
                         }
                     }
-                    return@useDb queryRows(db, sql, params)
+                    return@withReadOnlyDb queryRows(db, sql, params)
                 }
 
-                val params = mutableListOf(like, like, like, like)
+                val params = mutableListOf(like, like, like, like, like)
                 val sql = buildString {
                     append(
                         """
@@ -174,10 +182,12 @@ class DbRepository(private val paths: AppPaths) {
                             COALESCE(ko.name,'') AS name_ko
                         FROM prints p
                         LEFT JOIN card_texts_ko ko ON ko.print_id = p.print_id
-                        WHERE UPPER(p.card_number) LIKE UPPER(?)
-                           OR COALESCE(p.name_ja,'') LIKE ?
-                           OR COALESCE(ko.name,'') LIKE ?
-                           OR COALESCE(ko.effect_text,'') LIKE ?
+                        LEFT JOIN card_texts_ja ja ON ja.print_id = p.print_id
+                        WHERE UPPER(p.card_number) LIKE UPPER(?) ESCAPE '\'
+                           OR COALESCE(p.name_ja,'') LIKE ? ESCAPE '\'
+                           OR COALESCE(ko.name,'') LIKE ? ESCAPE '\'
+                           OR COALESCE(ko.effect_text,'') LIKE ? ESCAPE '\'
+                           OR COALESCE(ja.effect_text,'') LIKE ? ESCAPE '\'
                         """.trimIndent()
                     )
                     if (normalizedTerms.isNotEmpty()) {
@@ -185,12 +195,15 @@ class DbRepository(private val paths: AppPaths) {
                         val normNameJa = sqlNormalizeExpr("p.name_ja")
                         val normNameKo = sqlNormalizeExpr("ko.name")
                         val normEffectText = sqlNormalizeExpr("ko.effect_text")
+                        val normEffectTextJa = sqlNormalizeExpr("ja.effect_text")
                         for (term in normalizedTerms) {
-                            append(" OR $normCardNumber LIKE ? OR $normNameJa LIKE ? OR $normNameKo LIKE ? OR $normEffectText LIKE ?")
-                            params += "%$term%"
-                            params += "%$term%"
-                            params += "%$term%"
-                            params += "%$term%"
+                            val escaped = "%${escapeLike(term)}%"
+                            append(" OR $normCardNumber LIKE ? ESCAPE '\\' OR $normNameJa LIKE ? ESCAPE '\\' OR $normNameKo LIKE ? ESCAPE '\\' OR $normEffectText LIKE ? ESCAPE '\\' OR $normEffectTextJa LIKE ? ESCAPE '\\'")
+                            params += escaped
+                            params += escaped
+                            params += escaped
+                            params += escaped
+                            params += escaped
                         }
                     }
                     append(" ORDER BY p.card_number")
@@ -215,7 +228,7 @@ class DbRepository(private val paths: AppPaths) {
         val normalizedQ = normalizeTerm(q)
 
         return try {
-            openReadOnly().useDb { db ->
+            withReadOnlyDb { db ->
                 val sessionFingerprint = dbFingerprint()
                 val joins = buildTagJoinSql(db, sessionFingerprint)
                 if (joins != null) {
@@ -270,7 +283,7 @@ class DbRepository(private val paths: AppPaths) {
                             params += limit.toString()
                         }
                     }
-                    return@useDb queryRows(db, sql, params)
+                    return@withReadOnlyDb queryRows(db, sql, params)
                 }
 
                 val params = mutableListOf(q, q, q)
@@ -314,7 +327,7 @@ class DbRepository(private val paths: AppPaths) {
 
     fun getPrintBrief(printId: Long): PrintBrief? {
         return try {
-            openReadOnly().useDb { db ->
+            withReadOnlyDb { db ->
                 db.rawQuery(
                     """
                     SELECT
@@ -346,10 +359,15 @@ class DbRepository(private val paths: AppPaths) {
         }
     }
 
+    private fun escapeLike(value: String): String {
+        return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    }
+
     fun listDeckCards(query: String, limit: Int = 240): List<com.smalltyrant.hocgh.model.DeckCardCandidate> {
-        val like = "%${query.trim()}%"
+        val trimmed = query.trim()
+        val like = "%${escapeLike(trimmed)}%"
         return try {
-            openReadOnly().useDb { db ->
+            withReadOnlyDb { db ->
                 db.rawQuery(
                     """
                     SELECT
@@ -406,26 +424,30 @@ class DbRepository(private val paths: AppPaths) {
                             END,
                             ''
                         ) AS color,
-                        CASE
-                            WHEN instr(COALESCE(ja.effect_text,''), 'レアリティ ') > 0 THEN
-                                TRIM(
-                                    substr(
+                        COALESCE(
+                            NULLIF(TRIM(COALESCE(p.rarity,'')), ''),
+                            CASE
+                                WHEN instr(COALESCE(ja.effect_text,''), 'レアリティ ') > 0 THEN
+                                    TRIM(
                                         substr(
-                                            COALESCE(ja.effect_text,''),
-                                            instr(COALESCE(ja.effect_text,''), 'レアリティ ') + length('レアリティ ')
-                                        ),
-                                        1,
-                                        instr(
                                             substr(
                                                 COALESCE(ja.effect_text,''),
                                                 instr(COALESCE(ja.effect_text,''), 'レアリティ ') + length('レアリティ ')
-                                            ) || char(10),
-                                            char(10)
-                                        ) - 1
+                                            ),
+                                            1,
+                                            instr(
+                                                substr(
+                                                    COALESCE(ja.effect_text,''),
+                                                    instr(COALESCE(ja.effect_text,''), 'レアリティ ') + length('レアリティ ')
+                                                ) || char(10),
+                                                char(10)
+                                            ) - 1
+                                        )
                                     )
-                                )
-                            ELSE ''
-                        END AS rarity,
+                                ELSE ''
+                            END,
+                            ''
+                        ) AS rarity,
                         COALESCE(ko.effect_text,'') AS ko_text,
                         COALESCE(ja.effect_text,'') AS ja_text,
                         (SELECT GROUP_CONCAT(ci.rarity || '|' || COALESCE(ci.manage_id_jp,'') || '|' || COALESCE(ci.image_url,''), ';;')
@@ -436,9 +458,9 @@ class DbRepository(private val paths: AppPaths) {
                     LEFT JOIN card_texts_ja ja ON ja.print_id = p.print_id
                     WHERE
                         ? = '%%'
-                        OR UPPER(COALESCE(p.card_number,'')) LIKE UPPER(?)
-                        OR LOWER(COALESCE(ko.name,'')) LIKE LOWER(?)
-                        OR LOWER(COALESCE(p.name_ja,'')) LIKE LOWER(?)
+                        OR UPPER(COALESCE(p.card_number,'')) LIKE UPPER(?) ESCAPE '\'
+                        OR LOWER(COALESCE(ko.name,'')) LIKE LOWER(?) ESCAPE '\'
+                        OR LOWER(COALESCE(p.name_ja,'')) LIKE LOWER(?) ESCAPE '\'
                     ORDER BY p.card_number
                     LIMIT ?
                     """.trimIndent(),
@@ -481,7 +503,7 @@ class DbRepository(private val paths: AppPaths) {
         }
 
         return try {
-            openReadOnly().useDb { db ->
+            withReadOnlyDb { db ->
                 val sessionFingerprint = fingerprint
                 val jaColumns = tableColumns(db, "card_texts_ja", sessionFingerprint)
                 val hasJaEffectText = jaColumns.contains("effect_text")
@@ -655,9 +677,9 @@ class DbRepository(private val paths: AppPaths) {
     /** prints 테이블의 manage_id_jp 컬럼 값 반환 (부시나비 내보내기용) */
     fun getManageIdJp(printId: Long): Int? {
         return try {
-            openReadOnly().useDb { db ->
+            withReadOnlyDb { db ->
                 val cols = tableColumns(db, "prints", dbFingerprint())
-                if (!cols.contains("manage_id_jp")) return null
+                if (!cols.contains("manage_id_jp")) return@withReadOnlyDb null
                 db.rawQuery(
                     "SELECT manage_id_jp FROM prints WHERE print_id=?",
                     arrayOf(printId.toString()),
@@ -674,7 +696,7 @@ class DbRepository(private val paths: AppPaths) {
 
     fun loadMultiWordTags(): List<String> {
         return try {
-            openReadOnly().useDb { db ->
+            withReadOnlyDb { db ->
                 val allTags = mutableListOf<String>()
                 val seen = mutableSetOf<String>()
                 for (table in listOf("tags", "tags_ja", "tags_ko")) {
@@ -703,7 +725,7 @@ class DbRepository(private val paths: AppPaths) {
 
     fun listImageTargets(): List<ImageTarget> {
         return try {
-            openReadOnly().useDb { db ->
+            withReadOnlyDb { db ->
                 db.rawQuery(
                     """
                     SELECT card_number, image_url FROM (
@@ -753,7 +775,7 @@ class DbRepository(private val paths: AppPaths) {
         }
 
         try {
-            val inDbDate = openReadOnly().useDb { db ->
+            val inDbDate = withReadOnlyDb { db ->
                 if (tableExists(db, "meta")) {
                     val keys = listOf(
                         "release_asset_updated_at",
@@ -769,7 +791,7 @@ class DbRepository(private val paths: AppPaths) {
                         }
                         val normalized = formatIsoDateOrNull(value)
                         if (!normalized.isNullOrEmpty()) {
-                            return@useDb normalized
+                            return@withReadOnlyDb normalized
                         }
                     }
                 }
@@ -787,7 +809,7 @@ class DbRepository(private val paths: AppPaths) {
                     }
                     val normalized = formatIsoDateOrNull(rawUpdatedAt)
                     if (!normalized.isNullOrEmpty()) {
-                        return@useDb normalized
+                        return@withReadOnlyDb normalized
                     }
                 }
                 null
@@ -815,9 +837,9 @@ class DbRepository(private val paths: AppPaths) {
         }
 
         return try {
-            openReadOnly().useDb { db ->
+            withReadOnlyDb { db ->
                 if (!tableExists(db, "meta")) {
-                    return@useDb null
+                    return@withReadOnlyDb null
                 }
                 val value = db.rawQuery(
                     "SELECT value FROM meta WHERE key=?",
@@ -1036,6 +1058,9 @@ class DbRepository(private val paths: AppPaths) {
             return result
         }
     }
+
+    private fun <T> withReadOnlyDb(block: (SQLiteDatabase) -> T): T =
+        databaseFileLock.withLock { openReadOnly().useDb(block) }
 
     private fun openReadOnly(): SQLiteDatabase {
         return SQLiteDatabase.openDatabase(

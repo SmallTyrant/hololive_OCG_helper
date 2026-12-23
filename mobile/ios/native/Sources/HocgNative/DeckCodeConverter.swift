@@ -12,12 +12,21 @@ enum DeckCodeConverter {
         card.cardType.contains("오시") || card.cardType.contains("推し")
     }
 
+    private static func isYellCardNumber(_ cardNumber: String) -> Bool {
+        let trimmed = cardNumber.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 3 else { return false }
+        let prefix = trimmed.prefix(2).uppercased()
+        let thirdIndex = trimmed.index(trimmed.startIndex, offsetBy: 2)
+        return prefix == "HY" && trimmed[thirdIndex].isNumber
+    }
+
     static func isYellCard(_ card: DeckCardCandidate) -> Bool {
-        if card.cardNumber.uppercased().hasPrefix("HY") { return true }
+        if isOshiCard(card) { return false }
+        if isYellCardNumber(card.cardNumber) { return true }
         let c = card.color.lowercased()
         let t = card.cardType.lowercased()
-        return c.contains("옐") || c.contains("yell") || c.contains("エール")
-            || t.contains("yell") || t.contains("エール")
+        return c.contains("옐") || c.contains("엘") || c.contains("yell") || c.contains("エール")
+            || t.contains("옐") || t.contains("엘") || t.contains("yell") || t.contains("エール")
     }
 
     // MARK: - HoloDuel Export
@@ -76,7 +85,7 @@ enum DeckCodeConverter {
             var result: [(String, Int)] = []
             for token in body.components(separatedBy: ",") {
                 let p = token.components(separatedBy: "x")
-                guard p.count == 2, let qty = Int(p[1]), qty > 0 else { return nil }
+                guard p.count == 2, let qty = Int(p[1]), (1...999).contains(qty) else { return nil }
                 result.append((p[0], qty))
             }
             return result
@@ -162,7 +171,7 @@ enum DeckCodeConverter {
 
         guard let oshiArr = json["oshi"] as? [Any], oshiArr.count >= 2,
               let oshiCN = oshiArr[0] as? String,
-              let oshiArt = toInt(oshiArr[1]) else {
+              let oshiArt = toInt(oshiArr[1]), oshiArt >= 0 else {
             return nil
         }
 
@@ -172,8 +181,8 @@ enum DeckCodeConverter {
             for row in arr {
                 guard row.count >= 3,
                       let cardNumber = row[0] as? String,
-                      let qty = toInt(row[1]), qty > 0,
-                      let art = toInt(row[2]) else {
+                      let qty = toInt(row[1]), (1...999).contains(qty),
+                      let art = toInt(row[2]), art >= 0 else {
                     return nil
                 }
                 result.append(HoloDeltaEntry(cardNumber: cardNumber, qty: qty, artIndex: art))
@@ -342,6 +351,7 @@ enum DeckCodeConverter {
                 if let n = item["num"] as? Int { num = n }
                 else if let n = item["num"] as? String, let nInt = Int(n) { num = nInt }
                 else { return nil }
+                guard (1...999).contains(num) else { return nil }
                 let mid = item["manage_id"] as? String ?? ""
                 return BushiDeckCard(cardNumber: cn, num: num, manageId: mid)
             }
@@ -370,7 +380,7 @@ enum DeckCodeConverter {
     private static func toInt(_ value: Any) -> Int? {
         if let i = value as? Int { return i }
         if let s = value as? String { return Int(s) }
-        if let d = value as? Double { return Int(d) }
+        if let d = value as? Double { return Int(exactly: d) }
         return nil
     }
 

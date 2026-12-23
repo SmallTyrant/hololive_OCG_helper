@@ -24,12 +24,18 @@ object DeckCodeConverter {
     fun isOshi(card: DeckCardCandidate): Boolean =
         card.cardType.contains("오시") || card.cardType.contains("推し")
 
+    private fun isYellCardNumber(cardNumber: String): Boolean {
+        val cn = cardNumber.trim()
+        return cn.length >= 3 && cn.startsWith("HY", ignoreCase = true) && cn[2].isDigit()
+    }
+
     fun isYell(card: DeckCardCandidate): Boolean {
-        if (card.cardNumber.uppercase().startsWith("HY")) return true
+        if (isOshi(card)) return false
+        if (isYellCardNumber(card.cardNumber)) return true
         val c = card.color.lowercase()
         val t = card.cardType.lowercase()
-        return c.contains("옐") || c.contains("yell") || c.contains("エール") ||
-            t.contains("yell") || t.contains("エール")
+        return c.contains("옐") || c.contains("엘") || c.contains("yell") || c.contains("エール") ||
+            t.contains("옐") || t.contains("엘") || t.contains("yell") || t.contains("エール")
     }
 
     // ─── HoloDuel Export ───
@@ -90,7 +96,7 @@ object DeckCodeConverter {
             return body.split(",").map { token ->
                 val p = token.split("x")
                 if (p.size != 2) return null
-                val qty = p[1].toIntOrNull()?.takeIf { it > 0 } ?: return null
+                val qty = p[1].toIntOrNull()?.takeIf { it in 1..999 } ?: return null
                 HoloDuelEntry(p[0], qty)
             }
         }
@@ -154,7 +160,7 @@ object DeckCodeConverter {
 
         val oshi = json.optJSONArray("oshi") ?: return null
         val oshiCardNumber = oshi.optString(0).takeIf { it.isNotEmpty() } ?: return null
-        val oshiArtIndex = oshi.optInt(1, Int.MIN_VALUE).takeIf { it != Int.MIN_VALUE } ?: return null
+        val oshiArtIndex = oshi.optInt(1, Int.MIN_VALUE).takeIf { it >= 0 } ?: return null
 
         fun parseList(key: String): List<HoloDeltaEntry>? {
             val arr = json.optJSONArray(key) ?: return emptyList()
@@ -163,8 +169,8 @@ object DeckCodeConverter {
                 val row = arr.optJSONArray(i) ?: return null
                 val cardNumber = row.optString(0).takeIf { it.isNotEmpty() } ?: return null
                 val qty = row.optInt(1, 0)
-                if (qty <= 0) return null
-                val artIndex = row.optInt(2, Int.MIN_VALUE).takeIf { it != Int.MIN_VALUE } ?: return null
+                if (qty !in 1..999) return null
+                val artIndex = row.optInt(2, Int.MIN_VALUE).takeIf { it >= 0 } ?: return null
                 result += HoloDeltaEntry(cardNumber, qty, artIndex)
             }
             return result
@@ -211,15 +217,24 @@ object DeckCodeConverter {
         conn.connectTimeout = 15000
         conn.readTimeout    = 20000
 
-        val body = JSONObject().apply {
-            put("game_title_id", 9)
-            put("code", normalizedCode)
-        }.toString()
-        OutputStreamWriter(conn.outputStream).use { it.write(body) }
+        try {
+            val body = JSONObject().apply {
+                put("game_title_id", 9)
+                put("code", normalizedCode)
+            }.toString()
+            OutputStreamWriter(conn.outputStream).use { it.write(body) }
 
-        val text = conn.inputStream.bufferedReader().readText()
-        conn.disconnect()
-        parseBushiResponse(text, normalizedCode)
+            val code = conn.responseCode
+            val text = if (code in 200..299) {
+                conn.inputStream.bufferedReader().use { it.readText() }
+            } else {
+                val errBody = conn.errorStream?.bufferedReader()?.use { it.readText() }.orEmpty().take(200)
+                throw java.io.IOException("부시나비 조회 HTTP $code${if (errBody.isNotBlank()) ": $errBody" else ""}")
+            }
+            parseBushiResponse(text, normalizedCode)
+        } finally {
+            conn.disconnect()
+        }
     }
 
     /** 현재 덱 → DeckLog 업로드 → URL 반환  (IO 디스패처에서 실행) */
@@ -268,10 +283,18 @@ object DeckCodeConverter {
         conn.connectTimeout = 15000
         conn.readTimeout    = 20000
 
-        OutputStreamWriter(conn.outputStream).use { it.write(body) }
-
-        val respText = conn.inputStream.bufferedReader().readText()
-        conn.disconnect()
+        val respText = try {
+            OutputStreamWriter(conn.outputStream).use { it.write(body) }
+            val code = conn.responseCode
+            if (code in 200..299) {
+                conn.inputStream.bufferedReader().use { it.readText() }
+            } else {
+                val errBody = conn.errorStream?.bufferedReader()?.use { it.readText() }.orEmpty().take(200)
+                throw java.io.IOException("부시나비 업로드 HTTP $code${if (errBody.isNotBlank()) ": $errBody" else ""}")
+            }
+        } finally {
+            conn.disconnect()
+        }
 
         val json = JSONObject(respText)
         val deckId = json.optString("deck_id", "").takeIf { it.isNotEmpty() }
@@ -329,7 +352,7 @@ object DeckCodeConverter {
             for (i in 0 until arr.length()) {
                 val item = arr.optJSONObject(i) ?: continue
                 val cn  = item.optString("card_number").takeIf { it.isNotEmpty() } ?: continue
-                val num = item.optInt("num", 0).takeIf { it > 0 } ?: continue
+                val num = item.optInt("num", 0).takeIf { it in 1..999 } ?: continue
                 val mid = item.optString("manage_id", "")
                 result += BushiCard(cn, num, mid)
             }

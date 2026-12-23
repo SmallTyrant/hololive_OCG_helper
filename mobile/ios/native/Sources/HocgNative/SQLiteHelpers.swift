@@ -95,3 +95,16 @@ func sqliteErrorMessage(_ db: OpaquePointer?) -> String {
     }
     return "unknown sqlite error"
 }
+
+func validateAppSchema(db: OpaquePointer) throws {
+    let queries = [
+        "SELECT print_id,card_number,name_ja,image_url,card_type,color,rarity,product,set_code FROM prints LIMIT 0",
+        "SELECT print_id,name,effect_text FROM card_texts_ja LIMIT 0",
+        "SELECT print_id,name,effect_text FROM card_texts_ko LIMIT 0",
+        "SELECT illustration_id,card_number,rarity,image_url,manage_id_jp,is_default FROM card_illustrations LIMIT 0",
+    ]
+    for query in queries {
+        let statement = try sqlitePrepare(db: db, sql: query)
+        sqlite3_finalize(statement)
+    }
+}

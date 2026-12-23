@@ -45,6 +45,9 @@ def run(cmd: list[str], cwd: Path, timeout: int) -> tuple[bool, int, str]:
             cwd=cwd,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
+            env={**os.environ, "PYTHONUTF8": "1"},
             timeout=timeout,
             check=False,
         )
@@ -91,19 +94,21 @@ def build_checks(args: argparse.Namespace) -> list[CheckSpec]:
     checks: list[CheckSpec] = [
         CheckSpec(
             name="python-compile",
-            command=["python3", "scripts/python_syntax_check.py"],
+            command=[sys.executable, "scripts/python_syntax_check.py"],
             cwd=ROOT,
             timeout=240,
             enabled=not args.skip_python,
         ),
     ]
 
+    checks.append(CheckSpec("python-regressions", [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-v"], ROOT, 240, not args.skip_python))
+
     audit_deck = ROOT / "tools" / "audit_deck_limits.py"
     if audit_deck.exists():
         checks.append(
             CheckSpec(
                 name="audit-deck-limits",
-                command=["python3", str(audit_deck)],
+                command=[sys.executable, str(audit_deck)],
                 cwd=ROOT,
                 timeout=240,
                 enabled=not args.skip_python,
@@ -115,7 +120,7 @@ def build_checks(args: argparse.Namespace) -> list[CheckSpec]:
         checks.append(
             CheckSpec(
                 name="audit-hy-images",
-                command=["python3", str(audit_hy)],
+                command=[sys.executable, str(audit_hy)],
                 cwd=ROOT,
                 timeout=240,
                 enabled=not args.skip_python,
@@ -125,7 +130,7 @@ def build_checks(args: argparse.Namespace) -> list[CheckSpec]:
     checks.append(
         CheckSpec(
             name="android-unit",
-            command=["./gradlew", "test"],
+            command=[".\\gradlew.bat" if os.name == "nt" else "./gradlew", "test"],
             cwd=ROOT / "mobile" / "android" / "native-app",
             timeout=1800,
             enabled=not args.skip_android,
@@ -278,7 +283,8 @@ def main() -> int:
             return 1
 
         print(f"Running fix command: {fix_command}")
-        ok, code, out = run(["bash", "-lc", fix_command], ROOT, timeout=3600)
+        fix_cmd = ["cmd", "/c", fix_command] if os.name == "nt" else ["bash", "-lc", fix_command]
+        ok, code, out = run(fix_cmd, ROOT, timeout=3600)
         fix_log = attempt_dir / "fix-command.log"
         fix_log.write_text(out, encoding="utf-8")
         if not ok:

@@ -7,6 +7,7 @@ import argparse
 import os
 import re
 import sqlite3
+from contextlib import closing
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from datetime import datetime
 
@@ -180,10 +181,14 @@ def _refine_chunk(rows: list[tuple[int, str]]) -> tuple[int, list[tuple[int, str
 
 
 def refine_db(db_path: str, jobs: int) -> None:
-    conn = sqlite3.connect(db_path)
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        _refine_connection(conn, jobs)
+
+
+def _refine_connection(conn: sqlite3.Connection, jobs: int) -> None:
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL;")
-    conn.execute("PRAGMA synchronous=OFF;")
+    conn.execute("PRAGMA synchronous=FULL;")
     conn.execute("PRAGMA temp_store=MEMORY;")
 
     total = conn.execute("SELECT COUNT(*) FROM card_texts_ja").fetchone()[0]
@@ -260,7 +265,6 @@ def refine_db(db_path: str, jobs: int) -> None:
                     print(f"[PROGRESS_PCT] stage=refine pct={pct:.2f} eta={eta}", flush=True)
 
     conn.commit()
-    conn.close()
     print(f"[REFINE] done updated={updated}")
 
 

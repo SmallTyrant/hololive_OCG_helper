@@ -38,7 +38,7 @@ def ensure_db(path: str) -> bool:
     p.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(path)
     try:
-        from tools.hocg_tool2 import init_db
+        from app.services.schema import init_db
         init_db(conn)
     finally:
         conn.close()
@@ -49,7 +49,7 @@ def open_db(path: str) -> sqlite3.Connection:
     if not path or not path.strip():
         raise ValueError("DB path is empty")
     ensure_db(path)
-    conn = sqlite3.connect(path)
+    conn = sqlite3.connect(path, factory=CachedConnection)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -62,6 +62,12 @@ def clear_conn_cache(conn: sqlite3.Connection) -> None:
     key = _conn_key(conn)
     _COL_CACHE.pop(key, None)
     _JOIN_CACHE.pop(key, None)
+
+
+class CachedConnection(sqlite3.Connection):
+    def close(self) -> None:
+        clear_conn_cache(self)
+        super().close()
 
 def _normalize_term(text: str) -> str:
     out = (text or "").strip().lower()
@@ -380,31 +386,57 @@ def list_cards(conn: sqlite3.Connection, limit: int = 120) -> list[dict]:
     ]
 
 
-def list_cards_for_deck(conn: sqlite3.Connection, limit: int = 600) -> list[dict]:
-    row_limit = max(1, int(limit or 600))
-    return [
-        dict(r)
-        for r in conn.execute(
-            """
-            SELECT
-                p.print_id,
-                p.card_number,
-                COALESCE(p.name_ja,'') AS name_ja,
-                COALESCE(ko.name,'') AS name_ko,
-                COALESCE(p.image_url,'') AS image_url,
-                COALESCE(p.card_type,'') AS card_type,
-                COALESCE(p.color,'') AS color,
-                COALESCE(ko.effect_text,'') AS ko_text,
-                COALESCE(ja.effect_text,'') AS ja_text
-            FROM prints p
-            LEFT JOIN card_texts_ko ko ON ko.print_id = p.print_id
-            LEFT JOIN card_texts_ja ja ON ja.print_id = p.print_id
-            ORDER BY p.card_number
-            LIMIT ?
-            """,
-            (row_limit,),
-        )
-    ]
+def list_cards_for_deck(conn: sqlite3.Connection, limit: int = 5000, query: str = "") -> list[dict]:
+    from app.services.decks import extract_card_type
+
+    row_limit = max(1, int(limit or 5000))
+    pattern = "%" + query.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+    has_illustrations = (
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='card_illustrations'"
+        ).fetchone()
+        is not None
+    )
+    illustrations_sql = (
+        """COALESCE((
+                SELECT GROUP_CONCAT(DISTINCT UPPER(COALESCE(ci.rarity, '')))
+                FROM card_illustrations ci
+                WHERE UPPER(ci.card_number) = UPPER(p.card_number)
+            ), '') AS illustration_rarities"""
+        if has_illustrations
+        else "'' AS illustration_rarities"
+    )
+    rows = conn.execute(
+        f"""
+        SELECT
+            p.print_id,
+            p.card_number,
+            COALESCE(p.name_ja,'') AS name_ja,
+            COALESCE(ko.name,'') AS name_ko,
+            COALESCE(p.image_url,'') AS image_url,
+            COALESCE(p.card_type,'') AS card_type,
+            COALESCE(p.color,'') AS color,
+            COALESCE(p.rarity,'') AS rarity,
+            COALESCE(ko.effect_text,'') AS ko_text,
+            COALESCE(ja.effect_text,'') AS ja_text,
+            {illustrations_sql}
+        FROM prints p
+        LEFT JOIN card_texts_ko ko ON ko.print_id = p.print_id
+        LEFT JOIN card_texts_ja ja ON ja.print_id = p.print_id
+        WHERE p.card_number LIKE ? ESCAPE '\\'
+           OR p.name_ja LIKE ? ESCAPE '\\'
+           OR ko.name LIKE ? ESCAPE '\\'
+        ORDER BY p.card_number
+        LIMIT ?
+        """,
+        (pattern, pattern, pattern, row_limit),
+    ).fetchall()
+    result: list[dict] = []
+    for raw in rows:
+        item = dict(raw)
+        item["card_type"] = extract_card_type(item.get("card_type") or "", item.get("ja_text") or "")
+        result.append(item)
+    return result
 
 
 def list_card_illustrations(
@@ -427,7 +459,7 @@ def list_card_illustrations(
             COALESCE(image_url, '') AS image_url,
             COALESCE(is_default, 0) AS is_default
         FROM card_illustrations
-        WHERE card_number=?
+        WHERE UPPER(card_number) = UPPER(?)
         """,
         (card_number,),
     ).fetchall()
@@ -489,10 +521,16 @@ def load_card_detail(conn: sqlite3.Connection, pid: int) -> dict | None:
     # print_tags 테이블에서 태그를 가져와 ko_text에 없으면 추가
     tag_joins = _build_tag_joins(conn)
     if tag_joins:
-        # tags_ko가 있으면 한국어 태그 우선, 없으면 원본 사용
-        has_tags_ko = "tags_ko" in {row[0] for row in conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name='tags_ko'"
-        )}
+        # tags_ko가 있고 tags에 tag_id가 있을 때만 한국어 태그 우선, 없으면 원본 사용
+        has_tags_ko = (
+            "tag_id" in _cols(conn, "tags")
+            and "tags_ko" in {
+                row[0]
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='tags_ko'"
+                )
+            }
+        )
         tag_select = "COALESCE(ko.tag, t.tag, '')" if has_tags_ko else "COALESCE(t.tag,'')"
         ko_join = "LEFT JOIN tags_ko ko ON ko.tag_id = t.tag_id" if has_tags_ko else ""
         tag_rows = conn.execute(

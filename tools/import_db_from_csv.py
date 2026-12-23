@@ -7,7 +7,14 @@ import argparse
 import base64
 import csv
 import sqlite3
+import sys
+import tempfile
+from contextlib import closing
 from pathlib import Path
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from app.services.sqlite_store import replace_database
 
 NULL_TOKEN = "__SQLITE_NULL__"
 BLOB_PREFIX = "__SQLITE_BLOB_BASE64__:"
@@ -96,6 +103,7 @@ def import_table(conn: sqlite3.Connection, csv_path: Path, table_name: str, repl
             raise RuntimeError(f"CSV has no header: {csv_path}")
 
         headers = normalize_headers(reader.fieldnames)
+        reader.fieldnames = headers
         ensure_table(conn, table_name, headers)
 
         if replace_table:
@@ -107,6 +115,8 @@ def import_table(conn: sqlite3.Connection, csv_path: Path, table_name: str, repl
 
         inserted = 0
         for row in reader:
+            if None in row or any(value is None for value in row.values()):
+                raise ValueError(f"CSV column count mismatch: {csv_path}, line {reader.line_num}")
             values = [decode_cell(row.get(col)) for col in headers]
             if all(v in (None, "") for v in values):
                 continue
@@ -121,38 +131,39 @@ def import_db(csv_dir: str, db_path: str, schema_path: str | None, overwrite_db:
     if not source_dir.exists() or not source_dir.is_dir():
         raise NotADirectoryError(csv_dir)
 
-    db_file = Path(db_path)
-    if overwrite_db and db_file.exists():
-        db_file.unlink()
-
-    conn = sqlite3.connect(db_file)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = OFF")
-
-    existing_tables = list_tables(conn)
+    db_file = Path(db_path).resolve()
     candidate_schema = Path(schema_path) if schema_path else source_dir / "schema.sql"
     if schema_path and not candidate_schema.exists():
-        conn.close()
         raise FileNotFoundError(candidate_schema)
-
-    if candidate_schema.exists() and not existing_tables:
-        load_schema(conn, candidate_schema)
-        print(f"[SCHEMA] loaded -> {candidate_schema}")
-    elif candidate_schema.exists():
-        print(f"[SCHEMA] skipped (tables already exist) -> {candidate_schema}")
-
     csv_files = sorted(p for p in source_dir.glob("*.csv") if p.is_file())
     if not csv_files:
-        conn.close()
         raise RuntimeError(f"No CSV files found in {source_dir}")
+    db_file.parent.mkdir(parents=True, exist_ok=True)
 
-    for csv_path in csv_files:
-        table_name = csv_path.stem
-        inserted = import_table(conn, csv_path, table_name, replace_table=replace_table)
-        print(f"[TABLE] {table_name}: rows={inserted} <- {csv_path}")
+    def populate(target):
+        with closing(sqlite3.connect(target)) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA synchronous=FULL")
+            conn.execute("PRAGMA foreign_keys=OFF")
+            if candidate_schema.exists() and not list_tables(conn):
+                load_schema(conn, candidate_schema)
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                for csv_path in csv_files:
+                    inserted = import_table(conn, csv_path, csv_path.stem, replace_table)
+                    print(f"[TABLE] {csv_path.stem}: rows={inserted}")
+                if conn.execute("PRAGMA foreign_key_check").fetchone():
+                    raise ValueError("CSV import has foreign key violations")
+                if conn.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+                    raise ValueError("CSV import failed integrity check")
 
-    conn.commit()
-    conn.close()
+    if overwrite_db or not db_file.exists():
+        with tempfile.TemporaryDirectory(dir=db_file.parent, prefix="csv-import-") as staging:
+            staged = Path(staging) / "cards.sqlite"
+            populate(staged)
+            replace_database(staged, db_file)
+    else:
+        populate(db_file)
 
 
 def main() -> int:
@@ -160,7 +171,7 @@ def main() -> int:
     ap.add_argument("--csv-dir", required=True, help="Directory containing table CSV files")
     ap.add_argument("--db", required=True, help="SQLite DB path")
     ap.add_argument("--schema", help="Optional schema.sql path (default: <csv-dir>/schema.sql)")
-    ap.add_argument("--overwrite-db", action="store_true", help="Delete DB file before import")
+    ap.add_argument("--overwrite-db", action="store_true", help="Replace DB contents only after all CSV files validate")
     ap.add_argument("--replace-table", action="store_true", help="Delete table rows before importing CSV")
     args = ap.parse_args()
 

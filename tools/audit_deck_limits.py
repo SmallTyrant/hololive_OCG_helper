@@ -1,66 +1,49 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
-import re
 import sqlite3
+import sys
 from collections import Counter
 from pathlib import Path
 
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
-DB_PATH = Path(__file__).resolve().parents[1] / "app" / "assets" / "hololive_ocg.sqlite"
+from app.services.decks import (
+    card_rarities,
+    extract_card_type,
+    has_unlimited_card_rule,
+    is_oshi_card,
+    is_yell_card,
+    max_per_card_limit,
+)
 
-
-def normalize(text: str) -> str:
-    return re.sub(r"\s+", "", (text or "").lower())
+DB_PATH = ROOT / "app" / "assets" / "hololive_ocg.sqlite"
 
 
 def parse_card_type(row: sqlite3.Row) -> str:
-    card_type = (row["card_type"] or "").strip()
-    if card_type:
-        return card_type
-    ja_text = row["ja_text"] or ""
-    m = re.search(r"カードタイプ\s*([^\n]+)", ja_text)
-    return m.group(1).strip() if m else ""
+    return extract_card_type(row["card_type"] or "", row["ja_text"] or "")
 
 
 def is_oshi(row: sqlite3.Row) -> bool:
-    card_type = parse_card_type(row)
-    return "오시" in card_type or "推し" in card_type
+    return is_oshi_card(dict(row))
 
 
 def is_yell(row: sqlite3.Row) -> bool:
-    card_number = (row["card_number"] or "").upper()
-    if card_number.startswith("HY"):
-        return True
-    color = (row["color"] or "").lower()
-    card_type = parse_card_type(row).lower()
-    return any(x in color for x in ("엘", "yell", "エール")) or any(x in card_type for x in ("yell", "エール"))
+    return is_yell_card(dict(row))
 
 
 def has_unlimited_rule(row: sqlite3.Row) -> bool:
-    ko_norm = normalize(row["ko_text"] or "")
-    ja_norm = normalize(row["ja_text"] or "")
-    return "덱에몇장이라도넣을수있" in ko_norm or "デッキに何枚でも入れられる" in ja_norm
+    return has_unlimited_card_rule(row["ko_text"] or "", row["ja_text"] or "")
 
 
 def rarity_set(row: sqlite3.Row) -> set[str]:
-    raw = (row["illustration_rarities"] or "").strip()
-    if not raw:
-        return set()
-    return {part.strip().upper() for part in raw.split(",") if part.strip()}
+    return card_rarities(dict(row))
 
 
 def max_per_card_policy(row: sqlite3.Row) -> int:
-    rarities = rarity_set(row)
-    if is_oshi(row):
-        return 1
-    if "OUR" in rarities or "OSR" in rarities:
-        return 1
-    if is_yell(row):
-        return 50
-    if has_unlimited_rule(row):
-        return 50
-    return 4
+    return max_per_card_limit(dict(row))
 
 
 def main() -> int:
@@ -73,6 +56,7 @@ def main() -> int:
             p.card_number,
             COALESCE(p.card_type, '') AS card_type,
             COALESCE(p.color, '') AS color,
+            COALESCE(p.rarity, '') AS rarity,
             COALESCE(ko.effect_text, '') AS ko_text,
             COALESCE(ja.effect_text, '') AS ja_text,
             COALESCE((

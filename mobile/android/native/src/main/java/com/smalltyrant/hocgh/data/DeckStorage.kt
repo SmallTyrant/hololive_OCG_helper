@@ -3,45 +3,97 @@ package com.smalltyrant.hocgh.data
 import com.smalltyrant.hocgh.model.DeckEntryRecord
 import com.smalltyrant.hocgh.model.DeckLibraryRecord
 import com.smalltyrant.hocgh.model.SavedDeckRecord
+import android.system.Os
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.util.UUID
 
 class DeckStorage(private val paths: AppPaths) {
-    fun loadLibrary(): DeckLibraryRecord {
+    companion object {
+        private val fileLock = Any()
+    }
+
+    fun loadLibrary(): DeckLibraryRecord = synchronized(fileLock) {
         val file = paths.deckLibraryFile
-        if (!file.exists()) {
-            return DeckLibraryRecord()
+        val backup = File(file.parentFile, "${file.name}.bak")
+        for (candidate in listOf(file, backup)) {
+            if (!candidate.exists() || !candidate.isFile) continue
+            val decoded = runCatching {
+                decodeLibrary(candidate.readText(Charsets.UTF_8))
+            }.getOrNull()
+            if (decoded != null) {
+                return decoded
+            }
         }
+        return DeckLibraryRecord()
+    }
+
+    fun saveLibrary(library: DeckLibraryRecord): Boolean = synchronized(fileLock) {
+        val file = paths.deckLibraryFile
+        val parent = file.parentFile ?: return false
         return runCatching {
-            val text = file.readText()
-            decodeLibrary(text)
-        }.recoverCatching {
-            val backup = java.io.File(file.parentFile, "${file.name}.bak")
-            if (!backup.exists()) throw it
-            decodeLibrary(backup.readText())
-        }.getOrElse {
-            DeckLibraryRecord()
+            parent.mkdirs()
+            val backup = File(parent, "${file.name}.bak")
+            if (file.exists() && file.isFile) {
+                val previousBytes = file.readBytes()
+                val validPrevious = runCatching {
+                    decodeLibrary(String(previousBytes, Charsets.UTF_8))
+                }.isSuccess
+                if (validPrevious) {
+                    writeAtomically(backup, previousBytes)
+                } else {
+                    val invalidCopy = File(parent, "${file.name}.invalid.${UUID.randomUUID()}")
+                    writeAtomically(invalidCopy, previousBytes)
+                }
+            }
+            val bytes = encodeLibrary(library).toByteArray(Charsets.UTF_8)
+            writeAtomically(file, bytes)
+            true
+        }.getOrElse { false }
+    }
+
+    private fun writeAtomically(target: File, bytes: ByteArray) {
+        val parent = target.parentFile ?: error("Missing parent directory for ${target.path}")
+        parent.mkdirs()
+        val temp = File(parent, "${target.name}.tmp.${UUID.randomUUID()}")
+        try {
+            FileOutputStream(temp).use { out ->
+                out.write(bytes)
+                out.flush()
+                out.fd.sync()
+            }
+            replaceAtomically(temp, target)
+        } finally {
+            if (temp.exists()) {
+                temp.delete()
+            }
         }
     }
 
-    fun saveLibrary(library: DeckLibraryRecord): Boolean {
-        val file = paths.deckLibraryFile
-        val tmp = kotlin.runCatching { java.io.File(file.parentFile, "${file.name}.tmp") }.getOrNull()
-            ?: return false
-        val backup = kotlin.runCatching { java.io.File(file.parentFile, "${file.name}.bak") }.getOrNull()
-        return runCatching {
-            tmp.writeText(encodeLibrary(library))
-            if (file.exists() && backup != null) {
-                file.copyTo(backup, overwrite = true)
-            }
-            if (file.exists()) {
-                file.delete()
-            }
-            tmp.renameTo(file)
-        }.getOrElse {
-            tmp.delete()
-            false
-        }
+    private fun replaceAtomically(source: File, target: File) {
+        val renamedByOs = runCatching {
+            Os.rename(source.absolutePath, target.absolutePath)
+            true
+        }.getOrDefault(false)
+        if (renamedByOs) return
+        runCatching {
+            Files.move(
+                source.toPath(),
+                target.toPath(),
+                StandardCopyOption.REPLACE_EXISTING,
+                StandardCopyOption.ATOMIC_MOVE,
+            )
+        }.recoverCatching {
+            Files.move(
+                source.toPath(),
+                target.toPath(),
+                StandardCopyOption.REPLACE_EXISTING,
+            )
+        }.getOrThrow()
     }
 
     fun exportText(decks: List<SavedDeckRecord>): String {

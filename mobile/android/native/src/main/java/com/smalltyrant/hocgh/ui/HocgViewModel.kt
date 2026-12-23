@@ -18,6 +18,7 @@ import com.smalltyrant.hocgh.model.AppUpdateDialogState
 import com.smalltyrant.hocgh.model.DeckCardCandidate
 import com.smalltyrant.hocgh.model.HocgUiState
 import com.smalltyrant.hocgh.model.ImageState
+import com.smalltyrant.hocgh.model.SearchMode
 import com.smalltyrant.hocgh.model.UpdateDialogState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -78,6 +79,12 @@ class HocgViewModel(application: Application) : AndroidViewModel(application) {
 
     fun onSearchQueryChanged(query: String) {
         state = state.copy(searchQuery = query)
+        refreshList()
+    }
+
+    fun onSearchModeChanged(mode: SearchMode) {
+        if (state.searchMode == mode) return
+        state = state.copy(searchMode = mode)
         refreshList()
     }
 
@@ -328,7 +335,10 @@ class HocgViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             val rows = withContext(Dispatchers.IO) {
-                dbRepository.querySuggest(query)
+                when (state.searchMode) {
+                    SearchMode.PARTIAL -> dbRepository.querySuggest(query)
+                    SearchMode.EXACT -> dbRepository.queryExact(query)
+                }
             }
 
             val selectedBefore = state.selectedPrintId

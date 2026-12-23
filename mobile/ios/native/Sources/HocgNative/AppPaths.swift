@@ -80,6 +80,7 @@ final class AppPaths {
 }
 
 final class DeckStorage {
+    private static let fileLock = NSRecursiveLock()
     private let paths: AppPaths
     private let fileManager: FileManager
     private let encoder: JSONEncoder
@@ -97,57 +98,63 @@ final class DeckStorage {
     }
 
     func loadLibrary() -> DeckLibraryRecord {
+        Self.fileLock.lock()
+        defer { Self.fileLock.unlock() }
         let url = paths.deckLibraryURL
-        guard fileManager.fileExists(atPath: url.path) else {
-            return DeckLibraryRecord()
-        }
-        do {
-            let data = try Data(contentsOf: url)
-            return try decoder.decode(DeckLibraryRecord.self, from: data)
-        } catch {
-            let backup = url.appendingPathExtension("bak")
-            guard fileManager.fileExists(atPath: backup.path),
-                  let data = try? Data(contentsOf: backup),
-                  let decoded = try? decoder.decode(DeckLibraryRecord.self, from: data) else {
-                return DeckLibraryRecord()
+        for candidate in [url, url.appendingPathExtension("bak")] {
+            if let data = try? Data(contentsOf: candidate),
+               let decoded = try? decoder.decode(DeckLibraryRecord.self, from: data),
+               isValid(decoded) {
+                return decoded
             }
-            return decoded
         }
+        return DeckLibraryRecord()
     }
 
     @discardableResult
     func saveLibrary(_ library: DeckLibraryRecord) -> Bool {
+        Self.fileLock.lock()
+        defer { Self.fileLock.unlock() }
+        guard isValid(library) else { return false }
         let url = paths.deckLibraryURL
-        let tmp = url.appendingPathExtension("tmp")
         let backup = url.appendingPathExtension("bak")
         do {
             let data = try encoder.encode(library)
-            try data.write(to: tmp, options: .atomic)
             if fileManager.fileExists(atPath: url.path) {
-                if fileManager.fileExists(atPath: backup.path) {
-                    try? fileManager.removeItem(at: backup)
+                let previous = try Data(contentsOf: url)
+                if let decoded = try? decoder.decode(DeckLibraryRecord.self, from: previous), isValid(decoded) {
+                    try previous.write(to: backup, options: .atomic)
+                } else {
+                    try previous.write(to: url.appendingPathExtension("invalid.\(UUID().uuidString)"), options: .atomic)
                 }
-                try? fileManager.copyItem(at: url, to: backup)
             }
-            if fileManager.fileExists(atPath: url.path) {
-                try fileManager.removeItem(at: url)
-            }
-            try fileManager.moveItem(at: tmp, to: url)
+            try data.write(to: url, options: .atomic)
             return true
         } catch {
-            try? fileManager.removeItem(at: tmp)
             return false
         }
     }
 
     func exportData(for decks: [SavedDeckRecord]) -> Data? {
-        try? encoder.encode(DeckLibraryRecord(decks: decks))
+        Self.fileLock.lock()
+        defer { Self.fileLock.unlock() }
+        let library = DeckLibraryRecord(decks: decks)
+        guard isValid(library) else { return nil }
+        return try? encoder.encode(library)
     }
 
     func importData(_ data: Data) -> [SavedDeckRecord] {
-        guard let decoded = try? decoder.decode(DeckLibraryRecord.self, from: data) else {
+        Self.fileLock.lock()
+        defer { Self.fileLock.unlock() }
+        guard let decoded = try? decoder.decode(DeckLibraryRecord.self, from: data), isValid(decoded) else {
             return []
         }
         return decoded.decks
+    }
+
+    private func isValid(_ library: DeckLibraryRecord) -> Bool {
+        library.decks.allSatisfy { deck in
+            deck.entries.count <= 200 && deck.entries.allSatisfy { (1...999).contains($0.qty) }
+        }
     }
 }

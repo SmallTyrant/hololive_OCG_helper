@@ -7,6 +7,9 @@ import subprocess
 import sys
 import json
 import hashlib
+import tempfile
+from app.services.sqlite_store import replace_database
+from app.services.schema import validate_app_schema
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
@@ -27,15 +30,14 @@ def _fetch_latest_release(timeout: int = 20) -> dict | None:
         "Accept": "application/vnd.github+json",
     }
 
-    for api_url in (DB_RELEASE_API, LATEST_RELEASE_API):
-        req = Request(api_url, headers=headers)
-        try:
-            with urlopen(req, timeout=timeout) as response:
-                payload = json.loads(response.read().decode("utf-8"))
-                if isinstance(payload, dict):
-                    return payload
-        except Exception:
-            continue
+    req = Request(DB_RELEASE_API, headers=headers)
+    try:
+        with urlopen(req, timeout=timeout) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+            if isinstance(payload, dict):
+                return payload
+    except Exception:
+        return None
     return None
 
 
@@ -44,10 +46,7 @@ def _release_db_info_from_payload(release: dict) -> dict:
     published_at = str(release.get("published_at") or "")
     created_at = str(release.get("created_at") or "")
 
-    try:
-        asset_name, asset_url = _pick_release_db_asset(release)
-    except Exception:
-        asset_name, asset_url = "hololive_ocg.sqlite", LATEST_DB_DIRECT_URL
+    asset_name, asset_url = _pick_release_db_asset(release)
 
     asset_updated_at = ""
     asset_digest = ""
@@ -255,7 +254,10 @@ def get_latest_release_db_info() -> dict | None:
     if release is None:
         return None
 
-    return _release_db_info_from_payload(release)
+    try:
+        return _release_db_info_from_payload(release)
+    except Exception:
+        return None
 
 
 def _write_release_meta(db_path: Path, release_info: dict) -> None:
@@ -363,11 +365,12 @@ def _validate_sqlite(path: Path) -> None:
 
     conn = sqlite3.connect(path)
     try:
-        row = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='prints'"
-        ).fetchone()
-        if not row:
-            raise RuntimeError("downloaded DB is missing 'prints' table")
+        try:
+            validate_app_schema(conn)
+        except ValueError as ex:
+            raise RuntimeError(f"downloaded {ex}") from ex
+        if conn.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+            raise RuntimeError("downloaded DB failed SQLite integrity check")
     finally:
         conn.close()
 
@@ -391,7 +394,8 @@ def _download_latest_release_db(db_path: str) -> tuple[str, str]:
 
     target = Path(db_path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_suffix(target.suffix + ".download")
+    with tempfile.NamedTemporaryFile(dir=target.parent, prefix=target.name + ".", suffix=".download", delete=False) as staged:
+        tmp = Path(staged.name)
 
     dl_req = Request(
         asset_url,
@@ -408,9 +412,12 @@ def _download_latest_release_db(db_path: str) -> tuple[str, str]:
                     break
                 f.write(chunk)
         _validate_sqlite(tmp)
-        os.replace(tmp, target)
+        expected_digest = _normalize_hash_text((release_info or {}).get("asset_digest"))
+        if expected_digest and file_sha256(tmp) != expected_digest:
+            raise RuntimeError("downloaded DB SHA-256 mismatch")
         if release_info is not None:
-            _write_release_meta(target, release_info)
+            _write_release_meta(tmp, release_info)
+        replace_database(tmp, target)
     except HTTPError as ex:
         raise RuntimeError(f"DB asset HTTP {ex.code}") from ex
     except URLError as ex:
@@ -425,7 +432,7 @@ def _download_latest_release_db(db_path: str) -> tuple[str, str]:
     return tag, asset_name
 
 
-def _find_project_root_with_tools() -> tuple[Path, Path, Path, Path] | None:
+def _find_project_root_with_tools() -> tuple[Path, Path, Path] | None:
     pipeline_file = Path(__file__).resolve()
     candidates = [
         pipeline_file.parents[2],  # project root in local dev
@@ -437,11 +444,10 @@ def _find_project_root_with_tools() -> tuple[Path, Path, Path, Path] | None:
         if root in seen:
             continue
         seen.add(root)
-        tool_scrape = root / "tools" / "hocg_tool2.py"
-        tool_refine = root / "tools" / "hocg_refine_update.py"
+        tool_scrape = root / "tools" / "card_pipeline.py"
         tool_ko = root / "tools" / "namuwiki_ko_import.py"
-        if tool_scrape.exists() and tool_refine.exists() and tool_ko.exists():
-            return root, tool_scrape, tool_refine, tool_ko
+        if tool_scrape.exists() and tool_ko.exists():
+            return root, tool_scrape, tool_ko
     return None
 
 
@@ -513,12 +519,13 @@ def run_update_and_refine(
             return
         expected_root = Path(__file__).resolve().parents[2]
         raise FileNotFoundError(
-            f"missing: {expected_root / 'tools' / 'hocg_tool2.py'}; no bundled DB found"
+            f"missing: {expected_root / 'tools' / 'card_pipeline.py'}; no bundled DB found"
         )
 
-    root, tool_scrape, tool_refine, tool_ko = located
+    root, tool_scrape, tool_ko = located
 
-    env = dict(**os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
+    env = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
+    db_path = str(Path(db_path).expanduser().resolve())
 
     # 1) scrape
     cmd1 = [
@@ -526,17 +533,13 @@ def run_update_and_refine(
         str(tool_scrape),
         "--db",
         db_path,
-        "scrape",
         "--delay",
         str(delay),
-        "--workers",
-        str(workers),
     ]
     yield from _run_tool(cmd1, root, env, "scrape")
 
-    # 2) refine
-    cmd2 = [_py(), str(tool_refine), "--db", db_path]
-    yield from _run_tool(cmd2, root, env, "refine")
+    # Structured source fields are already normalized by card_pipeline.
+    # Do not apply the legacy full-page text cleaner a second time.
 
     sheet_url = ko_sheet_url or os.environ.get("HOCG_KO_SHEET_URL")
     sheet_gid = ko_sheet_gid or os.environ.get("HOCG_KO_SHEET_GID")

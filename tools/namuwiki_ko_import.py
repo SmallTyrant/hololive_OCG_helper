@@ -14,6 +14,7 @@ import csv
 import io
 import re
 import sqlite3
+from contextlib import closing
 import sys
 from dataclasses import dataclass
 from datetime import datetime
@@ -695,8 +696,8 @@ def parse_tables(
         table_rows: list[list[str]] = []
         for tr in table.select("tr"):
             cells = [normalize_ws(c.get_text(" ", strip=True)) for c in tr.find_all(["th", "td"])]
-            cells = [c for c in cells if c]
-            if cells:
+            # Empty cells still occupy a column in horizontal tables.
+            if any(cells):
                 table_rows.append(cells)
 
         if not table_rows:
@@ -716,10 +717,11 @@ def parse_tables(
             if card_no:
                 break
 
-        if len(table_card_numbers) == 1 and context_card_no and context_card_no != card_no:
+        horizontal = {"card_number", "effect"} <= find_header_map(table_rows[0]).keys()
+        if not horizontal and len(table_card_numbers) == 1 and context_card_no and context_card_no != card_no:
             card_no = context_card_no
 
-        if card_no and len(table_card_numbers) == 1:
+        if card_no and len(table_card_numbers) == 1 and not horizontal:
             first_row = table_rows[0]
             name = pick_name([first_row[0]] if first_row else [], {})
             if not name and first_row:
@@ -1161,16 +1163,16 @@ def import_rows(
     name_map: dict[str, int],
 ) -> int:
     updated = 0
+    matched = 0
     for row in rows:
         print_id = None
         if row.card_number:
             print_id = print_map.get(normalize_card_number(row.card_number))
-        if not print_id and row.name:
-            print_id = name_map.get(normalize_name_key(row.name))
         if not print_id:
             missing = row.card_number or row.name or "unknown"
             print(f"[SKIP] missing print for {missing}")
             continue
+        matched += 1
         if upsert_ko_text(
             conn,
             print_id,
@@ -1182,6 +1184,8 @@ def import_rows(
             existing=existing_ko,
         ):
             updated += 1
+    if not matched:
+        raise ValueError("No Korean source rows matched a card number in the DB")
     return updated
 
 
@@ -1206,129 +1210,119 @@ def import_from_pages(
     link_exclude: re.Pattern[str] | None,
     delay: float = 0.5,
 ) -> int:
-    conn = sqlite3.connect(db_path)
-    conn.row_factory = sqlite3.Row
-    _apply_db_pragmas(conn)
-    session = build_session()
-    print_map = load_print_map(conn)
-    existing_ko = load_existing_ko(conn)
-    name_map = load_print_name_map(conn)
-    include_source = has_column(conn, "card_texts_ko", "source")
+    with closing(sqlite3.connect(db_path)) as conn, conn, closing(build_session()) as session:
+        conn.row_factory = sqlite3.Row
+        _apply_db_pragmas(conn)
+        print_map = load_print_map(conn)
+        existing_ko = load_existing_ko(conn)
+        name_map = load_print_name_map(conn)
+        include_source = has_column(conn, "card_texts_ko", "source")
 
-    updated = 0
-    seen_pages: set[str] = set()
-    for page in iter_pages(pages, page_file):
-        source_url = page if page.startswith("http") else f"{NAMU_BASE}/w/{quote(page)}"
-        if source_url in seen_pages:
-            continue
-        seen_pages.add(source_url)
-        try:
-            html = fetch_html(session, page, timeout=timeout)
-        except requests.RequestException as exc:
-            print(f"[WARN] fetch failed for {source_url}: {exc}")
-            continue
-        fallback_card_numbers = extract_card_numbers(html)
-        updated += import_rows(
+        updated = 0
+        seen_pages: set[str] = set()
+        for page in iter_pages(pages, page_file):
+            source_url = page if page.startswith("http") else f"{NAMU_BASE}/w/{quote(page)}"
+            if source_url in seen_pages:
+                continue
+            seen_pages.add(source_url)
+            try:
+                html = fetch_html(session, page, timeout=timeout)
+            except requests.RequestException as exc:
+                raise RuntimeError(f"fetch failed for {source_url}: {exc}") from exc
+            fallback_card_numbers = extract_card_numbers(html)
+            updated += import_rows(
+                conn,
+                parse_tables(html, source_url, fallback_card_numbers=fallback_card_numbers),
+                include_source=include_source,
+                overwrite=overwrite,
+                print_map=print_map,
+                existing_ko=existing_ko,
+                name_map=name_map,
+            )
+            if crawl_linked:
+                linked_urls = collect_linked_pages(html, include_re=link_include, exclude_re=link_exclude)
+                for url in linked_urls:
+                    if url in seen_pages:
+                        continue
+                    seen_pages.add(url)
+                    if delay > 0:
+                        import time as _time
+                        _time.sleep(delay)
+                    try:
+                        page_html = fetch_html(session, url, timeout=timeout)
+                    except requests.RequestException as exc:
+                        raise RuntimeError(f"fetch failed for {url}: {exc}") from exc
+                    fallback_card_numbers = extract_card_numbers(page_html)
+                    updated += import_rows(
+                        conn,
+                        parse_tables(page_html, url, fallback_card_numbers=fallback_card_numbers),
+                        include_source=include_source,
+                        overwrite=overwrite,
+                        print_map=print_map,
+                        existing_ko=existing_ko,
+                        name_map=name_map,
+                    )
+
+        if search_card_numbers:
+            import time as _time
+            for card_no in iter_card_numbers_for_search(print_map, existing_ko, overwrite=overwrite):
+                query = normalize_card_number(card_no)
+                search_url = f"{NAMU_BASE}/Search?q={quote(query)}"
+                if delay > 0:
+                    _time.sleep(delay)
+                try:
+                    html = fetch_html(session, search_url, timeout=timeout)
+                except requests.RequestException as exc:
+                    raise RuntimeError(f"search failed for {query}: {exc}") from exc
+                result_urls = parse_search_results(html, query)
+                if not result_urls:
+                    raise ValueError(f"No Korean search result for {query}")
+                for url in result_urls:
+                    if url in seen_pages:
+                        continue
+                    seen_pages.add(url)
+                    if delay > 0:
+                        _time.sleep(delay)
+                    try:
+                        page_html = fetch_html(session, url, timeout=timeout)
+                    except requests.RequestException as exc:
+                        raise RuntimeError(f"fetch failed for {url}: {exc}") from exc
+                    fallback_card_numbers = extract_card_numbers(page_html)
+                    updated += import_rows(
+                        conn,
+                        parse_tables(page_html, url, fallback_card_numbers=fallback_card_numbers),
+                        include_source=include_source,
+                        overwrite=overwrite,
+                        print_map=print_map,
+                        existing_ko=existing_ko,
+                        name_map=name_map,
+                    )
+        conn.commit()
+        return updated
+
+
+def import_from_sheet(db_path: str, sheet_url: str, *, timeout: float, overwrite: bool, gid: str | None) -> int:
+    with closing(sqlite3.connect(db_path)) as conn, conn, closing(build_session()) as session:
+        conn.row_factory = sqlite3.Row
+        _apply_db_pragmas(conn)
+        csv_url = build_sheet_csv_url(sheet_url, gid)
+        print_map = load_print_map(conn)
+        existing_ko = load_existing_ko(conn)
+        name_map = load_print_name_map(conn)
+        include_source = has_column(conn, "card_texts_ko", "source")
+        resp = session.get(csv_url, timeout=timeout)
+        resp.raise_for_status()
+        updated = import_rows(
             conn,
-            parse_tables(html, source_url, fallback_card_numbers=fallback_card_numbers),
+            parse_sheet_csv(resp.text, csv_url),
             include_source=include_source,
             overwrite=overwrite,
             print_map=print_map,
             existing_ko=existing_ko,
             name_map=name_map,
         )
-        if crawl_linked:
-            linked_urls = collect_linked_pages(html, include_re=link_include, exclude_re=link_exclude)
-            for url in linked_urls:
-                if url in seen_pages:
-                    continue
-                seen_pages.add(url)
-                if delay > 0:
-                    import time as _time
-                    _time.sleep(delay)
-                try:
-                    page_html = fetch_html(session, url, timeout=timeout)
-                except requests.RequestException as exc:
-                    print(f"[WARN] fetch failed for {url}: {exc}")
-                    continue
-                fallback_card_numbers = extract_card_numbers(page_html)
-                updated += import_rows(
-                    conn,
-                    parse_tables(page_html, url, fallback_card_numbers=fallback_card_numbers),
-                    include_source=include_source,
-                    overwrite=overwrite,
-                    print_map=print_map,
-                    existing_ko=existing_ko,
-                    name_map=name_map,
-                )
-
-    if search_card_numbers:
-        import time as _time
-        for card_no in iter_card_numbers_for_search(print_map, existing_ko, overwrite=overwrite):
-            query = normalize_card_number(card_no)
-            search_url = f"{NAMU_BASE}/Search?q={quote(query)}"
-            if delay > 0:
-                _time.sleep(delay)
-            try:
-                html = fetch_html(session, search_url, timeout=timeout)
-            except requests.RequestException as exc:
-                print(f"[WARN] search failed for {query}: {exc}")
-                continue
-            result_urls = parse_search_results(html, query)
-            if not result_urls:
-                if search_url not in seen_pages:
-                    seen_pages.add(search_url)
-                continue
-            for url in result_urls:
-                if url in seen_pages:
-                    continue
-                seen_pages.add(url)
-                if delay > 0:
-                    _time.sleep(delay)
-                try:
-                    page_html = fetch_html(session, url, timeout=timeout)
-                except requests.RequestException as exc:
-                    print(f"[WARN] fetch failed for {url}: {exc}")
-                    continue
-                fallback_card_numbers = extract_card_numbers(page_html)
-                updated += import_rows(
-                    conn,
-                    parse_tables(page_html, url, fallback_card_numbers=fallback_card_numbers),
-                    include_source=include_source,
-                    overwrite=overwrite,
-                    print_map=print_map,
-                    existing_ko=existing_ko,
-                    name_map=name_map,
-                )
-    conn.commit()
-    conn.close()
-    return updated
-
-
-def import_from_sheet(db_path: str, sheet_url: str, *, timeout: float, overwrite: bool, gid: str | None) -> int:
-    conn = sqlite3.connect(db_path)
-    conn.row_factory = sqlite3.Row
-    _apply_db_pragmas(conn)
-    session = build_session()
-    csv_url = build_sheet_csv_url(sheet_url, gid)
-    print_map = load_print_map(conn)
-    existing_ko = load_existing_ko(conn)
-    name_map = load_print_name_map(conn)
-    include_source = has_column(conn, "card_texts_ko", "source")
-    resp = session.get(csv_url, timeout=timeout)
-    resp.raise_for_status()
-    updated = import_rows(
-        conn,
-        parse_sheet_csv(resp.text, csv_url),
-        include_source=include_source,
-        overwrite=overwrite,
-        print_map=print_map,
-        existing_ko=existing_ko,
-        name_map=name_map,
-    )
-    conn.commit()
-    conn.close()
-    return updated
+        conn.commit()
+        return updated
 
 
 def main() -> int:

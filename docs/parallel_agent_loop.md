@@ -32,11 +32,11 @@ Python syntax check uses `scripts/python_syntax_check.py` and skips build/output
 
 ## CI Run (parallel)
 
-Workflow: `.github/workflows/quality-loop.yml`
+Workflow: `.github/workflows/python-quality.yml`
 
-- `python_checks`, `android_checks`, and `ios_checks` run in parallel.
-- `analyze_failures` aggregates logs and classifies errors using `scripts/analyze_ci_failures.py`.
-- Workflow fails if any required check fails.
+- Runs Python syntax checks and regression tests on both `ubuntu-latest` and `windows-latest`.
+- Local full loop (`scripts/run_quality_loop.py`) runs Python checks, DB audits, Android unit tests, and iOS builds in parallel.
+- For failure triage, classify logs with `scripts/analyze_ci_failures.py`.
 
 ## Parallel Agent Model
 

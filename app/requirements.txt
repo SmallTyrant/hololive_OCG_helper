@@ -1,4 +1,4 @@
-flet
+flet>=0.80.5,<0.81
 pillow
 requests
 openpyxl

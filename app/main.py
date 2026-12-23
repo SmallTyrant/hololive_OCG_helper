@@ -62,7 +62,24 @@ def _install_requests_shim_if_missing() -> None:
         except URLError as ex:
             raise RequestException(str(ex)) from ex
 
+    class Session:
+        def __init__(self) -> None:
+            pass
+
+        def get(self, url: str, timeout: int = 30, stream: bool = False, **kwargs):
+            return get(url, timeout=timeout, stream=stream, **kwargs)
+
+        def close(self) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb) -> None:
+            self.close()
+
     module.get = get
+    module.Session = Session
     module.RequestException = RequestException
     module.HTTPError = HTTPError
     module.utils = types.SimpleNamespace(quote=url_quote)
@@ -80,6 +97,11 @@ def _copy_bundled_db(db_path: Path) -> None:
     if db_path.exists() and db_path.stat().st_size > 0:
         return
 
+    import sqlite3
+    from contextlib import closing
+    from app.services.schema import validate_app_schema
+    from app.services.sqlite_store import replace_database
+
     project_root = get_project_root()
     module_root = Path(__file__).resolve().parent
     bundled_candidates = [
@@ -91,12 +113,19 @@ def _copy_bundled_db(db_path: Path) -> None:
     ]
 
     for candidate in bundled_candidates:
-        if not candidate.exists() or not candidate.is_file():
+        if not candidate.exists() or not candidate.is_file() or candidate.stat().st_size == 0:
             continue
         if candidate.resolve() == db_path.resolve():
             return
+        try:
+            with closing(sqlite3.connect(candidate.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+                validate_app_schema(conn)
+                if conn.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+                    continue
+        except Exception:
+            continue
         db_path.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(candidate, db_path)
+        replace_database(candidate, db_path)
         return
 
 
