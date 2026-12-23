@@ -31,8 +31,8 @@ android {
         applicationId = "com.smalltyrant.hocgh"
         minSdk = 26
         targetSdk = 35
-        versionCode = (project.findProperty("versionCode") as String?)?.toIntOrNull() ?: 185
-        versionName = (project.findProperty("versionName") as String?) ?: "1.2.23"
+        versionCode = (project.findProperty("versionCode") as String?)?.toIntOrNull() ?: 186
+        versionName = (project.findProperty("versionName") as String?) ?: "1.2.24"
     }
 
     if (hasReleaseSigning) {

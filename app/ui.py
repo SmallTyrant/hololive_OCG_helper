@@ -2637,11 +2637,13 @@ def launch_app(db_path: str) -> None:
                     page.update()
 
                 def _set_mobile_search_mode(mode: str) -> None:
-                    if search_mode_state["value"] == mode:
-                        return
-                    search_mode_state["value"] = mode
                     if (tf_search.value or "").strip():
                         mobile_dropdown_state["open"] = True
+                    if search_mode_state["value"] == mode:
+                        build_layout(force=True)
+                        page.update()
+                        return
+                    search_mode_state["value"] = mode
                     refresh_list()
 
                 btn_menu.visible = True
@@ -2657,7 +2659,7 @@ def launch_app(db_path: str) -> None:
                 top_row = ft.Row(
                     [
                         tf_search,
-                        ft.TextButton("덱", on_click=lambda e: open_deck_list_screen()),
+                        ft.TextButton("덱 빌딩", on_click=lambda e: open_deck_list_screen()),
                         btn_menu,
                     ],
                     spacing=4,
@@ -2695,15 +2697,36 @@ def launch_app(db_path: str) -> None:
 
                 body_items: list[ft.Control] = []
                 if mobile_dropdown_state["open"]:
+                    list_panel_content = ft.Column(
+                        [
+                            ft.Row(
+                                [
+                                    ft.Text(
+                                        f"검색 목록 ({len(results_state['rows'])}건)",
+                                        size=12,
+                                        weight=ft.FontWeight.BOLD,
+                                    ),
+                                    ft.TextButton("접기", on_click=_toggle_mobile_dropdown),
+                                ],
+                                alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                            ),
+                            ft.Divider(height=1),
+                            ft.Container(content=lv, height=200, expand=False),
+                        ],
+                        spacing=4,
+                        tight=True,
+                    )
                     body_items.append(
                         ft.Container(
-                            content=lv,
-                            height=230,
+                            content=list_panel_content,
                             padding=8,
-                            border=ft.border.all(1, with_opacity(0.25, COLORS.BLUE_200)),
-                            border_radius=10,
+                            bgcolor=with_opacity(0.06, COLORS.WHITE),
+                            border=ft.border.all(1, with_opacity(0.28, COLORS.BLUE_200)),
+                            border_radius=12,
                         )
                     )
+                    body_items.append(ft.Divider(height=2, thickness=1))
 
                 if has_selected_card():
                     if image_panel_state["collapsed"]:

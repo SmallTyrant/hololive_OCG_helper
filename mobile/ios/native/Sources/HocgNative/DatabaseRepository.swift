@@ -97,9 +97,17 @@ final class DatabaseRepository {
                 let sessionFingerprint = dbFingerprint(path: paths.dbURL.path)
                 let joins = try buildTagJoinSql(db: db, fingerprint: sessionFingerprint)
                 if let joins {
+                    let hasTagsKo = ((try? tableExists(db: db, table: "tags_ko")) ?? false)
+                        && ((try? tableColumns(db: db, table: "tags", fingerprint: sessionFingerprint).contains("tag_id")) ?? false)
+                    let koTagJoin = hasTagsKo ? "LEFT JOIN tags_ko tk ON tk.tag_id = t.tag_id" : ""
+                    let koTagLike = hasTagsKo ? "OR (tk.tag IS NOT NULL AND (tk.tag LIKE ? ESCAPE '\\' OR COALESCE(tk.normalized,'') LIKE ? ESCAPE '\\'))" : ""
                     var params: [SQLiteBindValue] = [
                         .text(like), .text(like), .text(like), .text(like), .text(like), .text(like), .text(like),
                     ]
+                    if hasTagsKo {
+                        params.append(.text(like))
+                        params.append(.text(like))
+                    }
 
                     var sql = """
                     SELECT DISTINCT
@@ -111,6 +119,7 @@ final class DatabaseRepository {
                     LEFT JOIN card_texts_ko ko ON ko.print_id = p.print_id
                     LEFT JOIN card_texts_ja ja ON ja.print_id = p.print_id
                     \(joins)
+                    \(koTagJoin)
                     WHERE
                         UPPER(p.card_number) LIKE UPPER(?) ESCAPE '\\'
                         OR COALESCE(p.name_ja,'') LIKE ? ESCAPE '\\'
@@ -118,6 +127,7 @@ final class DatabaseRepository {
                         OR COALESCE(ko.effect_text,'') LIKE ? ESCAPE '\\'
                         OR COALESCE(ja.effect_text,'') LIKE ? ESCAPE '\\'
                         OR (t.tag IS NOT NULL AND (t.tag LIKE ? ESCAPE '\\' OR COALESCE(t.normalized,'') LIKE ? ESCAPE '\\'))
+                        \(koTagLike)
                     """
 
                     for term in terms {
@@ -125,12 +135,19 @@ final class DatabaseRepository {
                         sql += " OR t.tag LIKE ? ESCAPE '\\' OR COALESCE(t.normalized,'') LIKE ? ESCAPE '\\'"
                         params.append(.text(escaped))
                         params.append(.text(escaped))
+                        if hasTagsKo {
+                            sql += " OR tk.tag LIKE ? ESCAPE '\\' OR COALESCE(tk.normalized,'') LIKE ? ESCAPE '\\'"
+                            params.append(.text(escaped))
+                            params.append(.text(escaped))
+                        }
                     }
 
                     if !normalizedTerms.isEmpty {
                         let normCardNumber = sqlNormalizeExpr("p.card_number")
                         let normTag = sqlNormalizeExpr("t.tag")
                         let normNormalized = sqlNormalizeExpr("t.normalized")
+                        let normTkTag = hasTagsKo ? sqlNormalizeExpr("tk.tag") : ""
+                        let normTkNormalized = hasTagsKo ? sqlNormalizeExpr("tk.normalized") : ""
                         let normNameJa = sqlNormalizeExpr("p.name_ja")
                         let normNameKo = sqlNormalizeExpr("ko.name")
                         let normEffectText = sqlNormalizeExpr("ko.effect_text")
@@ -147,6 +164,11 @@ final class DatabaseRepository {
                             params.append(.text(escaped))
                             params.append(.text(escaped))
                             params.append(.text(escaped))
+                            if hasTagsKo {
+                                sql += " OR \(normTkTag) LIKE ? ESCAPE '\\' OR \(normTkNormalized) LIKE ? ESCAPE '\\'"
+                                params.append(.text(escaped))
+                                params.append(.text(escaped))
+                            }
                         }
                     }
 
@@ -206,14 +228,18 @@ final class DatabaseRepository {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return [] }
 
-        let normalizedQ = normalizeTerm(q)
+        let exactTerms = buildExactSearchTerms(q)
+        let normalizedTerms = unique(exactTerms.map(normalizeTerm).filter { !$0.isEmpty })
 
         do {
             return try withSQLite(path: paths.dbURL.path, readOnly: true) { db in
                 let sessionFingerprint = dbFingerprint(path: paths.dbURL.path)
                 let joins = try buildTagJoinSql(db: db, fingerprint: sessionFingerprint)
                 if let joins {
-                    var params: [SQLiteBindValue] = [.text(q), .text(q), .text(q), .text(q), .text(q)]
+                    let hasTagsKo = ((try? tableExists(db: db, table: "tags_ko")) ?? false)
+                        && ((try? tableColumns(db: db, table: "tags", fingerprint: sessionFingerprint).contains("tag_id")) ?? false)
+                    let koTagJoin = hasTagsKo ? "LEFT JOIN tags_ko tk ON tk.tag_id = t.tag_id" : ""
+                    var params: [SQLiteBindValue] = [.text(q), .text(q), .text(q)]
                     var sql = """
                     SELECT DISTINCT
                         p.print_id,
@@ -223,40 +249,49 @@ final class DatabaseRepository {
                     FROM prints p
                     LEFT JOIN card_texts_ko ko ON ko.print_id = p.print_id
                     \(joins)
+                    \(koTagJoin)
                     WHERE
                         UPPER(COALESCE(p.card_number,'')) = UPPER(?)
                         OR LOWER(COALESCE(p.name_ja,'')) = LOWER(?)
                         OR LOWER(COALESCE(ko.name,'')) = LOWER(?)
-                        OR (
-                            t.tag IS NOT NULL
-                            AND (
-                                LOWER(COALESCE(t.tag,'')) = LOWER(?)
-                                OR LOWER(COALESCE(t.normalized,'')) = LOWER(?)
                     """
 
-                    if !normalizedQ.isEmpty {
-                        let normTag = sqlNormalizeExpr("t.tag")
-                        let normNormalized = sqlNormalizeExpr("t.normalized")
-                        sql += " OR \(normTag) = ? OR \(normNormalized) = ?"
-                        params.append(.text(normalizedQ))
-                        params.append(.text(normalizedQ))
+                    for term in exactTerms {
+                        sql += " OR (t.tag IS NOT NULL AND (LOWER(COALESCE(t.tag,'')) = LOWER(?) OR LOWER(COALESCE(t.normalized,'')) = LOWER(?)))"
+                        params.append(.text(term))
+                        params.append(.text(term))
+                        if hasTagsKo {
+                            sql += " OR (tk.tag IS NOT NULL AND (LOWER(COALESCE(tk.tag,'')) = LOWER(?) OR LOWER(COALESCE(tk.normalized,'')) = LOWER(?)))"
+                            params.append(.text(term))
+                            params.append(.text(term))
+                        }
                     }
 
-                    sql += """
-                            )
-                        )
-                    """
-                    if !normalizedQ.isEmpty {
+                    if !normalizedTerms.isEmpty {
                         let normCardNumber = sqlNormalizeExpr("p.card_number")
                         let normNameJa = sqlNormalizeExpr("p.name_ja")
                         let normNameKo = sqlNormalizeExpr("ko.name")
-                        sql += " OR \(normCardNumber) = ? OR \(normNameJa) = ? OR \(normNameKo) = ?"
-                        params.append(.text(normalizedQ))
-                        params.append(.text(normalizedQ))
-                        params.append(.text(normalizedQ))
+                        let normTag = sqlNormalizeExpr("t.tag")
+                        let normNormalized = sqlNormalizeExpr("t.normalized")
+                        let normTkTag = hasTagsKo ? sqlNormalizeExpr("tk.tag") : ""
+                        let normTkNormalized = hasTagsKo ? sqlNormalizeExpr("tk.normalized") : ""
+                        for normTerm in normalizedTerms {
+                            sql += " OR \(normCardNumber) = ? OR \(normNameJa) = ? OR \(normNameKo) = ?"
+                            sql += " OR (t.tag IS NOT NULL AND (\(normTag) = ? OR \(normNormalized) = ?))"
+                            params.append(.text(normTerm))
+                            params.append(.text(normTerm))
+                            params.append(.text(normTerm))
+                            params.append(.text(normTerm))
+                            params.append(.text(normTerm))
+                            if hasTagsKo {
+                                sql += " OR (tk.tag IS NOT NULL AND (\(normTkTag) = ? OR \(normTkNormalized) = ?))"
+                                params.append(.text(normTerm))
+                                params.append(.text(normTerm))
+                            }
+                        }
                     }
-                    sql += " ORDER BY p.card_number"
 
+                    sql += " ORDER BY p.card_number"
                     if let limit, limit > 0 {
                         sql += " LIMIT ?"
                         params.append(.int64(Int64(limit)))
@@ -278,14 +313,16 @@ final class DatabaseRepository {
                     OR LOWER(COALESCE(p.name_ja,'')) = LOWER(?)
                     OR LOWER(COALESCE(ko.name,'')) = LOWER(?)
                 """
-                if !normalizedQ.isEmpty {
+                if !normalizedTerms.isEmpty {
                     let normCardNumber = sqlNormalizeExpr("p.card_number")
                     let normNameJa = sqlNormalizeExpr("p.name_ja")
                     let normNameKo = sqlNormalizeExpr("ko.name")
-                    sql += " OR \(normCardNumber) = ? OR \(normNameJa) = ? OR \(normNameKo) = ?"
-                    params.append(.text(normalizedQ))
-                    params.append(.text(normalizedQ))
-                    params.append(.text(normalizedQ))
+                    for normTerm in normalizedTerms {
+                        sql += " OR \(normCardNumber) = ? OR \(normNameJa) = ? OR \(normNameKo) = ?"
+                        params.append(.text(normTerm))
+                        params.append(.text(normTerm))
+                        params.append(.text(normTerm))
+                    }
                 }
                 sql += " ORDER BY p.card_number"
                 if let limit, limit > 0 {
@@ -1066,6 +1103,21 @@ final class DatabaseRepository {
             storeTableColumns(columns, for: table, fingerprint: cacheFingerprint)
         }
         return columns
+    }
+
+    private func buildExactSearchTerms(_ query: String) -> [String] {
+        let base = unique([query])
+        var expanded = base
+        let normQ = normalizeTerm(query)
+        if !normQ.isEmpty {
+            for (key, aliases) in tagAlias {
+                let aliasTerms = [key] + aliases
+                if aliasTerms.contains(where: { normalizeTerm($0) == normQ }) {
+                    expanded.append(contentsOf: aliasTerms)
+                }
+            }
+        }
+        return unique(expanded)
     }
 
     private func buildSearchTerms(_ query: String) -> [String] {

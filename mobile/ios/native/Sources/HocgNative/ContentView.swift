@@ -207,6 +207,7 @@ struct ContentView: View {
     @State private var jaExpanded = false
     @State private var showingDeckList = false
     @State private var showingDeckEditor = false
+    @State private var deckListReturnToEditor = false
     @State private var editingDeckID: UUID?
     @State private var deckTitle = "새 덱"
     @State private var deckEntries: [DeckEntryState] = []
@@ -384,6 +385,7 @@ struct ContentView: View {
     }
 
     private func openDeckBuilder() {
+        deckListReturnToEditor = false
         showingDeckList = false
         showingDeckEditor = true
         Task { deckCandidates = await viewModel.searchDeckCards(deckSearchQuery) }
@@ -1790,7 +1792,7 @@ struct ContentView: View {
                     .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
                     .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).stroke(Color(.separator), lineWidth: 1))
 
-                    ModernActionButton("덱", compact: true) {
+                    ModernActionButton("덱 빌딩", compact: true) {
                         dismissKeyboard()
                         openDeckBuilder()
                     }
@@ -1854,13 +1856,49 @@ struct ContentView: View {
 
             Divider()
 
-            // 본문: 히어로 카드 뷰 + 넉넉한 효과 영역 + 드롭다운 오버레이
-            ZStack(alignment: .top) {
+            // 본문: 독립 검색 목록 섹션 + 분리된 히어로/효과 상세 영역
+            VStack(spacing: 0) {
+                if searchDropdownOpen && (!viewModel.state.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !viewModel.state.results.isEmpty) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("검색 목록 (\(viewModel.state.results.count)건)")
+                                .font(.caption.weight(.bold))
+                            Spacer()
+                            Button("접기") {
+                                searchDropdownOpen = false
+                            }
+                            .font(.caption.weight(.semibold))
+                        }
+                        Divider()
+                        if viewModel.state.results.isEmpty {
+                            Text(viewModel.state.searchMode == .exact ? "정확 일치 검색 결과가 없습니다." : "검색 결과가 없습니다.")
+                                .font(.footnote)
+                                .foregroundColor(.secondary)
+                                .padding(.vertical, 8)
+                        } else {
+                            resultsList
+                                .frame(maxWidth: .infinity, maxHeight: 200, alignment: .top)
+                        }
+                    }
+                    .padding(8)
+                    .background(Color(.secondarySystemBackground).opacity(0.65), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color(.separator), lineWidth: 1))
+                    .padding(.horizontal, 10)
+                    .padding(.top, 6)
+
+                    Divider()
+                        .padding(.top, 6)
+                }
+
                 ScrollView {
                     VStack(alignment: .leading, spacing: 10) {
                         if viewModel.state.selectedPrintId == nil {
                             panel(height: nil) {
-                                Text("상단 검색창에서 카드번호·이름·태그를 검색하세요.")
+                                Text(
+                                    !viewModel.state.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && viewModel.state.results.isEmpty
+                                        ? "검색 조건에 맞는 카드가 없습니다."
+                                        : "상단 검색창에서 카드번호·이름·태그를 검색하세요."
+                                )
                                     .font(.subheadline)
                                     .foregroundColor(.secondary)
                                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -1920,7 +1958,8 @@ struct ContentView: View {
                                 }
                             }
 
-                            Text("효과")
+                            Divider()
+                            Text("카드 효과")
                                 .font(.headline)
                             panel(height: nil) {
                                 detailPanel(scrollable: false)
@@ -1929,17 +1968,6 @@ struct ContentView: View {
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 8)
-                }
-
-                if searchDropdownOpen && (!viewModel.state.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !viewModel.state.results.isEmpty) {
-                    resultsList
-                        .padding(8)
-                        .frame(maxWidth: .infinity, maxHeight: 280, alignment: .top)
-                        .background(Color(.systemBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color(.separator), lineWidth: 1))
-                        .shadow(color: Color.black.opacity(0.16), radius: 8, x: 0, y: 4)
-                        .padding(.horizontal, 10)
-                        .padding(.top, 4)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -2783,7 +2811,15 @@ struct ContentView: View {
         VStack(spacing: 8) {
             ZStack {
                 HStack(spacing: 8) {
-                    ModernActionButton("뒤로", compact: true) { showingDeckList = false }
+                    ModernActionButton("뒤로", compact: true) {
+                        if deckListReturnToEditor {
+                            deckListReturnToEditor = false
+                            showingDeckList = false
+                            showingDeckEditor = true
+                        } else {
+                            showingDeckList = false
+                        }
+                    }
                     ModernActionButton("가져오기", compact: true) {
                         deckImportText = ""
                         showingDeckImportSheet = true
@@ -2864,13 +2900,17 @@ struct ContentView: View {
     private var deckEditorLayout: some View {
         VStack(spacing: 8) {
             HStack(spacing: 8) {
-                ModernActionButton("취소", compact: true) { showingDeckEditor = false }
+                ModernActionButton("취소", compact: true) {
+                    deckListReturnToEditor = false
+                    showingDeckEditor = false
+                }
                 TextField("덱 이름", text: $deckTitle)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
                     .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
                     .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).stroke(Color(.separator), lineWidth: 1))
                 ModernActionButton("덱 목록", compact: true) {
+                    deckListReturnToEditor = true
                     showingDeckEditor = false
                     showingDeckList = true
                 }
@@ -2900,6 +2940,7 @@ struct ContentView: View {
                     }
                     editingDeckID = targetID
                     if persistSavedDecks(revertingTo: previous) {
+                        deckListReturnToEditor = false
                         showingDeckEditor = false
                         showingDeckList = true
                     }

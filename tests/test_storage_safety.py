@@ -227,6 +227,7 @@ class StorageSafetyTests(unittest.TestCase):
 
     def test_illustrations_lookup_is_case_insensitive_and_legacy_tags_ko_safe(self):
         with closing(sqlite3.connect(":memory:")) as conn:
+            self.addCleanup(app_db.clear_conn_cache, conn)
             conn.row_factory = sqlite3.Row
             conn.executescript(
                 """
@@ -263,6 +264,48 @@ class StorageSafetyTests(unittest.TestCase):
         with patch.object(app_main, "get_project_root", return_value=fake_root), patch.object(app_main, "__file__", str(fake_root / "app" / "main.py")):
             app_main._copy_bundled_db(dest)
         self.assertFalse(dest.exists())
+
+    def test_query_exact_matches_korean_tags_and_aliases(self):
+        with closing(sqlite3.connect(":memory:")) as conn:
+            self.addCleanup(app_db.clear_conn_cache, conn)
+            conn.row_factory = sqlite3.Row
+            conn.executescript(
+                """
+                CREATE TABLE prints(print_id INTEGER PRIMARY KEY, card_number TEXT, name_ja TEXT);
+                CREATE TABLE card_texts_ko(print_id INTEGER PRIMARY KEY, name TEXT, effect_text TEXT);
+                CREATE TABLE card_texts_ja(print_id INTEGER PRIMARY KEY, name TEXT, effect_text TEXT);
+                CREATE TABLE tags(tag_id INTEGER PRIMARY KEY, tag TEXT, normalized TEXT);
+                CREATE TABLE tags_ko(tag_id INTEGER PRIMARY KEY, tag TEXT, normalized TEXT);
+                CREATE TABLE print_tags(print_id INTEGER, tag_id INTEGER);
+                INSERT INTO prints VALUES(1, 'hBP01-001', 'ときのそら');
+                INSERT INTO prints VALUES(2, 'hBP01-010', '白上フブキ');
+                INSERT INTO card_texts_ko VALUES(1, '토키노 소라', '');
+                INSERT INTO card_texts_ko VALUES(2, '시라카미 후부키', '');
+                INSERT INTO card_texts_ja VALUES(1, 'ときのそら', '');
+                INSERT INTO card_texts_ja VALUES(2, '白上フブキ', '');
+                INSERT INTO tags VALUES(1, '#0期生', '0期生');
+                INSERT INTO tags VALUES(2, '#ケモミミ', 'ケモミミ');
+                INSERT INTO tags_ko VALUES(1, '#0기생', '0기생');
+                INSERT INTO tags_ko VALUES(2, '#동물귀', '동물귀');
+                INSERT INTO print_tags VALUES(1, 1);
+                INSERT INTO print_tags VALUES(2, 2);
+                """
+            )
+            self.assertEqual([r["card_number"] for r in app_db.query_exact(conn, "0기생")], ["hBP01-001"])
+            self.assertEqual([r["card_number"] for r in app_db.query_exact(conn, "#0기생")], ["hBP01-001"])
+            self.assertEqual([r["card_number"] for r in app_db.query_exact(conn, "동물귀")], ["hBP01-010"])
+            self.assertEqual([r["card_number"] for r in app_db.query_exact(conn, "인권없음")], ["hBP01-010"])
+
+    def test_query_exact_on_assets_db_finds_korean_tags(self):
+        assets_db = Path(__file__).resolve().parents[1] / "app" / "assets" / "hololive_ocg.sqlite"
+        if not assets_db.exists():
+            self.skipTest("app/assets DB is missing")
+        with closing(sqlite3.connect(assets_db.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+            self.addCleanup(app_db.clear_conn_cache, conn)
+            conn.row_factory = sqlite3.Row
+            for q in ("0기생", "#0기생", "노래", "동물귀", "인권없음"):
+                rows = app_db.query_exact(conn, q)
+                self.assertTrue(rows, f"Expected exact matches for {q!r}")
 
 
 if __name__ == "__main__":

@@ -180,6 +180,29 @@ def _build_tag_joins(conn: sqlite3.Connection) -> str | None:
     _JOIN_CACHE[key] = None
     return None
 
+def _build_exact_search_terms(q: str) -> list[str]:
+    base_terms = _unique_terms([q])
+    expanded = list(base_terms)
+    norm_q = _normalize_term(q)
+    if norm_q:
+        for key, values in TAG_ALIAS.items():
+            alias_terms = [key, *values]
+            if any(_normalize_term(alias) == norm_q for alias in alias_terms):
+                expanded.extend(alias_terms)
+    return _unique_terms(expanded)
+
+
+def _has_tags_ko_join(conn: sqlite3.Connection) -> bool:
+    if "tag_id" not in _cols(conn, "tags"):
+        return False
+    return (
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tags_ko'"
+        ).fetchone()
+        is not None
+    )
+
+
 def query_suggest(conn: sqlite3.Connection, q: str, limit: int | None = None) -> list[dict]:
     q = (q or "").strip()
     if not q:
@@ -191,8 +214,11 @@ def query_suggest(conn: sqlite3.Connection, q: str, limit: int | None = None) ->
 
     joins = _build_tag_joins(conn)
 
-    # 태그 JOIN 가능하면 tag까지 검색
+    # 태그 JOIN 가능하면 tag(+tags_ko)까지 검색
     if joins:
+        has_tags_ko = _has_tags_ko_join(conn)
+        ko_tag_join = "LEFT JOIN tags_ko tk ON tk.tag_id = t.tag_id" if has_tags_ko else ""
+        ko_tag_like = " OR (tk.tag IS NOT NULL AND (tk.tag LIKE ? OR COALESCE(tk.normalized,'') LIKE ?))" if has_tags_ko else ""
         sql = f"""
         SELECT DISTINCT
             p.print_id,
@@ -203,6 +229,7 @@ def query_suggest(conn: sqlite3.Connection, q: str, limit: int | None = None) ->
         LEFT JOIN card_texts_ko ko ON ko.print_id = p.print_id
         LEFT JOIN card_texts_ja ja ON ja.print_id = p.print_id
         {joins}
+        {ko_tag_join}
         WHERE
             UPPER(p.card_number) LIKE UPPER(?)
             OR COALESCE(p.name_ja,'') LIKE ?
@@ -210,17 +237,25 @@ def query_suggest(conn: sqlite3.Connection, q: str, limit: int | None = None) ->
             OR COALESCE(ko.effect_text,'') LIKE ?
             OR COALESCE(ja.effect_text,'') LIKE ?
             OR (t.tag IS NOT NULL AND (t.tag LIKE ? OR COALESCE(t.normalized,'') LIKE ?))
+            {ko_tag_like}
         """
         params = [like, like, like, like, like, like, like]
+        if has_tags_ko:
+            params += [like, like]
 
         for term in terms:
             sql += " OR t.tag LIKE ? OR COALESCE(t.normalized,'') LIKE ?"
             params += [f"%{term}%", f"%{term}%"]
+            if has_tags_ko:
+                sql += " OR tk.tag LIKE ? OR COALESCE(tk.normalized,'') LIKE ?"
+                params += [f"%{term}%", f"%{term}%"]
 
         if normalized_terms:
             norm_card_number = _sql_normalize_expr("p.card_number")
             norm_tag = _sql_normalize_expr("t.tag")
             norm_normalized = _sql_normalize_expr("t.normalized")
+            norm_tk_tag = _sql_normalize_expr("tk.tag") if has_tags_ko else ""
+            norm_tk_normalized = _sql_normalize_expr("tk.normalized") if has_tags_ko else ""
             norm_name_ja = _sql_normalize_expr("p.name_ja")
             norm_name_ko = _sql_normalize_expr("ko.name")
             norm_effect_text = _sql_normalize_expr("ko.effect_text")
@@ -234,6 +269,9 @@ def query_suggest(conn: sqlite3.Connection, q: str, limit: int | None = None) ->
                     f" OR {norm_effect_text_ja} LIKE ?"
                 )
                 params += [f"%{term}%", f"%{term}%", f"%{term}%", f"%{term}%", f"%{term}%", f"%{term}%", f"%{term}%"]
+                if has_tags_ko:
+                    sql += f" OR {norm_tk_tag} LIKE ? OR {norm_tk_normalized} LIKE ?"
+                    params += [f"%{term}%", f"%{term}%"]
 
         sql += " ORDER BY p.card_number"
         if limit is not None and limit > 0:
@@ -283,16 +321,19 @@ def query_suggest(conn: sqlite3.Connection, q: str, limit: int | None = None) ->
 def query_exact(conn: sqlite3.Connection, q: str, limit: int | None = None) -> list[dict]:
     """
     정확 검색 모드:
-    - 태그(tag/normalized), 카드번호, 이름(일/한) "정확 일치"만 반환
+    - 태그(tags/tags_ko tag/normalized 및 TAG_ALIAS 정확 별칭), 카드번호, 이름(일/한) "정확 일치"만 반환
     - LIKE/부분 일치, 효과문 전문 검색은 수행하지 않음
     """
     q = (q or "").strip()
     if not q:
         return []
 
-    normalized_q = _normalize_term(q)
+    exact_terms = _build_exact_search_terms(q)
+    normalized_terms = _unique_terms([_normalize_term(term) for term in exact_terms])
     joins = _build_tag_joins(conn)
     if joins:
+        has_tags_ko = _has_tags_ko_join(conn)
+        ko_tag_join = "LEFT JOIN tags_ko tk ON tk.tag_id = t.tag_id" if has_tags_ko else ""
         sql = f"""
         SELECT DISTINCT
             p.print_id,
@@ -302,34 +343,41 @@ def query_exact(conn: sqlite3.Connection, q: str, limit: int | None = None) -> l
         FROM prints p
         LEFT JOIN card_texts_ko ko ON ko.print_id = p.print_id
         {joins}
+        {ko_tag_join}
         WHERE
             UPPER(COALESCE(p.card_number,'')) = UPPER(?)
             OR LOWER(COALESCE(p.name_ja,'')) = LOWER(?)
             OR LOWER(COALESCE(ko.name,'')) = LOWER(?)
-            OR (
-                t.tag IS NOT NULL
-                AND (
-                    LOWER(COALESCE(t.tag,'')) = LOWER(?)
-                    OR LOWER(COALESCE(t.normalized,'')) = LOWER(?)
         """
-        params: list[object] = [q, q, q, q, q]
+        params: list[object] = [q, q, q]
 
-        if normalized_q:
-            norm_tag = _sql_normalize_expr("t.tag")
-            norm_normalized = _sql_normalize_expr("t.normalized")
-            sql += f" OR {norm_tag} = ? OR {norm_normalized} = ?"
-            params += [normalized_q, normalized_q]
+        for term in exact_terms:
+            sql += " OR (t.tag IS NOT NULL AND (LOWER(COALESCE(t.tag,'')) = LOWER(?) OR LOWER(COALESCE(t.normalized,'')) = LOWER(?)))"
+            params += [term, term]
+            if has_tags_ko:
+                sql += " OR (tk.tag IS NOT NULL AND (LOWER(COALESCE(tk.tag,'')) = LOWER(?) OR LOWER(COALESCE(tk.normalized,'')) = LOWER(?)))"
+                params += [term, term]
 
-        sql += """
-                )
-            )
-        """
-        if normalized_q:
+        if normalized_terms:
             norm_card_number = _sql_normalize_expr("p.card_number")
             norm_name_ja = _sql_normalize_expr("p.name_ja")
             norm_name_ko = _sql_normalize_expr("ko.name")
-            sql += f" OR {norm_card_number} = ? OR {norm_name_ja} = ? OR {norm_name_ko} = ?"
-            params += [normalized_q, normalized_q, normalized_q]
+            norm_tag = _sql_normalize_expr("t.tag")
+            norm_normalized = _sql_normalize_expr("t.normalized")
+            norm_tk_tag = _sql_normalize_expr("tk.tag") if has_tags_ko else ""
+            norm_tk_normalized = _sql_normalize_expr("tk.normalized") if has_tags_ko else ""
+            for norm_term in normalized_terms:
+                if not norm_term:
+                    continue
+                sql += (
+                    f" OR {norm_card_number} = ? OR {norm_name_ja} = ? OR {norm_name_ko} = ?"
+                    f" OR (t.tag IS NOT NULL AND ({norm_tag} = ? OR {norm_normalized} = ?))"
+                )
+                params += [norm_term, norm_term, norm_term, norm_term, norm_term]
+                if has_tags_ko:
+                    sql += f" OR (tk.tag IS NOT NULL AND ({norm_tk_tag} = ? OR {norm_tk_normalized} = ?))"
+                    params += [norm_term, norm_term]
+
         sql += " ORDER BY p.card_number"
         if limit is not None and limit > 0:
             sql += " LIMIT ?"
@@ -352,12 +400,15 @@ def query_exact(conn: sqlite3.Connection, q: str, limit: int | None = None) -> l
         OR LOWER(COALESCE(ko.name,'')) = LOWER(?)
     """
     params: list[object] = [q, q, q]
-    if normalized_q:
+    if normalized_terms:
         norm_card_number = _sql_normalize_expr("p.card_number")
         norm_name_ja = _sql_normalize_expr("p.name_ja")
         norm_name_ko = _sql_normalize_expr("ko.name")
-        sql += f" OR {norm_card_number} = ? OR {norm_name_ja} = ? OR {norm_name_ko} = ?"
-        params += [normalized_q, normalized_q, normalized_q]
+        for norm_term in normalized_terms:
+            if not norm_term:
+                continue
+            sql += f" OR {norm_card_number} = ? OR {norm_name_ja} = ? OR {norm_name_ko} = ?"
+            params += [norm_term, norm_term, norm_term]
     sql += " ORDER BY p.card_number"
     if limit is not None and limit > 0:
         sql += " LIMIT ?"

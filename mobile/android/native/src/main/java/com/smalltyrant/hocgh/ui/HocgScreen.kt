@@ -991,6 +991,7 @@ fun HocgScreen(
 
     var showDeckList by remember { mutableStateOf(false) }
     var showDeckEditor by remember { mutableStateOf(false) }
+    var deckListReturnToEditor by remember { mutableStateOf(false) }
     var editingDeckId by remember { mutableStateOf<String?>(null) }
     var deckTitle by remember { mutableStateOf("새 덱") }
     var deckSearchQuery by remember { mutableStateOf("") }
@@ -1104,6 +1105,7 @@ fun HocgScreen(
     }
 
     val openDeckBuilder: () -> Unit = {
+        deckListReturnToEditor = false
         showDeckList = false
         showDeckEditor = true
         scope.launch { deckCandidates = viewModel.searchDeckCards(deckSearchQuery) }
@@ -1719,7 +1721,15 @@ fun HocgScreen(
                 DeckListScreen(
                     innerPadding = innerPadding,
                     decks = savedDecks,
-                    onBack = { showDeckList = false },
+                    onBack = {
+                        if (deckListReturnToEditor) {
+                            deckListReturnToEditor = false
+                            showDeckList = false
+                            showDeckEditor = true
+                        } else {
+                            showDeckList = false
+                        }
+                    },
                     onImport = {
                         deckImportText = ""
                         showingDeckImportDialog = true
@@ -1846,8 +1856,12 @@ fun HocgScreen(
                     searchQuery = deckSearchQuery,
                     candidates = deckCandidates,
                     onTitleChange = { deckTitle = it },
-                    onCancel = { showDeckEditor = false },
+                    onCancel = {
+                        deckListReturnToEditor = false
+                        showDeckEditor = false
+                    },
                     onOpenDeckList = {
+                        deckListReturnToEditor = true
                         showDeckEditor = false
                         showDeckList = true
                     },
@@ -1874,6 +1888,7 @@ fun HocgScreen(
                         editingDeckId = targetId
                         scope.launch {
                             if (persistSavedDecks(previous)) {
+                                deckListReturnToEditor = false
                                 showDeckEditor = false
                                 showDeckList = true
                             }
@@ -2339,7 +2354,7 @@ private fun MobileLayout(
     var dropdownExpanded by rememberSaveable { mutableStateOf(false) }
     val recentCards = remember { mutableStateListOf<PrintRow>() }
 
-    LaunchedEffect(state.searchQuery) {
+    LaunchedEffect(state.searchQuery, state.searchMode) {
         if (state.searchQuery.isNotBlank()) {
             dropdownExpanded = true
         }
@@ -2420,7 +2435,7 @@ private fun MobileLayout(
                 keyboardActions = KeyboardActions(onDone = { onDismissKeyboard() }),
             )
             ModernActionButton(
-                text = "덱",
+                text = "덱 빌딩",
                 onClick = onOpenDeckBuilder,
             )
             IconButton(
@@ -2504,152 +2519,186 @@ private fun MobileLayout(
         UpdateStatusBlock(state)
         HorizontalDivider()
 
-        Box(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth(),
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+        if (dropdownExpanded && (state.searchQuery.isNotBlank() || state.results.isNotEmpty())) {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
             ) {
-                if (state.selectedPrintId == null) {
-                    Panel(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.fillMaxWidth().padding(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
                         Text(
-                            text = "상단 검색창에서 카드번호·이름·태그를 검색하세요.",
-                            style = MaterialTheme.typography.bodyMedium,
+                            text = "검색 목록 (${state.results.size}건)",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Text(
+                            text = "접기",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { dropdownExpanded = false }
+                                .padding(horizontal = 8.dp, vertical = 2.dp),
+                        )
+                    }
+                    HorizontalDivider()
+                    if (state.results.isEmpty()) {
+                        Text(
+                            text = if (state.searchMode == SearchMode.EXACT) {
+                                "정확 일치 검색 결과가 없습니다."
+                            } else {
+                                "검색 결과가 없습니다."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.outline,
+                            modifier = Modifier.padding(vertical = 8.dp),
                         )
-                    }
-                } else {
-                    if (state.imageCollapsed) {
-                        Panel(modifier = Modifier.fillMaxWidth()) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    if (state.selectedCardNumber.isNotBlank()) {
-                                        Text(
-                                            text = state.selectedCardNumber,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.primary,
-                                        )
-                                    }
-                                    Text(
-                                        text = selectedDisplayName,
-                                        style = MaterialTheme.typography.titleSmall,
-                                        fontWeight = FontWeight.Bold,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                                ModernActionButton(
-                                    text = "이미지 펼치기",
-                                    onClick = onToggleImagePanel,
-                                )
-                            }
-                        }
                     } else {
-                        Panel(modifier = Modifier.fillMaxWidth()) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                verticalAlignment = Alignment.Top,
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .width(132.dp)
-                                        .height(185.dp)
-                                        .clip(RoundedCornerShape(8.dp)),
-                                ) {
-                                    ImagePanel(
-                                        imageState = state.imageState,
-                                        onTap = { imageExpanded = true },
-                                        onSwipeRarity = selectAdjacentRarity,
-                                    )
-                                }
-                                Column(
-                                    modifier = Modifier.weight(1f),
-                                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    if (state.selectedCardNumber.isNotBlank()) {
-                                        Box(
-                                            modifier = Modifier
-                                                .background(MaterialTheme.colorScheme.secondaryContainer, RoundedCornerShape(8.dp))
-                                                .padding(horizontal = 8.dp, vertical = 3.dp),
-                                        ) {
-                                            Text(
-                                                text = state.selectedCardNumber,
-                                                style = MaterialTheme.typography.labelSmall,
-                                                fontWeight = FontWeight.SemiBold,
-                                            )
-                                        }
-                                    }
-                                    Text(
-                                        text = selectedDisplayName,
-                                        style = MaterialTheme.typography.titleMedium,
-                                        fontWeight = FontWeight.Bold,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    SearchRaritySelector(
-                                        selectedRarity = state.selectedRarity,
-                                        illustrations = state.selectedIllustrations,
-                                        fallbackImageUrl = state.selectedImageUrl,
-                                        onSelect = onSelectIllustration,
-                                    )
-                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        ModernActionButton(
-                                            text = "확대",
-                                            onClick = { imageExpanded = true },
-                                        )
-                                        ModernActionButton(
-                                            text = "접기",
-                                            onClick = onToggleImagePanel,
-                                        )
-                                    }
-                                }
-                            }
+                        Box(modifier = Modifier.fillMaxWidth().height(200.dp)) {
+                            ResultsList(
+                                state = state,
+                                onSelect = onPickCard,
+                                preferredLanguage = preferredLanguage,
+                                multiWordTags = multiWordTags,
+                            )
                         }
-                    }
-
-                    Text("효과", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                    Panel(modifier = Modifier.fillMaxWidth()) {
-                        DetailPanel(
-                            koText = state.detailKoText,
-                            jaText = state.detailJaText,
-                            detailLoading = state.detailLoading,
-                            preferredLanguage = preferredLanguage,
-                            scrollable = false,
-                            multiWordTags = multiWordTags,
-                        )
                     }
                 }
             }
+            HorizontalDivider(thickness = 2.dp)
+        }
 
-            if (dropdownExpanded && (state.searchQuery.isNotBlank() || state.results.isNotEmpty())) {
-                Surface(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 280.dp)
-                        .align(Alignment.TopCenter),
-                    shape = RoundedCornerShape(12.dp),
-                    shadowElevation = 6.dp,
-                    tonalElevation = 2.dp,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                ) {
-                    Box(modifier = Modifier.padding(8.dp)) {
-                        ResultsList(
-                            state = state,
-                            onSelect = onPickCard,
-                            preferredLanguage = preferredLanguage,
-                            multiWordTags = multiWordTags,
-                        )
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (state.selectedPrintId == null) {
+                Panel(modifier = Modifier.fillMaxWidth()) {
+                    Text(
+                        text = if (state.searchQuery.isNotBlank() && state.results.isEmpty()) {
+                            "검색 조건에 맞는 카드가 없습니다."
+                        } else {
+                            "상단 검색창에서 카드번호·이름·태그를 검색하세요."
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.outline,
+                    )
+                }
+            } else {
+                if (state.imageCollapsed) {
+                    Panel(modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                if (state.selectedCardNumber.isNotBlank()) {
+                                    Text(
+                                        text = state.selectedCardNumber,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary,
+                                    )
+                                }
+                                Text(
+                                    text = selectedDisplayName,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            ModernActionButton(
+                                text = "이미지 펼치기",
+                                onClick = onToggleImagePanel,
+                            )
+                        }
                     }
+                } else {
+                    Panel(modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalAlignment = Alignment.Top,
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .width(132.dp)
+                                    .height(185.dp)
+                                    .clip(RoundedCornerShape(8.dp)),
+                            ) {
+                                ImagePanel(
+                                    imageState = state.imageState,
+                                    onTap = { imageExpanded = true },
+                                    onSwipeRarity = selectAdjacentRarity,
+                                )
+                            }
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                if (state.selectedCardNumber.isNotBlank()) {
+                                    Box(
+                                        modifier = Modifier
+                                            .background(MaterialTheme.colorScheme.secondaryContainer, RoundedCornerShape(8.dp))
+                                            .padding(horizontal = 8.dp, vertical = 3.dp),
+                                    ) {
+                                        Text(
+                                            text = state.selectedCardNumber,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = selectedDisplayName,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                SearchRaritySelector(
+                                    selectedRarity = state.selectedRarity,
+                                    illustrations = state.selectedIllustrations,
+                                    fallbackImageUrl = state.selectedImageUrl,
+                                    onSelect = onSelectIllustration,
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    ModernActionButton(
+                                        text = "확대",
+                                        onClick = { imageExpanded = true },
+                                    )
+                                    ModernActionButton(
+                                        text = "접기",
+                                        onClick = onToggleImagePanel,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                HorizontalDivider()
+                Text("카드 효과", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                Panel(modifier = Modifier.fillMaxWidth()) {
+                    DetailPanel(
+                        koText = state.detailKoText,
+                        jaText = state.detailJaText,
+                        detailLoading = state.detailLoading,
+                        preferredLanguage = preferredLanguage,
+                        scrollable = false,
+                        multiWordTags = multiWordTags,
+                    )
                 }
             }
         }

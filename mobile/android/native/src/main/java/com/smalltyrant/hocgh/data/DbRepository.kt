@@ -108,7 +108,18 @@ class DbRepository(private val paths: AppPaths) {
                 val sessionFingerprint = dbFingerprint()
                 val joins = buildTagJoinSql(db, sessionFingerprint)
                 if (joins != null) {
+                    val hasTagsKo = tableExists(db, "tags_ko") && tableColumns(db, "tags", sessionFingerprint).contains("tag_id")
+                    val koTagJoin = if (hasTagsKo) "LEFT JOIN tags_ko tk ON tk.tag_id = t.tag_id" else ""
+                    val koTagLikeClause = if (hasTagsKo) {
+                        "OR (tk.tag IS NOT NULL AND (tk.tag LIKE ? ESCAPE '\\' OR COALESCE(tk.normalized,'') LIKE ? ESCAPE '\\'))"
+                    } else {
+                        ""
+                    }
                     val params = mutableListOf(like, like, like, like, like, like, like)
+                    if (hasTagsKo) {
+                        params += like
+                        params += like
+                    }
                     val sql = buildString {
                         append(
                             """
@@ -121,6 +132,7 @@ class DbRepository(private val paths: AppPaths) {
                             LEFT JOIN card_texts_ko ko ON ko.print_id = p.print_id
                             LEFT JOIN card_texts_ja ja ON ja.print_id = p.print_id
                             $joins
+                            $koTagJoin
                             WHERE
                                 UPPER(p.card_number) LIKE UPPER(?) ESCAPE '\'
                                 OR COALESCE(p.name_ja,'') LIKE ? ESCAPE '\'
@@ -128,6 +140,7 @@ class DbRepository(private val paths: AppPaths) {
                                 OR COALESCE(ko.effect_text,'') LIKE ? ESCAPE '\'
                                 OR COALESCE(ja.effect_text,'') LIKE ? ESCAPE '\'
                                 OR (t.tag IS NOT NULL AND (t.tag LIKE ? ESCAPE '\' OR COALESCE(t.normalized,'') LIKE ? ESCAPE '\'))
+                                $koTagLikeClause
                             """.trimIndent()
                         )
                         for (term in terms) {
@@ -135,12 +148,19 @@ class DbRepository(private val paths: AppPaths) {
                             append(" OR t.tag LIKE ? ESCAPE '\\' OR COALESCE(t.normalized,'') LIKE ? ESCAPE '\\'")
                             params += escaped
                             params += escaped
+                            if (hasTagsKo) {
+                                append(" OR tk.tag LIKE ? ESCAPE '\\' OR COALESCE(tk.normalized,'') LIKE ? ESCAPE '\\'")
+                                params += escaped
+                                params += escaped
+                            }
                         }
 
                         if (normalizedTerms.isNotEmpty()) {
                             val normCardNumber = sqlNormalizeExpr("p.card_number")
                             val normTag = sqlNormalizeExpr("t.tag")
                             val normNormalized = sqlNormalizeExpr("t.normalized")
+                            val normTkTag = if (hasTagsKo) sqlNormalizeExpr("tk.tag") else ""
+                            val normTkNormalized = if (hasTagsKo) sqlNormalizeExpr("tk.normalized") else ""
                             val normNameJa = sqlNormalizeExpr("p.name_ja")
                             val normNameKo = sqlNormalizeExpr("ko.name")
                             val normEffectText = sqlNormalizeExpr("ko.effect_text")
@@ -159,6 +179,11 @@ class DbRepository(private val paths: AppPaths) {
                                 params += escaped
                                 params += escaped
                                 params += escaped
+                                if (hasTagsKo) {
+                                    append(" OR $normTkTag LIKE ? ESCAPE '\\' OR $normTkNormalized LIKE ? ESCAPE '\\'")
+                                    params += escaped
+                                    params += escaped
+                                }
                             }
                         }
 
@@ -225,14 +250,17 @@ class DbRepository(private val paths: AppPaths) {
             return emptyList()
         }
 
-        val normalizedQ = normalizeTerm(q)
+        val exactTerms = buildExactSearchTerms(q)
+        val normalizedTerms = uniqueTerms(exactTerms.map(::normalizeTerm).filter { it.isNotEmpty() })
 
         return try {
             withReadOnlyDb { db ->
                 val sessionFingerprint = dbFingerprint()
                 val joins = buildTagJoinSql(db, sessionFingerprint)
                 if (joins != null) {
-                    val params = mutableListOf(q, q, q, q, q)
+                    val hasTagsKo = tableExists(db, "tags_ko") && tableColumns(db, "tags", sessionFingerprint).contains("tag_id")
+                    val koTagJoin = if (hasTagsKo) "LEFT JOIN tags_ko tk ON tk.tag_id = t.tag_id" else ""
+                    val params = mutableListOf(q, q, q)
                     val sql = buildString {
                         append(
                             """
@@ -244,38 +272,45 @@ class DbRepository(private val paths: AppPaths) {
                             FROM prints p
                             LEFT JOIN card_texts_ko ko ON ko.print_id = p.print_id
                             $joins
+                            $koTagJoin
                             WHERE
                                 UPPER(COALESCE(p.card_number,'')) = UPPER(?)
                                 OR LOWER(COALESCE(p.name_ja,'')) = LOWER(?)
                                 OR LOWER(COALESCE(ko.name,'')) = LOWER(?)
-                                OR (
-                                    t.tag IS NOT NULL
-                                    AND (
-                                        LOWER(COALESCE(t.tag,'')) = LOWER(?)
-                                        OR LOWER(COALESCE(t.normalized,'')) = LOWER(?)
                             """.trimIndent()
                         )
-                        if (normalizedQ.isNotEmpty()) {
-                            val normTag = sqlNormalizeExpr("t.tag")
-                            val normNormalized = sqlNormalizeExpr("t.normalized")
-                            append(" OR $normTag = ? OR $normNormalized = ?")
-                            params += normalizedQ
-                            params += normalizedQ
+                        for (term in exactTerms) {
+                            append(" OR (t.tag IS NOT NULL AND (LOWER(COALESCE(t.tag,'')) = LOWER(?) OR LOWER(COALESCE(t.normalized,'')) = LOWER(?)))")
+                            params += term
+                            params += term
+                            if (hasTagsKo) {
+                                append(" OR (tk.tag IS NOT NULL AND (LOWER(COALESCE(tk.tag,'')) = LOWER(?) OR LOWER(COALESCE(tk.normalized,'')) = LOWER(?)))")
+                                params += term
+                                params += term
+                            }
                         }
-                        append(
-                            """
-                                    )
-                                )
-                            """.trimIndent()
-                        )
-                        if (normalizedQ.isNotEmpty()) {
+                        if (normalizedTerms.isNotEmpty()) {
                             val normCardNumber = sqlNormalizeExpr("p.card_number")
                             val normNameJa = sqlNormalizeExpr("p.name_ja")
                             val normNameKo = sqlNormalizeExpr("ko.name")
-                            append(" OR $normCardNumber = ? OR $normNameJa = ? OR $normNameKo = ?")
-                            params += normalizedQ
-                            params += normalizedQ
-                            params += normalizedQ
+                            val normTag = sqlNormalizeExpr("t.tag")
+                            val normNormalized = sqlNormalizeExpr("t.normalized")
+                            val normTkTag = if (hasTagsKo) sqlNormalizeExpr("tk.tag") else ""
+                            val normTkNormalized = if (hasTagsKo) sqlNormalizeExpr("tk.normalized") else ""
+                            for (normTerm in normalizedTerms) {
+                                append(" OR $normCardNumber = ? OR $normNameJa = ? OR $normNameKo = ?")
+                                append(" OR (t.tag IS NOT NULL AND ($normTag = ? OR $normNormalized = ?))")
+                                params += normTerm
+                                params += normTerm
+                                params += normTerm
+                                params += normTerm
+                                params += normTerm
+                                if (hasTagsKo) {
+                                    append(" OR (tk.tag IS NOT NULL AND ($normTkTag = ? OR $normTkNormalized = ?))")
+                                    params += normTerm
+                                    params += normTerm
+                                }
+                            }
                         }
                         append(" ORDER BY p.card_number")
                         if (limit != null && limit > 0) {
@@ -303,14 +338,16 @@ class DbRepository(private val paths: AppPaths) {
                             OR LOWER(COALESCE(ko.name,'')) = LOWER(?)
                         """.trimIndent()
                     )
-                    if (normalizedQ.isNotEmpty()) {
+                    if (normalizedTerms.isNotEmpty()) {
                         val normCardNumber = sqlNormalizeExpr("p.card_number")
                         val normNameJa = sqlNormalizeExpr("p.name_ja")
                         val normNameKo = sqlNormalizeExpr("ko.name")
-                        append(" OR $normCardNumber = ? OR $normNameJa = ? OR $normNameKo = ?")
-                        params += normalizedQ
-                        params += normalizedQ
-                        params += normalizedQ
+                        for (normTerm in normalizedTerms) {
+                            append(" OR $normCardNumber = ? OR $normNameJa = ? OR $normNameKo = ?")
+                            params += normTerm
+                            params += normTerm
+                            params += normTerm
+                        }
                     }
                     append(" ORDER BY p.card_number")
                     if (limit != null && limit > 0) {
@@ -1068,6 +1105,21 @@ class DbRepository(private val paths: AppPaths) {
             null,
             SQLiteDatabase.OPEN_READONLY,
         )
+    }
+
+    private fun buildExactSearchTerms(q: String): List<String> {
+        val baseTerms = uniqueTerms(listOf(q))
+        val expanded = baseTerms.toMutableList()
+        val normQ = normalizeTerm(q)
+        if (normQ.isNotEmpty()) {
+            for ((key, aliases) in TAG_ALIAS) {
+                val aliasTerms = listOf(key) + aliases
+                if (aliasTerms.any { alias -> normalizeTerm(alias) == normQ }) {
+                    expanded += aliasTerms
+                }
+            }
+        }
+        return uniqueTerms(expanded)
     }
 
     private fun buildSearchTerms(q: String): List<String> {
