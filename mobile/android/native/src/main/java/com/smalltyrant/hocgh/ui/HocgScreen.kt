@@ -1007,6 +1007,21 @@ fun HocgScreen(
     val deckDraft = remember { mutableStateListOf<DeckEntryUi>() }
     val savedDecks = remember { mutableStateListOf<DeckUi>() }
     val imageLoader = remember(context) { ImageLoader(context) }
+    suspend fun persistSavedDecks(previous: List<DeckUi>? = null): Boolean {
+        val snapshot = toDeckRecords(savedDecks.toList())
+        val saved = withContext(Dispatchers.IO) {
+            deckStorage.saveLibrary(DeckLibraryRecord(decks = snapshot))
+        }
+        if (!saved) {
+            if (previous != null) {
+                savedDecks.clear()
+                savedDecks.addAll(previous)
+            }
+            snackbarHostState.showSnackbar("덱 저장에 실패했습니다. 저장 공간과 권한을 확인해 주세요.")
+        }
+        return saved
+    }
+
     val jsonFilePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri: Uri? ->
@@ -1086,21 +1101,6 @@ fun HocgScreen(
                 snackbarHostState.showSnackbar("홀로델타 불러오기 실패: ${e.message?.take(80)}")
             }
         }
-    }
-
-    suspend fun persistSavedDecks(previous: List<DeckUi>? = null): Boolean {
-        val snapshot = toDeckRecords(savedDecks.toList())
-        val saved = withContext(Dispatchers.IO) {
-            deckStorage.saveLibrary(DeckLibraryRecord(decks = snapshot))
-        }
-        if (!saved) {
-            if (previous != null) {
-                savedDecks.clear()
-                savedDecks.addAll(previous)
-            }
-            snackbarHostState.showSnackbar("덱 저장에 실패했습니다. 저장 공간과 권한을 확인해 주세요.")
-        }
-        return saved
     }
 
     val openDeckBuilder: () -> Unit = {
