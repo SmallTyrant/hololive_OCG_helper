@@ -1927,19 +1927,21 @@ struct ContentView: View {
                         } else {
                             if viewModel.state.imageCollapsed {
                                 panel(height: nil) {
-                                    HStack {
-                                        VStack(alignment: .leading, spacing: 2) {
+                                    HStack(alignment: .top, spacing: 8) {
+                                        VStack(alignment: .leading, spacing: 4) {
                                             if !viewModel.state.selectedCardNumber.isEmpty {
                                                 Text(viewModel.state.selectedCardNumber)
-                                                    .font(.caption2)
-                                                    .foregroundColor(.accentColor)
+                                                    .font(.caption.weight(.semibold))
+                                                    .padding(.horizontal, 8)
+                                                    .padding(.vertical, 3)
+                                                    .background(Color.blue.opacity(0.18), in: RoundedRectangle(cornerRadius: 8))
                                             }
                                             Text(heroName)
                                                 .font(.subheadline.weight(.bold))
                                                 .lineLimit(1)
                                         }
                                         Spacer()
-                                        ModernActionButton("이미지 펼치기", compact: true) {
+                                        ModernActionButton("펼치기", compact: true) {
                                             viewModel.onToggleImagePanel()
                                         }
                                     }
@@ -1951,28 +1953,25 @@ struct ContentView: View {
                                             .frame(width: 132, height: 185)
                                             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
 
-                                        VStack(alignment: .leading, spacing: 8) {
-                                            if !viewModel.state.selectedCardNumber.isEmpty {
-                                                Text(viewModel.state.selectedCardNumber)
-                                                    .font(.caption.weight(.semibold))
-                                                    .padding(.horizontal, 8)
-                                                    .padding(.vertical, 3)
-                                                    .background(Color.blue.opacity(0.18), in: RoundedRectangle(cornerRadius: 8))
+                                        VStack(alignment: .leading, spacing: 10) {
+                                            HStack(alignment: .top, spacing: 8) {
+                                                if !viewModel.state.selectedCardNumber.isEmpty {
+                                                    Text(viewModel.state.selectedCardNumber)
+                                                        .font(.caption.weight(.semibold))
+                                                        .padding(.horizontal, 8)
+                                                        .padding(.vertical, 3)
+                                                        .background(Color.blue.opacity(0.18), in: RoundedRectangle(cornerRadius: 8))
+                                                }
+                                                Spacer()
+                                                ModernActionButton("접기", compact: true) {
+                                                    viewModel.onToggleImagePanel()
+                                                }
                                             }
                                             Text(heroName)
                                                 .font(.headline)
                                                 .lineLimit(2)
 
                                             searchRaritySelector
-
-                                            HStack(spacing: 6) {
-                                                ModernActionButton("확대", compact: true) {
-                                                    imageExpanded = true
-                                                }
-                                                ModernActionButton("접기", compact: true) {
-                                                    viewModel.onToggleImagePanel()
-                                                }
-                                            }
                                         }
                                         .frame(maxWidth: .infinity, alignment: .leading)
                                     }
@@ -2156,7 +2155,7 @@ struct ContentView: View {
         let options = viewModel.state.selectedIllustrations
         if options.count > 1 {
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
+                HStack(spacing: 8) {
                     ForEach(options) { option in
                         let selected = option.rarity == viewModel.state.selectedRarity
                         Button {
@@ -2164,16 +2163,16 @@ struct ContentView: View {
                             viewModel.onSelectIllustration(rarity: option.rarity, imageURL: imageURL)
                         } label: {
                             Text(option.rarity)
-                                .font(.caption2.weight(selected ? .bold : .medium))
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 4)
+                                .font(.subheadline.weight(selected ? .bold : .medium))
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 7)
                                 .background(
                                     selected ? Color.accentColor.opacity(0.22) : Color(.secondarySystemBackground),
-                                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
                                 )
                                 .overlay(
-                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                        .stroke(selected ? Color.accentColor : Color(.separator), lineWidth: 1)
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .stroke(selected ? Color.accentColor : Color(.separator), lineWidth: selected ? 1.5 : 1)
                                 )
                                 .foregroundColor(selected ? .accentColor : .primary)
                         }

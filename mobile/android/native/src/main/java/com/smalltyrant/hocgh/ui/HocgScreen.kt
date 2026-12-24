@@ -39,8 +39,10 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -956,33 +958,33 @@ private fun SearchRaritySelector(
 ) {
     if (illustrations.size <= 1) return
 
-    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         items(illustrations.size) { index ->
             val option = illustrations[index]
             val imageUrl = option.imageUrl.takeIf { it.isNotBlank() } ?: fallbackImageUrl
             val selected = option.rarity == selectedRarity
             Box(
                 modifier = Modifier
-                    .clip(RoundedCornerShape(8.dp))
+                    .clip(RoundedCornerShape(10.dp))
                     .background(
                         if (selected) MaterialTheme.colorScheme.primaryContainer
-                        else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
+                        else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f)
                     )
                     .border(
                         BorderStroke(
-                            1.dp,
+                            if (selected) 1.5.dp else 1.dp,
                             if (selected) MaterialTheme.colorScheme.primary
                             else MaterialTheme.colorScheme.outlineVariant,
                         ),
-                        RoundedCornerShape(8.dp),
+                        RoundedCornerShape(10.dp),
                     )
                     .clickable { onSelect(option.rarity, imageUrl) }
-                    .padding(horizontal = 9.dp, vertical = 4.dp),
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
                     text = option.rarity,
-                    style = MaterialTheme.typography.labelSmall,
+                    style = MaterialTheme.typography.labelLarge,
                     fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                     color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
@@ -2732,15 +2734,24 @@ private fun MobileLayout(
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
+                            verticalAlignment = Alignment.Top,
                         ) {
-                            Column(modifier = Modifier.weight(1f)) {
+                            Column(
+                                modifier = Modifier.weight(1f).padding(end = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
                                 if (state.selectedCardNumber.isNotBlank()) {
-                                    Text(
-                                        text = state.selectedCardNumber,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.primary,
-                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .background(MaterialTheme.colorScheme.secondaryContainer, RoundedCornerShape(8.dp))
+                                            .padding(horizontal = 8.dp, vertical = 3.dp),
+                                    ) {
+                                        Text(
+                                            text = state.selectedCardNumber,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                    }
                                 }
                                 Text(
                                     text = selectedDisplayName,
@@ -2751,8 +2762,9 @@ private fun MobileLayout(
                                 )
                             }
                             ModernActionButton(
-                                text = "이미지 펼치기",
+                                text = "펼치기",
                                 onClick = onToggleImagePanel,
+                                modifier = Modifier.widthIn(min = 64.dp),
                             )
                         }
                     }
@@ -2777,20 +2789,33 @@ private fun MobileLayout(
                             }
                             Column(
                                 modifier = Modifier.weight(1f),
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
-                                if (state.selectedCardNumber.isNotBlank()) {
-                                    Box(
-                                        modifier = Modifier
-                                            .background(MaterialTheme.colorScheme.secondaryContainer, RoundedCornerShape(8.dp))
-                                            .padding(horizontal = 8.dp, vertical = 3.dp),
-                                    ) {
-                                        Text(
-                                            text = state.selectedCardNumber,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            fontWeight = FontWeight.SemiBold,
-                                        )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.Top,
+                                ) {
+                                    if (state.selectedCardNumber.isNotBlank()) {
+                                        Box(
+                                            modifier = Modifier
+                                                .background(MaterialTheme.colorScheme.secondaryContainer, RoundedCornerShape(8.dp))
+                                                .padding(horizontal = 8.dp, vertical = 3.dp),
+                                        ) {
+                                            Text(
+                                                text = state.selectedCardNumber,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.SemiBold,
+                                            )
+                                        }
+                                    } else {
+                                        Spacer(modifier = Modifier.width(1.dp))
                                     }
+                                    ModernActionButton(
+                                        text = "접기",
+                                        onClick = onToggleImagePanel,
+                                        modifier = Modifier.widthIn(min = 64.dp),
+                                    )
                                 }
                                 Text(
                                     text = selectedDisplayName,
@@ -2805,16 +2830,6 @@ private fun MobileLayout(
                                     fallbackImageUrl = state.selectedImageUrl,
                                     onSelect = onSelectIllustration,
                                 )
-                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    ModernActionButton(
-                                        text = "확대",
-                                        onClick = { imageExpanded = true },
-                                    )
-                                    ModernActionButton(
-                                        text = "접기",
-                                        onClick = onToggleImagePanel,
-                                    )
-                                }
                             }
                         }
                     }

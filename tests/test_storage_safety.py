@@ -378,6 +378,23 @@ class StorageSafetyTests(unittest.TestCase):
                 app_images.download_image("https://example.com/bad.png", dest)
         self.assertFalse(dest.exists())
 
+    def test_assets_db_yell_cards_all_have_effect_texts(self):
+        assets_db = Path(__file__).resolve().parents[1] / "app" / "assets" / "hololive_ocg.sqlite"
+        if not assets_db.exists():
+            self.skipTest("app/assets DB is missing")
+        with closing(sqlite3.connect(assets_db.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+            missing = conn.execute(
+                """
+                SELECT p.card_number
+                FROM prints p
+                LEFT JOIN card_texts_ko k ON k.print_id = p.print_id
+                LEFT JOIN card_texts_ja j ON j.print_id = p.print_id
+                WHERE p.card_number LIKE 'hY%' AND p.card_number NOT LIKE 'hYS%'
+                  AND (COALESCE(TRIM(k.effect_text), '') = '' OR COALESCE(TRIM(j.effect_text), '') = '')
+                """
+            ).fetchall()
+            self.assertEqual(missing, [])
+
 
 if __name__ == "__main__":
     unittest.main()

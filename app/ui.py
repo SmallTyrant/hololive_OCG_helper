@@ -1201,20 +1201,20 @@ def launch_app(db_path: str) -> None:
                     ft.Container(
                         content=ft.Text(
                             label,
-                            size=11,
+                            size=13,
                             weight=ft.FontWeight.BOLD if is_active else ft.FontWeight.W_500,
                             color=COLORS.WHITE if is_active else COLORS.GREY_300,
                         ),
-                        bgcolor=with_opacity(0.28, COLORS.BLUE_400) if is_active else with_opacity(0.08, COLORS.WHITE),
-                        border=ft.border.all(1, COLORS.BLUE_400 if is_active else with_opacity(0.22, COLORS.WHITE)),
-                        border_radius=8,
-                        padding=ft.padding.symmetric(horizontal=9, vertical=4),
+                        bgcolor=with_opacity(0.30, COLORS.BLUE_400) if is_active else with_opacity(0.09, COLORS.WHITE),
+                        border=ft.border.all(1.5 if is_active else 1, COLORS.BLUE_400 if is_active else with_opacity(0.25, COLORS.WHITE)),
+                        border_radius=10,
+                        padding=ft.padding.symmetric(horizontal=14, vertical=7),
                         on_click=lambda e, _option=option: select_search_rarity(_option, update_layout=True),
                     )
                 )
 
             return ft.Container(
-                content=ft.Row(controls, scroll=ft.ScrollMode.AUTO, spacing=6),
+                content=ft.Row(controls, scroll=ft.ScrollMode.AUTO, spacing=8),
                 padding=ft.padding.only(bottom=2),
             )
 
@@ -2230,24 +2230,6 @@ def launch_app(db_path: str) -> None:
                         hero_area: ft.Control = ft.Container(
                             content=ft.Row(
                                 [
-                                    ft.Text(
-                                        f"{selected_card_number['no']} · {selected_card_name['value']}",
-                                        weight=ft.FontWeight.BOLD,
-                                        expand=True,
-                                    ),
-                                    ft.TextButton("이미지 펼치기", on_click=toggle_image_panel),
-                                ],
-                                alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
-                            ),
-                            border=ft.border.all(1, with_opacity(0.15, COLORS.WHITE)),
-                            border_radius=10,
-                            padding=ft.padding.symmetric(horizontal=12, vertical=8),
-                        )
-                    else:
-                        hero_area = ft.Container(
-                            content=ft.Row(
-                                [
-                                    ft.Container(content=img_container, width=190, height=266),
                                     ft.Column(
                                         [
                                             ft.Text(
@@ -2258,17 +2240,48 @@ def launch_app(db_path: str) -> None:
                                             ),
                                             ft.Text(
                                                 selected_card_name["value"] or selected_card_number["no"],
+                                                weight=ft.FontWeight.BOLD,
+                                            ),
+                                        ],
+                                        spacing=2,
+                                        expand=True,
+                                    ),
+                                    ft.TextButton("펼치기", on_click=toggle_image_panel),
+                                ],
+                                alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                                vertical_alignment=ft.CrossAxisAlignment.START,
+                            ),
+                            border=ft.border.all(1, with_opacity(0.15, COLORS.WHITE)),
+                            border_radius=10,
+                            padding=10,
+                        )
+                    else:
+                        hero_area = ft.Container(
+                            content=ft.Row(
+                                [
+                                    ft.Container(content=img_container, width=190, height=266),
+                                    ft.Column(
+                                        [
+                                            ft.Row(
+                                                [
+                                                    ft.Text(
+                                                        selected_card_number["no"],
+                                                        size=12,
+                                                        color=COLORS.BLUE_200,
+                                                        weight=ft.FontWeight.W_600,
+                                                        expand=True,
+                                                    ),
+                                                    ft.TextButton("접기", on_click=toggle_image_panel),
+                                                ],
+                                                alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                                                vertical_alignment=ft.CrossAxisAlignment.START,
+                                            ),
+                                            ft.Text(
+                                                selected_card_name["value"] or selected_card_number["no"],
                                                 size=18,
                                                 weight=ft.FontWeight.BOLD,
                                             ),
                                             build_search_rarity_selector(),
-                                            ft.Row(
-                                                [
-                                                    ft.TextButton("확대/원본", on_click=on_image_tap),
-                                                    ft.TextButton("접기", on_click=toggle_image_panel),
-                                                ],
-                                                spacing=6,
-                                            ),
                                         ],
                                         spacing=8,
                                         expand=True,
@@ -2791,24 +2804,6 @@ def launch_app(db_path: str) -> None:
                         hero_block: ft.Control = ft.Container(
                             content=ft.Row(
                                 [
-                                    ft.Text(
-                                        f"{selected_card_number['no']} · {selected_card_name['value']}",
-                                        weight=ft.FontWeight.BOLD,
-                                        expand=True,
-                                    ),
-                                    ft.TextButton("이미지 펼치기", on_click=toggle_image_panel),
-                                ],
-                                alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
-                            ),
-                            border=ft.border.all(1, with_opacity(0.15, COLORS.WHITE)),
-                            border_radius=10,
-                            padding=ft.padding.symmetric(horizontal=10, vertical=6),
-                        )
-                    else:
-                        hero_block = ft.Container(
-                            content=ft.Row(
-                                [
-                                    ft.Container(content=img_container, width=124, height=174),
                                     ft.Column(
                                         [
                                             ft.Text(
@@ -2819,17 +2814,48 @@ def launch_app(db_path: str) -> None:
                                             ),
                                             ft.Text(
                                                 selected_card_name["value"] or selected_card_number["no"],
+                                                weight=ft.FontWeight.BOLD,
+                                            ),
+                                        ],
+                                        spacing=2,
+                                        expand=True,
+                                    ),
+                                    ft.TextButton("펼치기", on_click=toggle_image_panel),
+                                ],
+                                alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                                vertical_alignment=ft.CrossAxisAlignment.START,
+                            ),
+                            border=ft.border.all(1, with_opacity(0.15, COLORS.WHITE)),
+                            border_radius=10,
+                            padding=8,
+                        )
+                    else:
+                        hero_block = ft.Container(
+                            content=ft.Row(
+                                [
+                                    ft.Container(content=img_container, width=124, height=174),
+                                    ft.Column(
+                                        [
+                                            ft.Row(
+                                                [
+                                                    ft.Text(
+                                                        selected_card_number["no"],
+                                                        size=11,
+                                                        color=COLORS.BLUE_200,
+                                                        weight=ft.FontWeight.W_600,
+                                                        expand=True,
+                                                    ),
+                                                    ft.TextButton("접기", on_click=toggle_image_panel),
+                                                ],
+                                                alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                                                vertical_alignment=ft.CrossAxisAlignment.START,
+                                            ),
+                                            ft.Text(
+                                                selected_card_name["value"] or selected_card_number["no"],
                                                 size=15,
                                                 weight=ft.FontWeight.BOLD,
                                             ),
                                             build_search_rarity_selector(),
-                                            ft.Row(
-                                                [
-                                                    ft.TextButton("확대", on_click=on_image_tap),
-                                                    ft.TextButton("접기", on_click=toggle_image_panel),
-                                                ],
-                                                spacing=4,
-                                            ),
                                         ],
                                         spacing=6,
                                         expand=True,
