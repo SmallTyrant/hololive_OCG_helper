@@ -47,6 +47,7 @@ data class AppUpdateDialogState(
     val remoteVersionName: String,
     val remoteVersionCode: Long,
     val downloadUrl: String,
+    val apkSha256: String = "",
 )
 
 
@@ -113,6 +114,7 @@ data class HocgUiState(
     val selectedPrintId: Long? = null,
     val selectedCardNumber: String = "",
     val selectedImageUrl: String = "",
+    val selectedFallbackImageUrl: String = "",
     val selectedRarity: String = "",
     val selectedIllustrations: List<IllustrationOption> = emptyList(),
     val detailKoText: String = "",
@@ -126,4 +128,7 @@ data class HocgUiState(
     val persistentMessage: String? = null,
     val updateDialog: UpdateDialogState? = null,
     val appUpdateDialog: AppUpdateDialogState? = null,
+    val appUpdateDownloading: Boolean = false,
+    val appUpdateProgressPercent: Int = 0,
+    val appUpdateProgressText: String = "",
 )

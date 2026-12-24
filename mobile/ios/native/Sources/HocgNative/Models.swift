@@ -134,6 +134,7 @@ struct HocgUiState {
     var selectedPrintId: Int64?
     var selectedCardNumber: String = ""
     var selectedImageUrl: String = ""
+    var selectedFallbackImageUrl: String = ""
     var selectedRarity: String = ""
     var selectedIllustrations: [IllustrationOption] = []
     var detailKoText: String = ""

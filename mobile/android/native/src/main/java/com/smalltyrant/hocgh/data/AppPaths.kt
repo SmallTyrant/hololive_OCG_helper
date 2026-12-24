@@ -18,6 +18,9 @@ class AppPaths(private val context: Context) {
     val imageDir: File = File(rootDir, "images").apply { mkdirs() }
     val deckDir: File = File(rootDir, "decks").apply { mkdirs() }
     val deckLibraryFile: File = File(deckDir, "deck_library.json")
+    val apkUpdateDir: File = File(context.cacheDir, "updates").apply { mkdirs() }
+
+    fun downloadedApkFile(): File = File(apkUpdateDir, "app-release.apk")
 
     fun localImageFile(cardNumber: String, variant: String = ""): File {
         val safe = sanitizeCardNumber(cardNumber)

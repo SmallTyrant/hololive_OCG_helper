@@ -14,6 +14,8 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import android.provider.Settings
+import androidx.core.content.FileProvider
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -954,19 +956,37 @@ private fun SearchRaritySelector(
 ) {
     if (illustrations.size <= 1) return
 
-    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         items(illustrations.size) { index ->
             val option = illustrations[index]
             val imageUrl = option.imageUrl.takeIf { it.isNotBlank() } ?: fallbackImageUrl
             val selected = option.rarity == selectedRarity
-            if (selected) {
-                ElevatedButton(onClick = { onSelect(option.rarity, imageUrl) }) {
-                    Text(option.rarity)
-                }
-            } else {
-                TextButton(onClick = { onSelect(option.rarity, imageUrl) }) {
-                    Text(option.rarity)
-                }
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(
+                        if (selected) MaterialTheme.colorScheme.primaryContainer
+                        else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
+                    )
+                    .border(
+                        BorderStroke(
+                            1.dp,
+                            if (selected) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.outlineVariant,
+                        ),
+                        RoundedCornerShape(8.dp),
+                    )
+                    .clickable { onSelect(option.rarity, imageUrl) }
+                    .padding(horizontal = 9.dp, vertical = 4.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = option.rarity,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                    color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                )
             }
         }
     }
@@ -1112,9 +1132,49 @@ fun HocgScreen(
         Unit
     }
 
+    val installPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult(),
+    ) {
+        viewModel.onInstallPermissionResult()
+    }
+
     LaunchedEffect(Unit) {
         viewModel.toastEvents.collect { message ->
             snackbarHostState.showSnackbar(message)
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        viewModel.installEvents.collect { event ->
+            when (event) {
+                is AppInstallEvent.InstallApk -> {
+                    runCatching {
+                        val apkUri = FileProvider.getUriForFile(
+                            context,
+                            "${context.packageName}.fileprovider",
+                            event.apkFile,
+                        )
+                        val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                            setDataAndType(apkUri, "application/vnd.android.package-archive")
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        context.startActivity(installIntent)
+                    }.onFailure { ex ->
+                        snackbarHostState.showSnackbar("APK 설치 실행 실패: ${ex.message ?: ex.javaClass.simpleName}")
+                    }
+                }
+                AppInstallEvent.RequestInstallPermission -> {
+                    runCatching {
+                        val settingsIntent = Intent(
+                            Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                            Uri.parse("package:${context.packageName}"),
+                        )
+                        installPermissionLauncher.launch(settingsIntent)
+                    }.onFailure {
+                        snackbarHostState.showSnackbar("앱 설치 권한 설정 화면을 열지 못했습니다.")
+                    }
+                }
+            }
         }
     }
 
@@ -1129,26 +1189,61 @@ fun HocgScreen(
         savedDecks.addAll(restored)
     }
 
+    if (state.appUpdateDownloading) {
+        AlertDialog(
+            onDismissRequest = {},
+            title = { Text("앱 자동 업데이트") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("GitHub에서 최신 APK를 다운로드하고 있습니다...")
+                    val fraction = (state.appUpdateProgressPercent.coerceIn(0, 100)) / 100f
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(8.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(MaterialTheme.colorScheme.surfaceVariant),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth(if (fraction > 0f) fraction else 0.08f)
+                                .fillMaxHeight()
+                                .background(MaterialTheme.colorScheme.primary),
+                        )
+                    }
+                    if (state.appUpdateProgressText.isNotBlank()) {
+                        Text(
+                            text = state.appUpdateProgressText,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.outline,
+                        )
+                    }
+                }
+            },
+            confirmButton = {},
+        )
+    }
+
     state.appUpdateDialog?.let { dialog ->
         AlertDialog(
             onDismissRequest = viewModel::onAppUpdateDialogDismiss,
             title = { Text("앱 업데이트") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("앱 업데이트가 있습니다. 업데이트 하시겠습니까?")
+                    Text("업데이트가 있습니다. 최신 APK를 다운로드하여 업데이트하시겠습니까?")
                     Text(
                         text = "현재 버전: ${dialog.localVersionName} (${dialog.localVersionCode})",
                         style = MaterialTheme.typography.bodySmall,
                     )
                     Text(
-                        text = "GitHub 버전: ${dialog.remoteVersionName.ifBlank { "알 수 없음" }} (${dialog.remoteVersionCode})",
+                        text = "최신 버전: ${dialog.remoteVersionName.ifBlank { "알 수 없음" }} (${dialog.remoteVersionCode})",
                         style = MaterialTheme.typography.bodySmall,
                     )
                 }
             },
             confirmButton = {
                 ElevatedButton(onClick = viewModel::onAppUpdateDialogConfirm) {
-                    Text("업데이트")
+                    Text("다운로드 및 업데이트")
                 }
             },
             dismissButton = {
@@ -1671,6 +1766,18 @@ fun HocgScreen(
                         enabled = !state.updateRunning,
                     ) {
                         Text("DB 수동갱신")
+                    }
+                    ElevatedButton(
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = {
+                            scope.launch {
+                                drawerState.close()
+                            }
+                            viewModel.onCheckAppUpdateManual()
+                        },
+                        enabled = !state.appUpdateDownloading,
+                    ) {
+                        Text("앱 업데이트 확인")
                     }
                     HorizontalDivider()
                     Text("테마", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
@@ -2494,21 +2601,26 @@ private fun MobileLayout(
             if (state.results.isNotEmpty() || state.searchQuery.isNotBlank()) {
                 Row(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(16.dp))
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.14f))
+                        .border(
+                            BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)),
+                            RoundedCornerShape(14.dp),
+                        )
                         .clickable { dropdownExpanded = !dropdownExpanded }
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(3.dp),
                 ) {
                     Text(
-                        text = "목록 ${state.results.size}건",
+                        text = if (dropdownExpanded) "목록 접기 (${state.results.size})" else "목록 펼침 (${state.results.size})",
                         style = MaterialTheme.typography.labelSmall,
                         fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.primary,
                     )
                     Icon(
                         imageVector = if (dropdownExpanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
-                        contentDescription = if (dropdownExpanded) "목록 접기" else "목록 펼치기",
+                        contentDescription = if (dropdownExpanded) "목록 접기" else "목록 펼침",
                         modifier = Modifier.size(16.dp),
                         tint = MaterialTheme.colorScheme.primary,
                     )
@@ -2519,7 +2631,7 @@ private fun MobileLayout(
         UpdateStatusBlock(state)
         HorizontalDivider()
 
-        if (dropdownExpanded && (state.searchQuery.isNotBlank() || state.results.isNotEmpty())) {
+        if (state.searchQuery.isNotBlank() || state.results.isNotEmpty()) {
             Surface(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(12.dp),
@@ -2528,7 +2640,9 @@ private fun MobileLayout(
             ) {
                 Column(modifier = Modifier.fillMaxWidth().padding(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { dropdownExpanded = !dropdownExpanded },
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
@@ -2537,42 +2651,60 @@ private fun MobileLayout(
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.Bold,
                         )
-                        Text(
-                            text = "접기",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary,
-                            fontWeight = FontWeight.SemiBold,
+                        Row(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(8.dp))
-                                .clickable { dropdownExpanded = false }
-                                .padding(horizontal = 8.dp, vertical = 2.dp),
-                        )
-                    }
-                    HorizontalDivider()
-                    if (state.results.isEmpty()) {
-                        Text(
-                            text = if (state.searchMode == SearchMode.EXACT) {
-                                "정확 일치 검색 결과가 없습니다."
-                            } else {
-                                "검색 결과가 없습니다."
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.outline,
-                            modifier = Modifier.padding(vertical = 8.dp),
-                        )
-                    } else {
-                        Box(modifier = Modifier.fillMaxWidth().height(200.dp)) {
-                            ResultsList(
-                                state = state,
-                                onSelect = onPickCard,
-                                preferredLanguage = preferredLanguage,
-                                multiWordTags = multiWordTags,
+                                .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.16f))
+                                .border(
+                                    BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
+                                    RoundedCornerShape(8.dp),
+                                )
+                                .clickable { dropdownExpanded = !dropdownExpanded }
+                                .padding(horizontal = 10.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = if (dropdownExpanded) "접기" else "펼침",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                fontWeight = FontWeight.Bold,
                             )
+                            Icon(
+                                imageVector = if (dropdownExpanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
+                                contentDescription = if (dropdownExpanded) "검색 목록 접기" else "검색 목록 펼침",
+                                modifier = Modifier.size(15.dp),
+                                tint = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                    }
+                    if (dropdownExpanded) {
+                        HorizontalDivider()
+                        if (state.results.isEmpty()) {
+                            Text(
+                                text = if (state.searchMode == SearchMode.EXACT) {
+                                    "정확 일치 검색 결과가 없습니다."
+                                } else {
+                                    "검색 결과가 없습니다."
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.outline,
+                                modifier = Modifier.padding(vertical = 8.dp),
+                            )
+                        } else {
+                            Box(modifier = Modifier.fillMaxWidth().height(200.dp)) {
+                                ResultsList(
+                                    state = state,
+                                    onSelect = onPickCard,
+                                    preferredLanguage = preferredLanguage,
+                                    multiWordTags = multiWordTags,
+                                )
+                            }
                         }
                     }
                 }
             }
-            HorizontalDivider(thickness = 2.dp)
+            HorizontalDivider(thickness = if (dropdownExpanded) 2.dp else 1.dp)
         }
 
         Column(
@@ -2703,53 +2835,7 @@ private fun MobileLayout(
             }
         }
 
-        if (recentCards.isNotEmpty()) {
-            HorizontalDivider()
-            LazyRow(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                item {
-                    Text(
-                        text = "최근",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.outline,
-                    )
-                }
-                items(recentCards, key = { it.printId }) { item ->
-                    val label = item.cardNumber.ifBlank {
-                        DbRepository.cleanDisplayName(item.nameKo).ifBlank { item.nameJa }
-                    }
-                    val active = state.selectedPrintId == item.printId
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(
-                                if (active) MaterialTheme.colorScheme.primaryContainer
-                                else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f)
-                            )
-                            .border(
-                                BorderStroke(
-                                    1.dp,
-                                    if (active) MaterialTheme.colorScheme.primary
-                                    else MaterialTheme.colorScheme.outlineVariant,
-                                ),
-                                RoundedCornerShape(14.dp),
-                            )
-                            .clickable { onPickCard(item.printId) }
-                            .padding(horizontal = 10.dp, vertical = 4.dp),
-                    ) {
-                        Text(
-                            text = label,
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
-                            maxLines = 1,
-                        )
-                    }
-                }
-            }
-        }
+
     }
 
     if (imageExpanded) {
@@ -3642,7 +3728,7 @@ private fun RarityPickerBottomSheet(
                         val hasImageUrl = imgUrl.trim().isNotEmpty()
                         if (hasImageUrl) {
                             AsyncImage(
-                                model = imgUrl,
+                                model = resolveCardImageUrl(imgUrl),
                                 contentDescription = option.rarity,
                                 modifier = Modifier
                                     .fillMaxWidth()

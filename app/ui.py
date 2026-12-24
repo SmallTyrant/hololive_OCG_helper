@@ -526,6 +526,7 @@ def launch_app(db_path: str) -> None:
         selected_card_number = {"no": ""}
         selected_card_name = {"value": ""}
         selected_image_url = {"url": ""}
+        selected_fallback_image_url = {"url": ""}
         selected_image_variant = {"value": ""}
         selected_rarity_state = {"value": "", "selected_key": "", "options": []}
         results_state = {"rows": []}
@@ -1104,6 +1105,21 @@ def launch_app(db_path: str) -> None:
                     set_image_for_card(card_number, image_url, image_variant=image_variant)
             except Exception as ex:
                 append_log(f"[IMG][ERROR] {ex}")
+                fallback_url = resolve_url((selected_fallback_image_url["url"] or "").strip())
+                fallback_dest = local_image_path(data_root, card_number, "")
+                if fallback_url and fallback_url != resolve_url((image_url or "").strip()):
+                    try:
+                        if not (fallback_dest.exists() and fallback_dest.stat().st_size > 0):
+                            await asyncio.to_thread(download_image, fallback_url, fallback_dest)
+                        if selected_card_number["no"] == card_number and selected_image_variant["value"] == image_variant:
+                            set_image_for_card(card_number, fallback_url, image_variant="")
+                            return
+                    except Exception as fallback_ex:
+                        append_log(f"[IMG][FALLBACK_ERROR] {fallback_ex}")
+                elif image_variant and fallback_dest.exists() and fallback_dest.stat().st_size > 0:
+                    if selected_card_number["no"] == card_number and selected_image_variant["value"] == image_variant:
+                        set_image_for_card(card_number, fallback_url or image_url, image_variant="")
+                        return
                 if selected_card_number["no"] == card_number and selected_image_variant["value"] == image_variant:
                     clear_image("이미지 로딩 실패")
             finally:
@@ -1120,8 +1136,13 @@ def launch_app(db_path: str) -> None:
             dest = local_image_path(data_root, card_number, image_variant)
 
             if dest.exists():
-                set_image_for_card(card_number, resolved_url, image_variant=image_variant)
-                return
+                if dest.stat().st_size > 0:
+                    set_image_for_card(card_number, resolved_url, image_variant=image_variant)
+                    return
+                try:
+                    dest.unlink()
+                except OSError:
+                    pass
 
             if not resolved_url:
                 clear_image("이미지 URL 없음")
@@ -1175,14 +1196,26 @@ def launch_app(db_path: str) -> None:
             for option in options:
                 option_key = (option.get("option_key") or "").strip()
                 label = rarity_label(option)
-                if option_key == current_key:
-                    controls.append(ft.ElevatedButton(label, on_click=lambda e, _option=option: select_search_rarity(_option)))
-                else:
-                    controls.append(ft.OutlinedButton(label, on_click=lambda e, _option=option: select_search_rarity(_option)))
+                is_active = option_key == current_key
+                controls.append(
+                    ft.Container(
+                        content=ft.Text(
+                            label,
+                            size=11,
+                            weight=ft.FontWeight.BOLD if is_active else ft.FontWeight.W_500,
+                            color=COLORS.WHITE if is_active else COLORS.GREY_300,
+                        ),
+                        bgcolor=with_opacity(0.28, COLORS.BLUE_400) if is_active else with_opacity(0.08, COLORS.WHITE),
+                        border=ft.border.all(1, COLORS.BLUE_400 if is_active else with_opacity(0.22, COLORS.WHITE)),
+                        border_radius=8,
+                        padding=ft.padding.symmetric(horizontal=9, vertical=4),
+                        on_click=lambda e, _option=option: select_search_rarity(_option, update_layout=True),
+                    )
+                )
 
             return ft.Container(
-                content=ft.Row(controls, scroll=ft.ScrollMode.AUTO, spacing=8),
-                padding=ft.padding.only(left=4, right=4, bottom=6),
+                content=ft.Row(controls, scroll=ft.ScrollMode.AUTO, spacing=6),
+                padding=ft.padding.only(bottom=2),
             )
 
         def build_section_chip(text: str) -> ft.Control:
@@ -1344,9 +1377,11 @@ def launch_app(db_path: str) -> None:
                 selected_card_number["no"] = card_number
                 selected_card_name["value"] = display_name
                 record_recent_card(pid, card_number, display_name)
-                rarity_options = get_rarity_options(conn, selected_card_number["no"], (brief.get("image_url") or "").strip())
+                fallback_raw = (brief.get("image_url") or "").strip()
+                selected_fallback_image_url["url"] = resolve_url(fallback_raw)
+                rarity_options = get_rarity_options(conn, selected_card_number["no"], fallback_raw)
                 selected_rarity_state["options"] = rarity_options
-                default_option = get_default_rarity_option(rarity_options, (brief.get("image_url") or ""))
+                default_option = get_default_rarity_option(rarity_options, fallback_raw)
                 selected_rarity_state["value"] = (default_option.get("rarity") or "").strip().upper()
                 selected_rarity_state["selected_key"] = (default_option.get("option_key") or "").strip()
                 selected_image_variant["value"] = selected_rarity_state["value"]
@@ -2265,7 +2300,6 @@ def launch_app(db_path: str) -> None:
                             border=ft.border.all(1, with_opacity(0.15, COLORS.WHITE)),
                             border_radius=10,
                         ),
-                        build_recent_cards_bar(),
                     ],
                     spacing=8,
                     expand=True,
@@ -2685,8 +2719,17 @@ def launch_app(db_path: str) -> None:
                         )
                     )
 
-                dropdown_toggle = ft.TextButton(
-                    f"목록 {len(results_state['rows'])}건 {'▴' if mobile_dropdown_state['open'] else '▾'}",
+                dropdown_toggle = ft.Container(
+                    content=ft.Text(
+                        f"{'목록 접기' if mobile_dropdown_state['open'] else '목록 펼침'} ({len(results_state['rows'])})",
+                        size=11,
+                        weight=ft.FontWeight.BOLD,
+                        color=COLORS.BLUE_200,
+                    ),
+                    bgcolor=with_opacity(0.16, COLORS.BLUE_400),
+                    border=ft.border.all(1, with_opacity(0.45, COLORS.BLUE_300)),
+                    border_radius=14,
+                    padding=ft.padding.symmetric(horizontal=10, vertical=4),
                     on_click=_toggle_mobile_dropdown,
                 )
                 mode_row = ft.Row(
@@ -2696,37 +2739,52 @@ def launch_app(db_path: str) -> None:
                 )
 
                 body_items: list[ft.Control] = []
-                if mobile_dropdown_state["open"]:
-                    list_panel_content = ft.Column(
-                        [
-                            ft.Row(
-                                [
-                                    ft.Text(
-                                        f"검색 목록 ({len(results_state['rows'])}건)",
-                                        size=12,
-                                        weight=ft.FontWeight.BOLD,
-                                    ),
-                                    ft.TextButton("접기", on_click=_toggle_mobile_dropdown),
-                                ],
-                                alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
-                                vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                            ),
-                            ft.Divider(height=1),
-                            ft.Container(content=lv, height=200, expand=False),
-                        ],
-                        spacing=4,
-                        tight=True,
+                has_search_or_results = bool((tf_search.value or "").strip() or results_state["rows"])
+                if has_search_or_results:
+                    toggle_chip = ft.Container(
+                        content=ft.Text(
+                            "접기 ▴" if mobile_dropdown_state["open"] else "펼침 ▾",
+                            size=11,
+                            weight=ft.FontWeight.BOLD,
+                            color=COLORS.BLUE_200,
+                        ),
+                        bgcolor=with_opacity(0.18, COLORS.BLUE_400),
+                        border=ft.border.all(1, with_opacity(0.45, COLORS.BLUE_300)),
+                        border_radius=8,
+                        padding=ft.padding.symmetric(horizontal=10, vertical=4),
+                        on_click=_toggle_mobile_dropdown,
                     )
+                    panel_children: list[ft.Control] = [
+                        ft.Row(
+                            [
+                                ft.Text(
+                                    f"검색 목록 ({len(results_state['rows'])}건)",
+                                    size=12,
+                                    weight=ft.FontWeight.BOLD,
+                                ),
+                                toggle_chip,
+                            ],
+                            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        )
+                    ]
+                    if mobile_dropdown_state["open"]:
+                        panel_children.extend(
+                            [
+                                ft.Divider(height=1),
+                                ft.Container(content=lv, height=200, expand=False),
+                            ]
+                        )
                     body_items.append(
                         ft.Container(
-                            content=list_panel_content,
+                            content=ft.Column(panel_children, spacing=4, tight=True),
                             padding=8,
                             bgcolor=with_opacity(0.06, COLORS.WHITE),
                             border=ft.border.all(1, with_opacity(0.28, COLORS.BLUE_200)),
                             border_radius=12,
                         )
                     )
-                    body_items.append(ft.Divider(height=2, thickness=1))
+                    body_items.append(ft.Divider(height=2 if mobile_dropdown_state["open"] else 1, thickness=1))
 
                 if has_selected_card():
                     if image_panel_state["collapsed"]:
@@ -2812,30 +2870,7 @@ def launch_app(db_path: str) -> None:
                     ft.Divider(height=1),
                     ft.Column(body_items, expand=True, spacing=8),
                 ]
-                if recent_cards_state:
-                    recent_chips: list[ft.Control] = [ft.Text("최근", size=11, color=COLORS.GREY_400)]
-                    for item in recent_cards_state:
-                        pid = int(item.get("print_id") or 0)
-                        label = (item.get("card_number") or item.get("name") or "").strip()
-                        if not label:
-                            continue
-                        is_active = selected_print_id["id"] == pid
-                        recent_chips.append(
-                            ft.Container(
-                                content=ft.Text(
-                                    label,
-                                    size=11,
-                                    weight=ft.FontWeight.BOLD if is_active else ft.FontWeight.NORMAL,
-                                ),
-                                bgcolor=with_opacity(0.25, COLORS.BLUE_400) if is_active else with_opacity(0.08, COLORS.WHITE),
-                                border=ft.border.all(1, COLORS.BLUE_400 if is_active else with_opacity(0.2, COLORS.WHITE)),
-                                border_radius=14,
-                                padding=ft.padding.symmetric(horizontal=10, vertical=4),
-                                on_click=lambda e, _pid=pid: show_detail(_pid, close_mobile_dropdown=True),
-                            )
-                        )
-                    mobile_controls.append(ft.Divider(height=1))
-                    mobile_controls.append(ft.Row(recent_chips, scroll=ft.ScrollMode.AUTO, spacing=6))
+
 
                 mobile_root = ft.Column(mobile_controls, expand=True, spacing=6)
 

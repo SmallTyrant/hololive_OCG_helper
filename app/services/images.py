@@ -53,11 +53,19 @@ def download_image(url: str, dest: Path, timeout: int = 30) -> None:
         req = Request(u, headers={"User-Agent": "hOCG_H/1.1"})
         # 원자적 저장(임시→교체)
         with urlopen(req, timeout=timeout) as response, open(tmp, "wb") as f:
+            headers = getattr(response, "headers", None)
+            content_type = ((headers.get("Content-Type") if headers is not None else "") or "").strip().lower()
+            if content_type and not content_type.startswith("image/"):
+                raise ValueError(f"non-image content-type: {content_type}")
+            total = 0
             while True:
                 chunk = response.read(1024 * 256)
                 if not chunk:
                     break
                 f.write(chunk)
+                total += len(chunk)
+            if total <= 0:
+                raise ValueError("empty image payload")
         # Windows may deny concurrent replacements or a briefly open cache file.
         with _replace_lock:
             for attempt in range(3):

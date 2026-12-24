@@ -9,6 +9,20 @@ private let tagAlias: [String: [String]] = [
     "소라아즈": ["soraz", "소라즈"],
 ]
 
+private let exactYellAliases: [String: [String]] = [
+    "엘": ["옐", "エール", "yell"],
+    "옐": ["엘", "エール", "yell"],
+    "エール": ["옐", "엘", "yell"],
+    "yell": ["옐", "엘", "エール"],
+]
+
+private let yellColorsKo: Set<Character> = ["백", "적", "청", "녹", "자", "황"]
+
+private let wordBoundarySeparators: [String] = [
+    "・", "!", "！", "?", "？", "♪", "「", "」", "『", "』",
+    "(", ")", "[", "]", ",", ".", "/", "-", "_",
+]
+
 final class DatabaseRepository {
     private let paths: AppPaths
     private let rarityOrder = ["C", "U", "R", "RR", "SR", "S", "RE", "RRR", "OSR", "OUR", "UR", "SEC", "SY", "OC", "HR", "P"]
@@ -230,10 +244,12 @@ final class DatabaseRepository {
 
         let exactTerms = buildExactSearchTerms(q)
         let normalizedTerms = unique(exactTerms.map(normalizeTerm).filter { !$0.isEmpty })
+        let wordTerms = unique(exactTerms.map(normalizeWordSearchTerm).filter { !$0.isEmpty })
 
         do {
             return try withSQLite(path: paths.dbURL.path, readOnly: true) { db in
                 let sessionFingerprint = dbFingerprint(path: paths.dbURL.path)
+                let hasCardType = ((try? tableColumns(db: db, table: "prints", fingerprint: sessionFingerprint).contains("card_type")) ?? false)
                 let joins = try buildTagJoinSql(db: db, fingerprint: sessionFingerprint)
                 if let joins {
                     let hasTagsKo = ((try? tableExists(db: db, table: "tags_ko")) ?? false)
@@ -264,6 +280,21 @@ final class DatabaseRepository {
                             sql += " OR (tk.tag IS NOT NULL AND (LOWER(COALESCE(tk.tag,'')) = LOWER(?) OR LOWER(COALESCE(tk.normalized,'')) = LOWER(?)))"
                             params.append(.text(term))
                             params.append(.text(term))
+                        }
+                        if hasCardType {
+                            sql += " OR LOWER(TRIM(COALESCE(p.card_type,''))) = LOWER(?)"
+                            params.append(.text(term))
+                        }
+                    }
+
+                    if !wordTerms.isEmpty {
+                        let wordNameKo = sqlWordBoundaryExpr("ko.name")
+                        let wordNameJa = sqlWordBoundaryExpr("p.name_ja")
+                        for wordTerm in wordTerms {
+                            let pattern = "% \(escapeLike(wordTerm)) %"
+                            sql += " OR \(wordNameKo) LIKE ? ESCAPE '\\' OR \(wordNameJa) LIKE ? ESCAPE '\\'"
+                            params.append(.text(pattern))
+                            params.append(.text(pattern))
                         }
                     }
 
@@ -313,6 +344,22 @@ final class DatabaseRepository {
                     OR LOWER(COALESCE(p.name_ja,'')) = LOWER(?)
                     OR LOWER(COALESCE(ko.name,'')) = LOWER(?)
                 """
+                if hasCardType {
+                    for term in exactTerms {
+                        sql += " OR LOWER(TRIM(COALESCE(p.card_type,''))) = LOWER(?)"
+                        params.append(.text(term))
+                    }
+                }
+                if !wordTerms.isEmpty {
+                    let wordNameKo = sqlWordBoundaryExpr("ko.name")
+                    let wordNameJa = sqlWordBoundaryExpr("p.name_ja")
+                    for wordTerm in wordTerms {
+                        let pattern = "% \(escapeLike(wordTerm)) %"
+                        sql += " OR \(wordNameKo) LIKE ? ESCAPE '\\' OR \(wordNameJa) LIKE ? ESCAPE '\\'"
+                        params.append(.text(pattern))
+                        params.append(.text(pattern))
+                    }
+                }
                 if !normalizedTerms.isEmpty {
                     let normCardNumber = sqlNormalizeExpr("p.card_number")
                     let normNameJa = sqlNormalizeExpr("p.name_ja")
@@ -1105,16 +1152,60 @@ final class DatabaseRepository {
         return columns
     }
 
+    private func sqlWordBoundaryExpr(_ column: String) -> String {
+        var expr = "LOWER(COALESCE(\(column),''))"
+        for fn in ["char(9)", "char(10)", "char(13)"] {
+            expr = "REPLACE(\(expr), \(fn), ' ')"
+        }
+        for sep in wordBoundarySeparators {
+            expr = "REPLACE(\(expr), '\(sep)', ' ')"
+        }
+        expr = "REPLACE(REPLACE(REPLACE(TRIM(\(expr)), '  ', ' '), '  ', ' '), '  ', ' ')"
+        return "(' ' || \(expr) || ' ')"
+    }
+
+    private func normalizeWordSearchTerm(_ text: String) -> String {
+        var out = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        for ch in ["\t", "\n", "\r"] + wordBoundarySeparators {
+            out = out.replacingOccurrences(of: ch, with: " ")
+        }
+        return out
+            .split(whereSeparator: { $0.isWhitespace })
+            .map(String.init)
+            .joined(separator: " ")
+    }
+
     private func buildExactSearchTerms(_ query: String) -> [String] {
-        let base = unique([query])
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let base = unique([trimmed])
         var expanded = base
-        let normQ = normalizeTerm(query)
+        let normQ = normalizeTerm(trimmed)
         if !normQ.isEmpty {
             for (key, aliases) in tagAlias {
                 let aliasTerms = [key] + aliases
                 if aliasTerms.contains(where: { normalizeTerm($0) == normQ }) {
                     expanded.append(contentsOf: aliasTerms)
                 }
+            }
+            for (key, aliases) in exactYellAliases where normalizeTerm(key) == normQ {
+                expanded.append(key)
+                expanded.append(contentsOf: aliases)
+            }
+            let chars = Array(normQ)
+            if chars.count == 2, yellColorsKo.contains(chars[0]), chars[1] == "엘" || chars[1] == "옐" {
+                let c = String(chars[0])
+                expanded.append(contentsOf: ["\(c) 엘", "\(c) 옐", "\(c)엘", "\(c)옐"])
+            }
+        }
+        if trimmed.hasSuffix(" 엘") {
+            let prefix = String(trimmed.dropLast(2)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !prefix.isEmpty {
+                expanded.append("\(prefix) 옐")
+            }
+        } else if trimmed.hasSuffix(" 옐") {
+            let prefix = String(trimmed.dropLast(2)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !prefix.isEmpty {
+                expanded.append("\(prefix) 엘")
             }
         }
         return unique(expanded)

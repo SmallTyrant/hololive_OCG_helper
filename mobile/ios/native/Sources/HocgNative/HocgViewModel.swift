@@ -67,16 +67,55 @@ final class HocgViewModel: ObservableObject {
         state.imageCollapsed.toggle()
     }
 
+    private func downloadImageWithFallback(
+        cardNumber: String,
+        primaryImageURL: String,
+        rarity: String,
+        fallbackPrintImageURL: String
+    ) async -> CardImageState {
+        let primary = await imageRepository.downloadIfNeeded(cardNumber: cardNumber, imageURL: primaryImageURL, variant: rarity)
+        switch primary {
+        case .local, .remote:
+            return primary
+        case .loading, .placeholder, .error:
+            break
+        }
+        let resolvedFallback = paths.resolveImageURL(fallbackPrintImageURL)?.absoluteString ?? ""
+        let resolvedPrimary = paths.resolveImageURL(primaryImageURL)?.absoluteString ?? ""
+        if !resolvedFallback.isEmpty, resolvedFallback != resolvedPrimary {
+            let fallback = await imageRepository.downloadIfNeeded(cardNumber: cardNumber, imageURL: fallbackPrintImageURL, variant: "")
+            switch fallback {
+            case .local, .remote:
+                return fallback
+            case .loading, .placeholder, .error:
+                break
+            }
+        } else if !rarity.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let baseLocal = paths.localImageURL(cardNumber: cardNumber, variant: "")
+            let size = (try? FileManager.default.attributesOfItem(atPath: baseLocal.path)[.size] as? NSNumber)?.int64Value ?? 0
+            if size > 0 {
+                return .local(baseLocal)
+            }
+        }
+        return primary
+    }
+
     func onSelectIllustration(rarity: String, imageURL: String) {
         guard let printId = state.selectedPrintId else { return }
         let cardNumber = state.selectedCardNumber.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cardNumber.isEmpty else { return }
+        let fallbackURL = state.selectedFallbackImageUrl
 
         detailTask?.cancel()
         detailTask = Task {
             state.selectedRarity = rarity
             state.imageState = .loading
-            let loaded = await imageRepository.downloadIfNeeded(cardNumber: cardNumber, imageURL: imageURL, variant: rarity)
+            let loaded = await downloadImageWithFallback(
+                cardNumber: cardNumber,
+                primaryImageURL: imageURL,
+                rarity: rarity,
+                fallbackPrintImageURL: fallbackURL
+            )
             guard !Task.isCancelled, state.selectedPrintId == printId, state.selectedRarity == rarity else {
                 return
             }
@@ -265,6 +304,7 @@ final class HocgViewModel: ObservableObject {
             state.selectedPrintId = nil
             state.selectedCardNumber = ""
             state.selectedImageUrl = ""
+            state.selectedFallbackImageUrl = ""
             state.selectedRarity = ""
             state.selectedIllustrations = []
             state.detailKoText = ""
@@ -293,6 +333,7 @@ final class HocgViewModel: ObservableObject {
                 state.selectedPrintId = nil
                 state.selectedCardNumber = ""
                 state.selectedImageUrl = ""
+                state.selectedFallbackImageUrl = ""
                 state.selectedRarity = ""
                 state.selectedIllustrations = []
                 state.detailKoText = ""
@@ -330,6 +371,7 @@ final class HocgViewModel: ObservableObject {
                 state.selectedPrintId = nil
                 state.selectedCardNumber = ""
                 state.selectedImageUrl = ""
+                state.selectedFallbackImageUrl = ""
                 state.selectedRarity = ""
                 state.selectedIllustrations = []
                 state.detailKoText = ""
@@ -346,6 +388,7 @@ final class HocgViewModel: ObservableObject {
             state.selectedPrintId = printId
             state.selectedCardNumber = ""
             state.selectedImageUrl = ""
+            state.selectedFallbackImageUrl = ""
             state.selectedRarity = ""
             state.selectedIllustrations = []
             state.detailKoText = ""
@@ -365,6 +408,7 @@ final class HocgViewModel: ObservableObject {
                 state.detailLoading = false
                 state.selectedCardNumber = ""
                 state.selectedImageUrl = ""
+                state.selectedFallbackImageUrl = ""
                 state.selectedRarity = ""
                 state.selectedIllustrations = []
                 state.imageState = .error("이미지 로딩 실패")
@@ -381,17 +425,24 @@ final class HocgViewModel: ObservableObject {
                 return
             }
 
+            let fallbackPrintImageUrl = snapshot.brief.imageUrl
             let defaultIllustration = snapshot.brief.illustrations.first
             let selectedRarity = defaultIllustration?.rarity ?? ""
-            let selectedImageUrl = (defaultIllustration?.imageUrl.isEmpty == false ? defaultIllustration?.imageUrl : snapshot.brief.imageUrl) ?? snapshot.brief.imageUrl
+            let selectedImageUrl = (defaultIllustration?.imageUrl.isEmpty == false ? defaultIllustration?.imageUrl : fallbackPrintImageUrl) ?? fallbackPrintImageUrl
             state.selectedCardNumber = cardNumber
             state.selectedImageUrl = selectedImageUrl
+            state.selectedFallbackImageUrl = fallbackPrintImageUrl
             state.selectedRarity = selectedRarity
             state.selectedIllustrations = snapshot.brief.illustrations
 
             state.imageState = .loading
 
-            let loaded = await imageRepository.downloadIfNeeded(cardNumber: cardNumber, imageURL: selectedImageUrl, variant: selectedRarity)
+            let loaded = await downloadImageWithFallback(
+                cardNumber: cardNumber,
+                primaryImageURL: selectedImageUrl,
+                rarity: selectedRarity,
+                fallbackPrintImageURL: fallbackPrintImageUrl
+            )
             if state.selectedPrintId == printId {
                 state.imageState = loaded
             }

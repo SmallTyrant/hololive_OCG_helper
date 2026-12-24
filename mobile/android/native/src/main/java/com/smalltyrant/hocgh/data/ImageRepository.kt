@@ -22,7 +22,10 @@ class ImageRepository(private val paths: AppPaths) {
         }
         val local = paths.localImageFile(cardNumber, variant)
         if (local.exists()) {
-            return ImageState.Local(local)
+            if (local.length() > 0L) {
+                return ImageState.Local(local)
+            }
+            local.delete()
         }
         val resolved = paths.resolveImageUrl(imageUrl)
         if (resolved.isBlank()) {
@@ -42,7 +45,10 @@ class ImageRepository(private val paths: AppPaths) {
 
         val local = paths.localImageFile(cardNumber, variant)
         if (local.exists()) {
-            return ImageState.Local(local)
+            if (local.length() > 0L) {
+                return ImageState.Local(local)
+            }
+            local.delete()
         }
 
         val resolved = paths.resolveImageUrl(imageUrl)
@@ -67,11 +73,12 @@ class ImageRepository(private val paths: AppPaths) {
         return try {
             download(resolved, local)
             ImageState.Local(local)
-        } catch (_: Throwable) {
+        } catch (ex: Throwable) {
             if (!paths.hasNetworkConnection()) {
                 ImageState.Error(offlineImageMessage)
             } else {
-                ImageState.Error("이미지 로딩 실패")
+                val detail = ex.message?.takeIf { it.startsWith("HTTP ") || it.startsWith("non-image") }
+                ImageState.Error(if (detail != null) "이미지 로딩 실패 ($detail)" else "이미지 로딩 실패")
             }
         } finally {
             synchronized(lock) {
@@ -91,13 +98,20 @@ class ImageRepository(private val paths: AppPaths) {
         try {
             http.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) {
-                    throw IOException("image HTTP ${response.code}")
+                    throw IOException("HTTP ${response.code}")
                 }
-                val body = response.body ?: throw IOException("image body is empty")
+                val contentType = response.header("Content-Type")?.lowercase().orEmpty()
+                if (contentType.isNotEmpty() && !contentType.startsWith("image/")) {
+                    throw IOException("non-image ($contentType)")
+                }
+                val body = response.body ?: throw IOException("empty body")
                 temp.outputStream().use { output ->
                     body.byteStream().use { input ->
                         input.copyTo(output)
                     }
+                }
+                if (temp.length() <= 0L) {
+                    throw IOException("empty image")
                 }
             }
 

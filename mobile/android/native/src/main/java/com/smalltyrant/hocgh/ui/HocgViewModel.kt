@@ -1,9 +1,9 @@
 package com.smalltyrant.hocgh.ui
 
 import android.app.Application
-import android.content.Intent
 import android.content.pm.PackageManager
-import android.net.Uri
+import java.io.File
+import java.util.Locale
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -13,6 +13,7 @@ import com.smalltyrant.hocgh.data.AppPaths
 import com.smalltyrant.hocgh.data.DbRepository
 import com.smalltyrant.hocgh.data.formatIsoDateOrNull
 import com.smalltyrant.hocgh.data.ImageRepository
+import com.smalltyrant.hocgh.data.ReleaseApkInfo
 import com.smalltyrant.hocgh.data.UpdateRepository
 import com.smalltyrant.hocgh.model.AppUpdateDialogState
 import com.smalltyrant.hocgh.model.DeckCardCandidate
@@ -36,7 +37,12 @@ import kotlinx.coroutines.withContext
 private const val DB_MISSING_TOAST = "DB파일이 없습니다. 네트워크 연결 후 메뉴에서 DB 수동갱신을 실행해주세요"
 private const val DB_UPDATING_TOAST = "갱신중..."
 private const val DB_UPDATED_TOAST = "갱신완료"
-private const val APP_UPDATE_AVAILABLE_TOAST = "앱 업데이트가 있습니다"
+private const val APP_UPDATE_AVAILABLE_TOAST = "업데이트가 있습니다"
+
+sealed interface AppInstallEvent {
+    data class InstallApk(val apkFile: File) : AppInstallEvent
+    data object RequestInstallPermission : AppInstallEvent
+}
 private const val BULK_IMAGE_MAX_CONCURRENCY = 10
 private const val BULK_IMAGE_RETRY_COUNT = 1
 private const val DETAIL_PREFETCH_MAX_CONCURRENCY = 4
@@ -65,6 +71,10 @@ class HocgViewModel(application: Application) : AndroidViewModel(application) {
     private val _toastEvents = MutableSharedFlow<String>(extraBufferCapacity = 32)
     val toastEvents = _toastEvents.asSharedFlow()
 
+    private val _installEvents = MutableSharedFlow<AppInstallEvent>(extraBufferCapacity = 8)
+    val installEvents = _installEvents.asSharedFlow()
+
+    private var pendingInstallApkFile: File? = null
     private var searchJob: Job? = null
     private var detailJob: Job? = null
     private var prefetchJob: Job? = null
@@ -99,16 +109,48 @@ class HocgViewModel(application: Application) : AndroidViewModel(application) {
         state = state.copy(imageCollapsed = !state.imageCollapsed)
     }
 
+    private fun downloadImageWithFallback(
+        cardNumber: String,
+        primaryImageUrl: String,
+        rarity: String,
+        fallbackPrintImageUrl: String,
+    ): ImageState {
+        val primary = imageRepository.downloadIfNeeded(cardNumber, primaryImageUrl, rarity)
+        if (primary is ImageState.Local || primary is ImageState.Remote) {
+            return primary
+        }
+        val resolvedFallback = paths.resolveImageUrl(fallbackPrintImageUrl)
+        val resolvedPrimary = paths.resolveImageUrl(primaryImageUrl)
+        if (resolvedFallback.isNotEmpty() && resolvedFallback != resolvedPrimary) {
+            val fallback = imageRepository.downloadIfNeeded(cardNumber, fallbackPrintImageUrl, "")
+            if (fallback is ImageState.Local || fallback is ImageState.Remote) {
+                return fallback
+            }
+        } else if (rarity.isNotBlank()) {
+            val baseLocal = paths.localImageFile(cardNumber, "")
+            if (baseLocal.exists() && baseLocal.length() > 0L) {
+                return ImageState.Local(baseLocal)
+            }
+        }
+        return primary
+    }
+
     fun onSelectIllustration(rarity: String, imageUrl: String) {
         val printId = state.selectedPrintId ?: return
         val cardNumber = state.selectedCardNumber.trim()
         if (cardNumber.isEmpty()) return
+        val fallbackImageUrl = state.selectedFallbackImageUrl
 
         detailJob?.cancel()
         detailJob = viewModelScope.launch {
             state = state.copy(selectedRarity = rarity, imageState = ImageState.Loading)
             val loadedImageState = withContext(Dispatchers.IO) {
-                imageRepository.downloadIfNeeded(cardNumber, imageUrl, rarity)
+                downloadImageWithFallback(
+                    cardNumber = cardNumber,
+                    primaryImageUrl = imageUrl,
+                    rarity = rarity,
+                    fallbackPrintImageUrl = fallbackImageUrl,
+                )
             }
             if (state.selectedPrintId == printId && state.selectedRarity == rarity) {
                 state = state.copy(imageState = loadedImageState)
@@ -129,14 +171,106 @@ class HocgViewModel(application: Application) : AndroidViewModel(application) {
         state = state.copy(appUpdateDialog = null)
     }
 
-    fun onAppUpdateDialogConfirm() {
-        val dialog = state.appUpdateDialog ?: return
-        state = state.copy(appUpdateDialog = null)
+    fun onCheckAppUpdateManual() {
+        if (state.appUpdateDownloading) return
+        checkAppUpdate(manual = true)
+    }
 
-        val uri = runCatching { Uri.parse(dialog.downloadUrl) }.getOrNull() ?: return
-        val intent = Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        runCatching {
-            getApplication<Application>().startActivity(intent)
+    fun onAppUpdateDialogConfirm() {
+        if (state.appUpdateDownloading) return
+        val dialog = state.appUpdateDialog ?: return
+        state = state.copy(
+            appUpdateDialog = null,
+            appUpdateDownloading = true,
+            appUpdateProgressPercent = 0,
+            appUpdateProgressText = "GitHub에서 최신 APK 다운로드 준비 중...",
+        )
+
+        viewModelScope.launch {
+            val apkInfo = ReleaseApkInfo(
+                tag = "install_file1",
+                assetName = "app-release.apk",
+                assetUrl = dialog.downloadUrl,
+                assetUpdatedAt = "",
+                versionName = dialog.remoteVersionName,
+                versionCode = dialog.remoteVersionCode,
+                apkSha256 = dialog.apkSha256,
+            )
+
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    updateRepository.downloadApk(
+                        apkInfo = apkInfo,
+                        targetApkFile = paths.downloadedApkFile(),
+                    ) { downloaded, total ->
+                        val percent = if (total > 0L) {
+                            ((downloaded * 100L) / total).toInt().coerceIn(0, 100)
+                        } else {
+                            0
+                        }
+                        val dlMb = String.format(Locale.US, "%.1f", downloaded / (1024.0 * 1024.0))
+                        val progressLabel = if (total > 0L) {
+                            val totalMb = String.format(Locale.US, "%.1f", total / (1024.0 * 1024.0))
+                            "${percent}% (${dlMb} MB / ${totalMb} MB)"
+                        } else {
+                            "${dlMb} MB 다운로드됨"
+                        }
+                        viewModelScope.launch {
+                            if (state.appUpdateDownloading) {
+                                state = state.copy(
+                                    appUpdateProgressPercent = percent,
+                                    appUpdateProgressText = progressLabel,
+                                )
+                            }
+                        }
+                    }
+                }
+            }.onSuccess { apkFile ->
+                pendingInstallApkFile = apkFile
+                state = state.copy(
+                    appUpdateDownloading = false,
+                    appUpdateProgressPercent = 100,
+                    appUpdateProgressText = "",
+                    updateStatus = "최신 APK 다운로드 완료 (v${dialog.remoteVersionName})",
+                    updateStatusError = false,
+                )
+                triggerApkInstallOrRequestPermission(apkFile)
+            }.onFailure { ex ->
+                val msg = "APK 다운로드 실패: ${ex.message ?: ex.javaClass.simpleName}"
+                state = state.copy(
+                    appUpdateDownloading = false,
+                    appUpdateProgressPercent = 0,
+                    appUpdateProgressText = "",
+                    appUpdateDialog = dialog,
+                    updateStatus = msg,
+                    updateStatusError = true,
+                )
+                pushToast(msg)
+            }
+        }
+    }
+
+    fun onInstallPermissionResult() {
+        val file = pendingInstallApkFile ?: return
+        if (!file.exists() || file.length() <= 0L) {
+            pendingInstallApkFile = null
+            return
+        }
+        if (getApplication<Application>().packageManager.canRequestPackageInstalls()) {
+            pendingInstallApkFile = null
+            _installEvents.tryEmit(AppInstallEvent.InstallApk(file))
+        } else {
+            pushToast("출처를 알 수 없는 앱 설치 권한이 허용되지 않아 업데이트 설치를 진행할 수 없습니다.")
+        }
+    }
+
+    private fun triggerApkInstallOrRequestPermission(apkFile: File) {
+        if (getApplication<Application>().packageManager.canRequestPackageInstalls()) {
+            pendingInstallApkFile = null
+            _installEvents.tryEmit(AppInstallEvent.InstallApk(apkFile))
+        } else {
+            pushToast("자동 업데이트 설치를 위해 '출처를 알 수 없는 앱 설치' 권한을 허용해 주세요.")
+            _installEvents.tryEmit(AppInstallEvent.RequestInstallPermission)
         }
     }
 
@@ -273,6 +407,7 @@ class HocgViewModel(application: Application) : AndroidViewModel(application) {
         val missing = withContext(Dispatchers.IO) { dbRepository.needsDbUpdate() }
 
         if (missing) {
+            checkAppUpdateOnce()
             // DB 파일이 없거나 스키마가 유효하지 않으면 자동으로 다운로드 시작.
             // 사용자가 수동으로 메뉴를 찾아야 하는 불편함 제거.
             state = state.copy(updateStatus = "DB를 다운로드하는 중입니다...")
@@ -301,6 +436,7 @@ class HocgViewModel(application: Application) : AndroidViewModel(application) {
                     selectedPrintId = null,
                     selectedCardNumber = "",
                     selectedImageUrl = "",
+                    selectedFallbackImageUrl = "",
                     selectedRarity = "",
                     selectedIllustrations = emptyList(),
                     detailKoText = "",
@@ -324,6 +460,7 @@ class HocgViewModel(application: Application) : AndroidViewModel(application) {
                     selectedPrintId = null,
                     selectedCardNumber = "",
                     selectedImageUrl = "",
+                    selectedFallbackImageUrl = "",
                     selectedRarity = "",
                     selectedIllustrations = emptyList(),
                     detailKoText = "",
@@ -361,6 +498,7 @@ class HocgViewModel(application: Application) : AndroidViewModel(application) {
                     selectedPrintId = null,
                     selectedCardNumber = "",
                     selectedImageUrl = "",
+                    selectedFallbackImageUrl = "",
                     selectedRarity = "",
                     selectedIllustrations = emptyList(),
                     detailKoText = "",
@@ -382,6 +520,7 @@ class HocgViewModel(application: Application) : AndroidViewModel(application) {
                 selectedPrintId = printId,
                 selectedCardNumber = "",
                 selectedImageUrl = "",
+                selectedFallbackImageUrl = "",
                 selectedRarity = "",
                 selectedIllustrations = emptyList(),
                 detailKoText = "",
@@ -404,6 +543,7 @@ class HocgViewModel(application: Application) : AndroidViewModel(application) {
                     detailLoading = false,
                     selectedCardNumber = "",
                     selectedImageUrl = "",
+                    selectedFallbackImageUrl = "",
                     selectedRarity = "",
                     selectedIllustrations = emptyList(),
                     imageState = ImageState.Error("이미지 로딩 실패"),
@@ -411,13 +551,15 @@ class HocgViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
 
+            val fallbackPrintImageUrl = snapshot.brief.imageUrl
             val defaultIllustration = snapshot.brief.illustrations.firstOrNull()
             val selectedRarity = defaultIllustration?.rarity.orEmpty()
-            val selectedImageUrl = defaultIllustration?.imageUrl?.takeIf { it.isNotBlank() } ?: snapshot.brief.imageUrl
+            val selectedImageUrl = defaultIllustration?.imageUrl?.takeIf { it.isNotBlank() } ?: fallbackPrintImageUrl
 
             state = state.copy(
                 selectedCardNumber = snapshot.brief.cardNumber,
                 selectedImageUrl = selectedImageUrl,
+                selectedFallbackImageUrl = fallbackPrintImageUrl,
                 selectedRarity = selectedRarity,
                 selectedIllustrations = snapshot.brief.illustrations,
                 detailKoText = snapshot.detail.koText,
@@ -435,7 +577,12 @@ class HocgViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             val loadedImageState = withContext(Dispatchers.IO) {
-                imageRepository.downloadIfNeeded(snapshot.brief.cardNumber, selectedImageUrl, selectedRarity)
+                downloadImageWithFallback(
+                    cardNumber = snapshot.brief.cardNumber,
+                    primaryImageUrl = selectedImageUrl,
+                    rarity = selectedRarity,
+                    fallbackPrintImageUrl = fallbackPrintImageUrl,
+                )
             }
 
             if (state.selectedPrintId == printId) {
@@ -477,7 +624,22 @@ class HocgViewModel(application: Application) : AndroidViewModel(application) {
         if (appUpdatePromptShown) {
             return
         }
+        checkAppUpdate(manual = false)
+    }
 
+    private fun isNewerVersionName(remote: String, local: String): Boolean {
+        val rParts = remote.trim().removePrefix("v").split('.').map { it.toIntOrNull() ?: 0 }
+        val lParts = local.trim().removePrefix("v").split('.').map { it.toIntOrNull() ?: 0 }
+        val maxLen = maxOf(rParts.size, lParts.size)
+        for (i in 0 until maxLen) {
+            val r = rParts.getOrElse(i) { 0 }
+            val l = lParts.getOrElse(i) { 0 }
+            if (r != l) return r > l
+        }
+        return false
+    }
+
+    private fun checkAppUpdate(manual: Boolean) {
         viewModelScope.launch {
             val application = getApplication<Application>()
             val localPackageInfo = runCatching {
@@ -504,7 +666,13 @@ class HocgViewModel(application: Application) : AndroidViewModel(application) {
                 updateRepository.fetchLatestApkInfo()
             }
 
-            if (remoteInfo.versionCode <= localCode) {
+            val hasNewerUpdate = remoteInfo.versionCode > localCode ||
+                (remoteInfo.versionCode == localCode && isNewerVersionName(remoteInfo.versionName, localName))
+
+            if (!hasNewerUpdate) {
+                if (manual) {
+                    pushToast("현재 최신 버전입니다 (v${localName})")
+                }
                 return@launch
             }
 
@@ -516,6 +684,7 @@ class HocgViewModel(application: Application) : AndroidViewModel(application) {
                     remoteVersionName = remoteInfo.versionName,
                     remoteVersionCode = remoteInfo.versionCode,
                     downloadUrl = remoteInfo.assetUrl,
+                    apkSha256 = remoteInfo.apkSha256,
                 ),
             )
             pushToast(APP_UPDATE_AVAILABLE_TOAST)

@@ -47,7 +47,11 @@ final class ImageRepository {
 
         let localURL = paths.localImageURL(cardNumber: trimmedCard, variant: variant)
         if FileManager.default.fileExists(atPath: localURL.path) {
-            return .local(localURL)
+            let size = (try? FileManager.default.attributesOfItem(atPath: localURL.path)[.size] as? NSNumber)?.int64Value ?? 0
+            if size > 0 {
+                return .local(localURL)
+            }
+            try? FileManager.default.removeItem(at: localURL)
         }
 
         guard let resolved = paths.resolveImageURL(imageURL) else {
@@ -74,7 +78,17 @@ final class ImageRepository {
             request.timeoutInterval = 20
             request.setValue("hOCG_H/1.1", forHTTPHeaderField: "User-Agent")
             let (tempFile, response) = try await session.download(for: request)
-            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            guard let http = response as? HTTPURLResponse else {
+                return .error("이미지 로딩 실패")
+            }
+            guard (200..<300).contains(http.statusCode) else {
+                return .error("이미지 로딩 실패 (HTTP \(http.statusCode))")
+            }
+            if let mime = http.mimeType?.lowercased(), !mime.isEmpty, !mime.hasPrefix("image/") {
+                return .error("이미지 로딩 실패")
+            }
+            let downloadedSize = (try? FileManager.default.attributesOfItem(atPath: tempFile.path)[.size] as? NSNumber)?.int64Value ?? 0
+            guard downloadedSize > 0 else {
                 return .error("이미지 로딩 실패")
             }
 

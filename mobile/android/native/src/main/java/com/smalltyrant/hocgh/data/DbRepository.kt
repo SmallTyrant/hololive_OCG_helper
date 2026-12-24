@@ -18,6 +18,20 @@ private val TAG_ALIAS: Map<String, List<String>> = mapOf(
     "소라아즈" to listOf("soraz", "소라즈"),
 )
 
+private val EXACT_YELL_ALIASES: Map<String, List<String>> = mapOf(
+    "엘" to listOf("옐", "エール", "yell"),
+    "옐" to listOf("엘", "エール", "yell"),
+    "エール" to listOf("옐", "엘", "yell"),
+    "yell" to listOf("옐", "엘", "エール"),
+)
+
+private val YELL_COLORS_KO = setOf('백', '적', '청', '녹', '자', '황')
+
+private val WORD_BOUNDARY_SEPARATORS = listOf(
+    "・", "!", "！", "?", "？", "♪", "「", "」", "『", "』",
+    "(", ")", "[", "]", ",", ".", "/", "-", "_",
+)
+
 class DbRepository(private val paths: AppPaths) {
 
     private val rarityOrder = listOf("C", "U", "R", "RR", "SR", "S", "RE", "RRR", "OSR", "OUR", "UR", "SEC", "SY", "OC", "HR", "P")
@@ -252,10 +266,12 @@ class DbRepository(private val paths: AppPaths) {
 
         val exactTerms = buildExactSearchTerms(q)
         val normalizedTerms = uniqueTerms(exactTerms.map(::normalizeTerm).filter { it.isNotEmpty() })
+        val wordTerms = uniqueTerms(exactTerms.map(::normalizeWordSearchTerm).filter { it.isNotEmpty() })
 
         return try {
             withReadOnlyDb { db ->
                 val sessionFingerprint = dbFingerprint()
+                val hasCardType = tableColumns(db, "prints", sessionFingerprint).contains("card_type")
                 val joins = buildTagJoinSql(db, sessionFingerprint)
                 if (joins != null) {
                     val hasTagsKo = tableExists(db, "tags_ko") && tableColumns(db, "tags", sessionFingerprint).contains("tag_id")
@@ -287,6 +303,20 @@ class DbRepository(private val paths: AppPaths) {
                                 append(" OR (tk.tag IS NOT NULL AND (LOWER(COALESCE(tk.tag,'')) = LOWER(?) OR LOWER(COALESCE(tk.normalized,'')) = LOWER(?)))")
                                 params += term
                                 params += term
+                            }
+                            if (hasCardType) {
+                                append(" OR LOWER(TRIM(COALESCE(p.card_type,''))) = LOWER(?)")
+                                params += term
+                            }
+                        }
+                        if (wordTerms.isNotEmpty()) {
+                            val wordNameKo = sqlWordBoundaryExpr("ko.name")
+                            val wordNameJa = sqlWordBoundaryExpr("p.name_ja")
+                            for (wordTerm in wordTerms) {
+                                val pattern = "% ${escapeLike(wordTerm)} %"
+                                append(" OR $wordNameKo LIKE ? ESCAPE '\\' OR $wordNameJa LIKE ? ESCAPE '\\'")
+                                params += pattern
+                                params += pattern
                             }
                         }
                         if (normalizedTerms.isNotEmpty()) {
@@ -338,6 +368,22 @@ class DbRepository(private val paths: AppPaths) {
                             OR LOWER(COALESCE(ko.name,'')) = LOWER(?)
                         """.trimIndent()
                     )
+                    if (hasCardType) {
+                        for (term in exactTerms) {
+                            append(" OR LOWER(TRIM(COALESCE(p.card_type,''))) = LOWER(?)")
+                            params += term
+                        }
+                    }
+                    if (wordTerms.isNotEmpty()) {
+                        val wordNameKo = sqlWordBoundaryExpr("ko.name")
+                        val wordNameJa = sqlWordBoundaryExpr("p.name_ja")
+                        for (wordTerm in wordTerms) {
+                            val pattern = "% ${escapeLike(wordTerm)} %"
+                            append(" OR $wordNameKo LIKE ? ESCAPE '\\' OR $wordNameJa LIKE ? ESCAPE '\\'")
+                            params += pattern
+                            params += pattern
+                        }
+                    }
                     if (normalizedTerms.isNotEmpty()) {
                         val normCardNumber = sqlNormalizeExpr("p.card_number")
                         val normNameJa = sqlNormalizeExpr("p.name_ja")
@@ -1107,16 +1153,58 @@ class DbRepository(private val paths: AppPaths) {
         )
     }
 
+    private fun sqlWordBoundaryExpr(column: String): String {
+        var expr = "LOWER(COALESCE($column,''))"
+        for (fn in listOf("char(9)", "char(10)", "char(13)")) {
+            expr = "REPLACE($expr, $fn, ' ')"
+        }
+        for (sep in WORD_BOUNDARY_SEPARATORS) {
+            expr = "REPLACE($expr, '$sep', ' ')"
+        }
+        expr = "REPLACE(REPLACE(REPLACE(TRIM($expr), '  ', ' '), '  ', ' '), '  ', ' ')"
+        return "(' ' || $expr || ' ')"
+    }
+
+    private fun normalizeWordSearchTerm(text: String): String {
+        var out = text.trim().lowercase()
+        for (ch in listOf("\t", "\n", "\r") + WORD_BOUNDARY_SEPARATORS) {
+            out = out.replace(ch, " ")
+        }
+        return out.split(Regex("\\s+")).filter { it.isNotEmpty() }.joinToString(" ")
+    }
+
     private fun buildExactSearchTerms(q: String): List<String> {
-        val baseTerms = uniqueTerms(listOf(q))
+        val trimmed = q.trim()
+        val baseTerms = uniqueTerms(listOf(trimmed))
         val expanded = baseTerms.toMutableList()
-        val normQ = normalizeTerm(q)
+        val normQ = normalizeTerm(trimmed)
         if (normQ.isNotEmpty()) {
             for ((key, aliases) in TAG_ALIAS) {
                 val aliasTerms = listOf(key) + aliases
                 if (aliasTerms.any { alias -> normalizeTerm(alias) == normQ }) {
                     expanded += aliasTerms
                 }
+            }
+            for ((key, aliases) in EXACT_YELL_ALIASES) {
+                if (normalizeTerm(key) == normQ) {
+                    expanded += key
+                    expanded += aliases
+                }
+            }
+            if (normQ.length == 2 && normQ[0] in YELL_COLORS_KO && (normQ[1] == '엘' || normQ[1] == '옐')) {
+                val color = normQ[0]
+                expanded += listOf("$color 엘", "$color 옐", "${color}엘", "${color}옐")
+            }
+        }
+        if (trimmed.endsWith(" 엘")) {
+            val prefix = trimmed.removeSuffix(" 엘").trim()
+            if (prefix.isNotEmpty()) {
+                expanded += "$prefix 옐"
+            }
+        } else if (trimmed.endsWith(" 옐")) {
+            val prefix = trimmed.removeSuffix(" 옐").trim()
+            if (prefix.isNotEmpty()) {
+                expanded += "$prefix 엘"
             }
         }
         return uniqueTerms(expanded)

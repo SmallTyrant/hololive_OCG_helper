@@ -307,6 +307,77 @@ class StorageSafetyTests(unittest.TestCase):
                 rows = app_db.query_exact(conn, q)
                 self.assertTrue(rows, f"Expected exact matches for {q!r}")
 
+    def test_query_exact_matches_yell_and_word_card_names_without_effect_noise(self):
+        with closing(sqlite3.connect(":memory:")) as conn:
+            self.addCleanup(app_db.clear_conn_cache, conn)
+            conn.row_factory = sqlite3.Row
+            conn.executescript(
+                """
+                CREATE TABLE prints(print_id INTEGER PRIMARY KEY, card_number TEXT, name_ja TEXT, card_type TEXT);
+                CREATE TABLE card_texts_ko(print_id INTEGER PRIMARY KEY, name TEXT, effect_text TEXT);
+                CREATE TABLE card_texts_ja(print_id INTEGER PRIMARY KEY, name TEXT, effect_text TEXT);
+                CREATE TABLE tags(tag_id INTEGER PRIMARY KEY, tag TEXT, normalized TEXT);
+                CREATE TABLE tags_ko(tag_id INTEGER PRIMARY KEY, tag TEXT, normalized TEXT);
+                CREATE TABLE print_tags(print_id INTEGER, tag_id INTEGER);
+                INSERT INTO prints VALUES(1, 'hY01-001', '白エール', '옐');
+                INSERT INTO prints VALUES(2, 'hY01-002', '白エール', '');
+                INSERT INTO prints VALUES(3, 'hBP02-014', '白銀ノエル', '홀로멤');
+                INSERT INTO prints VALUES(4, 'hBP01-021', 'ときのそら', '홀로멤');
+                INSERT INTO prints VALUES(5, 'hBP06-086', '愛情いっぱい召し上がれ♪', '서포트 / 이벤트');
+                INSERT INTO prints VALUES(6, 'hBP01-099', 'サポーター', '서포트 / 이벤트');
+                INSERT INTO card_texts_ko VALUES(1, '백 옐', '');
+                INSERT INTO card_texts_ko VALUES(2, '백 엘', '');
+                INSERT INTO card_texts_ko VALUES(3, '시로가네 노엘', '자신의 옐 덱에서 옐을 1장 보낸다.');
+                INSERT INTO card_texts_ko VALUES(4, '토키노 소라', '시로가네 노엘이 스테이지에 있으면 드로우.');
+                INSERT INTO card_texts_ko VALUES(5, '애정 가득 드셔주세요♪ ♪', '');
+                INSERT INTO card_texts_ko VALUES(6, '응원 카드', '토키노 소라와 엘을 서포트한다.');
+                """
+            )
+            self.assertEqual([r["card_number"] for r in app_db.query_exact(conn, "엘")], ["hY01-001", "hY01-002"])
+            self.assertEqual([r["card_number"] for r in app_db.query_exact(conn, "옐")], ["hY01-001", "hY01-002"])
+            self.assertEqual([r["card_number"] for r in app_db.query_exact(conn, "백 엘")], ["hY01-001", "hY01-002"])
+            self.assertEqual([r["card_number"] for r in app_db.query_exact(conn, "백옐")], ["hY01-001", "hY01-002"])
+            self.assertEqual([r["card_number"] for r in app_db.query_exact(conn, "노엘")], ["hBP02-014"])
+            self.assertEqual([r["card_number"] for r in app_db.query_exact(conn, "소라")], ["hBP01-021"])
+            self.assertEqual([r["card_number"] for r in app_db.query_exact(conn, "토키노 소라")], ["hBP01-021"])
+            self.assertEqual([r["card_number"] for r in app_db.query_exact(conn, "애정 가득 드셔주세요")], ["hBP06-086"])
+
+    def test_query_exact_on_assets_db_finds_yell_and_card_names(self):
+        assets_db = Path(__file__).resolve().parents[1] / "app" / "assets" / "hololive_ocg.sqlite"
+        if not assets_db.exists():
+            self.skipTest("app/assets DB is missing")
+        with closing(sqlite3.connect(assets_db.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+            self.addCleanup(app_db.clear_conn_cache, conn)
+            conn.row_factory = sqlite3.Row
+            yell_rows = app_db.query_exact(conn, "엘")
+            self.assertTrue(yell_rows)
+            self.assertTrue(all(r["card_number"].upper().startswith("HY0") for r in yell_rows))
+            for q in ("옐", "소라", "토키노 소라", "노엘", "시로가네 노엘", "스이세이", "컴퓨터"):
+                rows = app_db.query_exact(conn, q)
+                self.assertTrue(rows, f"Expected exact matches for {q!r}")
+
+    def test_download_image_rejects_non_image_or_empty_payload(self):
+        from app.services import images as app_images
+
+        dest = self.root / "bad.png"
+
+        class FakeXmlResponse:
+            headers = {"Content-Type": "application/xml"}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def read(self, _size=-1):
+                return b"<Error><Code>AccessDenied</Code></Error>"
+
+        with patch.object(app_images, "urlopen", return_value=FakeXmlResponse()):
+            with self.assertRaises(ValueError):
+                app_images.download_image("https://example.com/bad.png", dest)
+        self.assertFalse(dest.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

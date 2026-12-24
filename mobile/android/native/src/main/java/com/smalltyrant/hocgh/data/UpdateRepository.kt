@@ -21,6 +21,8 @@ private const val APP_RELEASE_TAG = "install_file1"
 private const val APP_APK_ASSET_NAME = "app-release.apk"
 private const val APP_APK_DIRECT_URL = "https://github.com/$GITHUB_REPO/releases/download/$APP_RELEASE_TAG/$APP_APK_ASSET_NAME"
 private const val APP_VERSION_JSON_URL = "https://github.com/$GITHUB_REPO/releases/download/$APP_RELEASE_TAG/version.json"
+private const val LATEST_RELEASE_API = "https://api.github.com/repos/$GITHUB_REPO/releases/latest"
+private val ANDROID_TAG_REGEX = Regex("^android-v(\\d+\\.\\d+\\.\\d+)-build(\\d+)$")
 private val DB_EXTENSIONS = listOf(".sqlite", ".sqlite3", ".db")
 
 data class ReleaseDbInfo(
@@ -48,6 +50,7 @@ data class ReleaseApkInfo(
     val assetUpdatedAt: String,
     val versionName: String,
     val versionCode: Long,
+    val apkSha256: String = "",
 )
 
 class UpdateRepository {
@@ -68,17 +71,112 @@ class UpdateRepository {
     }
 
     fun fetchLatestApkInfo(): ReleaseApkInfo {
-        return runCatching {
-            fetchVersionJsonApkInfo()
-        }.getOrElse {
-            ReleaseApkInfo(
-                tag = APP_RELEASE_TAG,
-                assetName = APP_APK_ASSET_NAME,
-                assetUrl = APP_APK_DIRECT_URL,
-                assetUpdatedAt = "",
-                versionName = "1.0",
-                versionCode = 100,
-            )
+        val fromVersionJson = runCatching { fetchVersionJsonApkInfo() }.getOrNull()
+        val fromLatestRelease = runCatching { fetchLatestGitHubReleaseApkInfo() }.getOrNull()
+        val candidates = listOfNotNull(fromVersionJson, fromLatestRelease)
+        if (candidates.isNotEmpty()) {
+            return candidates.maxWithOrNull(
+                compareBy<ReleaseApkInfo> { it.versionCode }
+                    .thenBy { if (it.tag == APP_RELEASE_TAG) 1 else 0 },
+            )!!
+        }
+        return ReleaseApkInfo(
+            tag = APP_RELEASE_TAG,
+            assetName = APP_APK_ASSET_NAME,
+            assetUrl = APP_APK_DIRECT_URL,
+            assetUpdatedAt = "",
+            versionName = "1.0",
+            versionCode = 100,
+        )
+    }
+
+    fun downloadApk(
+        apkInfo: ReleaseApkInfo,
+        targetApkFile: File,
+        onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit = { _, _ -> },
+    ): File {
+        val url = apkInfo.assetUrl.trim().ifBlank { APP_APK_DIRECT_URL }
+        val parent = targetApkFile.parentFile ?: throw IOException("APK target directory is null")
+        parent.mkdirs()
+        val tempFile = File.createTempFile("hocg-apk-", ".download", parent)
+
+        try {
+            val request = Request.Builder()
+                .url(url)
+                .header("User-Agent", "hOCG_H/1.1")
+                .header("Accept", "application/octet-stream")
+                .build()
+
+            val digest = MessageDigest.getInstance("SHA-256")
+            var downloadedBytes = 0L
+
+            http.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    throw IOException("APK HTTP ${response.code}")
+                }
+                val body = response.body ?: throw IOException("APK 응답 본문이 비어 있습니다.")
+                val totalBytes = body.contentLength()
+                onProgress(0L, totalBytes)
+
+                var lastReportedBytes = 0L
+                tempFile.outputStream().use { output ->
+                    body.byteStream().use { input ->
+                        val buffer = ByteArray(64 * 1024)
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read < 0) break
+                            if (read == 0) continue
+                            output.write(buffer, 0, read)
+                            digest.update(buffer, 0, read)
+                            downloadedBytes += read
+                            if (downloadedBytes - lastReportedBytes >= 128 * 1024) {
+                                lastReportedBytes = downloadedBytes
+                                onProgress(downloadedBytes, totalBytes)
+                            }
+                        }
+                    }
+                    output.flush()
+                }
+                onProgress(downloadedBytes, totalBytes)
+            }
+
+            if (downloadedBytes <= 0L || tempFile.length() <= 4L) {
+                throw IOException("다운로드된 APK 파일이 비어 있습니다.")
+            }
+
+            FileInputStream(tempFile).use { input ->
+                val magic = ByteArray(4)
+                val read = input.read(magic)
+                val isZip = read == 4 &&
+                    magic[0] == 0x50.toByte() &&
+                    magic[1] == 0x4B.toByte() &&
+                    magic[2] == 0x03.toByte() &&
+                    magic[3] == 0x04.toByte()
+                if (!isZip) {
+                    throw IOException("유효한 APK 패키지가 아닙니다.")
+                }
+            }
+
+            val expectedSha = normalizeHash(apkInfo.apkSha256)
+            if (expectedSha.length == 64) {
+                val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
+                if (!actualSha.equals(expectedSha, ignoreCase = true)) {
+                    throw IOException("APK 무결성(SHA-256) 검증에 실패했습니다.")
+                }
+            }
+
+            java.io.RandomAccessFile(tempFile, "rw").use { it.fd.sync() }
+            runCatching {
+                Os.rename(tempFile.absolutePath, targetApkFile.absolutePath)
+            }.onFailure {
+                tempFile.copyTo(targetApkFile, overwrite = true)
+                tempFile.delete()
+            }
+            return targetApkFile
+        } finally {
+            if (tempFile.exists()) {
+                tempFile.delete()
+            }
         }
     }
 
@@ -256,6 +354,52 @@ class UpdateRepository {
             assetUpdatedAt = payload.optString("updatedAt", ""),
             versionName = versionName,
             versionCode = versionCode,
+            apkSha256 = normalizeHash(payload.optString("apkSha256", "")),
+        )
+    }
+
+    private fun fetchLatestGitHubReleaseApkInfo(): ReleaseApkInfo {
+        val payload = fetchReleasePayload(LATEST_RELEASE_API)
+        val tag = payload.optString("tag_name", "").trim()
+        val assets = payload.optJSONArray("assets") ?: JSONArray()
+
+        var apkName = ""
+        var apkUrl = ""
+        var apkUpdatedAt = ""
+        var apkDigest = ""
+
+        for (i in 0 until assets.length()) {
+            val item = assets.optJSONObject(i) ?: continue
+            val name = item.optString("name", "")
+            val url = item.optString("browser_download_url", "")
+            if (url.isNotBlank() && (name == APP_APK_ASSET_NAME || name.endsWith(".apk", ignoreCase = true))) {
+                apkName = name
+                apkUrl = url
+                apkUpdatedAt = item.optString("updated_at", "")
+                apkDigest = normalizeHash(item.optString("digest", ""))
+                if (name == APP_APK_ASSET_NAME) break
+            }
+        }
+
+        if (apkUrl.isBlank()) {
+            throw IOException("No APK asset in latest release")
+        }
+
+        val tagMatch = ANDROID_TAG_REGEX.matchEntire(tag)
+        val versionName = tagMatch?.groupValues?.getOrNull(1).orEmpty().ifBlank {
+            tag.removePrefix("android-v").removePrefix("v").substringBefore("-").ifBlank { "1.0" }
+        }
+        val versionCode = tagMatch?.groupValues?.getOrNull(2)?.toLongOrNull()
+            ?: versionCodeFromName(versionName)
+
+        return ReleaseApkInfo(
+            tag = tag.ifBlank { APP_RELEASE_TAG },
+            assetName = apkName.ifBlank { APP_APK_ASSET_NAME },
+            assetUrl = apkUrl,
+            assetUpdatedAt = apkUpdatedAt,
+            versionName = versionName,
+            versionCode = versionCode,
+            apkSha256 = apkDigest,
         )
     }
 

@@ -1836,14 +1836,16 @@ struct ContentView: View {
                             searchDropdownOpen.toggle()
                         } label: {
                             HStack(spacing: 3) {
-                                Text("목록 \(viewModel.state.results.count)건")
+                                Text(searchDropdownOpen ? "목록 접기 (\(viewModel.state.results.count))" : "목록 펼침 (\(viewModel.state.results.count))")
                                     .font(.caption.weight(.semibold))
                                 Image(systemName: searchDropdownOpen ? "chevron.up" : "chevron.down")
                                     .font(.caption2)
                             }
                             .foregroundColor(.accentColor)
-                            .padding(.horizontal, 8)
+                            .padding(.horizontal, 10)
                             .padding(.vertical, 4)
+                            .background(Color.accentColor.opacity(0.14), in: Capsule())
+                            .overlay(Capsule().stroke(Color.accentColor.opacity(0.45), lineWidth: 1))
                         }
                         .buttonStyle(.plain)
                     }
@@ -1858,26 +1860,45 @@ struct ContentView: View {
 
             // 본문: 독립 검색 목록 섹션 + 분리된 히어로/효과 상세 영역
             VStack(spacing: 0) {
-                if searchDropdownOpen && (!viewModel.state.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !viewModel.state.results.isEmpty) {
+                if !viewModel.state.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !viewModel.state.results.isEmpty {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
                             Text("검색 목록 (\(viewModel.state.results.count)건)")
                                 .font(.caption.weight(.bold))
                             Spacer()
-                            Button("접기") {
-                                searchDropdownOpen = false
+                            Button {
+                                searchDropdownOpen.toggle()
+                            } label: {
+                                HStack(spacing: 3) {
+                                    Text(searchDropdownOpen ? "접기" : "펼침")
+                                        .font(.caption.weight(.bold))
+                                    Image(systemName: searchDropdownOpen ? "chevron.up" : "chevron.down")
+                                        .font(.caption2)
+                                }
+                                .foregroundColor(.accentColor)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .background(Color.accentColor.opacity(0.15), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(Color.accentColor.opacity(0.45), lineWidth: 1))
                             }
-                            .font(.caption.weight(.semibold))
+                            .buttonStyle(.plain)
                         }
-                        Divider()
-                        if viewModel.state.results.isEmpty {
-                            Text(viewModel.state.searchMode == .exact ? "정확 일치 검색 결과가 없습니다." : "검색 결과가 없습니다.")
-                                .font(.footnote)
-                                .foregroundColor(.secondary)
-                                .padding(.vertical, 8)
-                        } else {
-                            resultsList
-                                .frame(maxWidth: .infinity, maxHeight: 200, alignment: .top)
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            searchDropdownOpen.toggle()
+                        }
+
+                        if searchDropdownOpen {
+                            Divider()
+                            if viewModel.state.results.isEmpty {
+                                Text(viewModel.state.searchMode == .exact ? "정확 일치 검색 결과가 없습니다." : "검색 결과가 없습니다.")
+                                    .font(.footnote)
+                                    .foregroundColor(.secondary)
+                                    .padding(.vertical, 8)
+                            } else {
+                                resultsList
+                                    .frame(maxWidth: .infinity, maxHeight: 200, alignment: .top)
+                            }
                         }
                     }
                     .padding(8)
@@ -1977,33 +1998,7 @@ struct ContentView: View {
                 }
             }
 
-            if !recentCards.isEmpty {
-                Divider()
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        Text("최근")
-                            .font(.caption2)
-                            .foregroundColor(.secondary)
-                        ForEach(recentCards) { item in
-                            let active = viewModel.state.selectedPrintId == item.printId
-                            let label = item.cardNumber.isEmpty ? displayName(for: item) : item.cardNumber
-                            Button {
-                                pickCard(item.printId)
-                            } label: {
-                                Text(label)
-                                    .font(.caption2.weight(active ? .bold : .regular))
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 4)
-                                    .background(active ? Color.accentColor.opacity(0.22) : Color(.secondarySystemBackground), in: Capsule())
-                                    .overlay(Capsule().stroke(active ? Color.accentColor : Color(.separator), lineWidth: 1))
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                }
-            }
+
         }
     }
 
@@ -2161,7 +2156,7 @@ struct ContentView: View {
         let options = viewModel.state.selectedIllustrations
         if options.count > 1 {
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
+                HStack(spacing: 6) {
                     ForEach(options) { option in
                         let selected = option.rarity == viewModel.state.selectedRarity
                         Button {
@@ -2169,12 +2164,18 @@ struct ContentView: View {
                             viewModel.onSelectIllustration(rarity: option.rarity, imageURL: imageURL)
                         } label: {
                             Text(option.rarity)
-                                .font(.caption.bold())
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 5)
-                                .background(selected ? Color.accentColor : Color.secondary.opacity(0.16))
-                                .foregroundColor(selected ? .white : .primary)
-                                .clipShape(Capsule())
+                                .font(.caption2.weight(selected ? .bold : .medium))
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .background(
+                                    selected ? Color.accentColor.opacity(0.22) : Color(.secondarySystemBackground),
+                                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .stroke(selected ? Color.accentColor : Color(.separator), lineWidth: 1)
+                                )
+                                .foregroundColor(selected ? .accentColor : .primary)
                         }
                         .buttonStyle(.plain)
                     }

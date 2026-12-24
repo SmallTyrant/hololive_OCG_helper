@@ -69,6 +69,14 @@ class AppPathsTest {
         )
 
         assertTrue(packageInfo.requestedPermissions?.contains(Manifest.permission.ACCESS_NETWORK_STATE) == true)
+        assertTrue(packageInfo.requestedPermissions?.contains(Manifest.permission.REQUEST_INSTALL_PACKAGES) == true)
+    }
+
+    @Test
+    fun `downloaded apk path is inside updates cache directory`() {
+        val apkFile = paths.downloadedApkFile()
+        assertEquals("app-release.apk", apkFile.name)
+        assertEquals("updates", apkFile.parentFile?.name)
     }
 
     @Test

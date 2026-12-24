@@ -180,15 +180,64 @@ def _build_tag_joins(conn: sqlite3.Connection) -> str | None:
     _JOIN_CACHE[key] = None
     return None
 
+_EXACT_YELL_ALIASES: dict[str, list[str]] = {
+    "엘": ["옐", "エール", "yell"],
+    "옐": ["엘", "エール", "yell"],
+    "エール": ["옐", "엘", "yell"],
+    "yell": ["옐", "엘", "エール"],
+}
+_YELL_COLORS_KO = ("백", "적", "청", "녹", "자", "황")
+_WORD_BOUNDARY_SEPARATORS = (
+    "・", "!", "！", "?", "？", "♪", "「", "」", "『", "』",
+    "(", ")", "[", "]", ",", ".", "/", "-", "_",
+)
+
+
+def _escape_like(value: str) -> str:
+    return (value or "").replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _normalize_word_search_term(text: str) -> str:
+    out = (text or "").strip().lower()
+    for ch in ("\t", "\n", "\r", *_WORD_BOUNDARY_SEPARATORS):
+        out = out.replace(ch, " ")
+    return " ".join(out.split())
+
+
+def _sql_word_boundary_expr(column: str) -> str:
+    expr = f"LOWER(COALESCE({column},''))"
+    for fn in ("char(9)", "char(10)", "char(13)"):
+        expr = f"REPLACE({expr}, {fn}, ' ')"
+    for ch in _WORD_BOUNDARY_SEPARATORS:
+        expr = f"REPLACE({expr}, '{ch}', ' ')"
+    expr = f"REPLACE(REPLACE(REPLACE(TRIM({expr}), '  ', ' '), '  ', ' '), '  ', ' ')"
+    return f"(' ' || {expr} || ' ')"
+
+
 def _build_exact_search_terms(q: str) -> list[str]:
-    base_terms = _unique_terms([q])
+    trimmed = (q or "").strip()
+    base_terms = _unique_terms([trimmed])
     expanded = list(base_terms)
-    norm_q = _normalize_term(q)
+    norm_q = _normalize_term(trimmed)
     if norm_q:
         for key, values in TAG_ALIAS.items():
             alias_terms = [key, *values]
             if any(_normalize_term(alias) == norm_q for alias in alias_terms):
                 expanded.extend(alias_terms)
+        for key, values in _EXACT_YELL_ALIASES.items():
+            if _normalize_term(key) == norm_q:
+                expanded.extend([key, *values])
+        if len(norm_q) == 2 and norm_q[0] in _YELL_COLORS_KO and norm_q[1] in ("엘", "옐"):
+            color = norm_q[0]
+            expanded.extend([f"{color} 엘", f"{color} 옐", f"{color}엘", f"{color}옐"])
+    if trimmed.endswith(" 엘"):
+        prefix = trimmed[:-2].strip()
+        if prefix:
+            expanded.append(f"{prefix} 옐")
+    elif trimmed.endswith(" 옐"):
+        prefix = trimmed[:-2].strip()
+        if prefix:
+            expanded.append(f"{prefix} 엘")
     return _unique_terms(expanded)
 
 
@@ -321,8 +370,8 @@ def query_suggest(conn: sqlite3.Connection, q: str, limit: int | None = None) ->
 def query_exact(conn: sqlite3.Connection, q: str, limit: int | None = None) -> list[dict]:
     """
     정확 검색 모드:
-    - 태그(tags/tags_ko tag/normalized 및 TAG_ALIAS 정확 별칭), 카드번호, 이름(일/한) "정확 일치"만 반환
-    - LIKE/부분 일치, 효과문 전문 검색은 수행하지 않음
+    - 태그(tags/tags_ko tag/normalized 및 TAG_ALIAS 정확 별칭), 카드번호, 이름(일/한 전체 및 어절 정확 일치), 카드타입 정확 일치 반환
+    - 효과문 전문 검색은 수행하지 않음
     """
     q = (q or "").strip()
     if not q:
@@ -330,6 +379,8 @@ def query_exact(conn: sqlite3.Connection, q: str, limit: int | None = None) -> l
 
     exact_terms = _build_exact_search_terms(q)
     normalized_terms = _unique_terms([_normalize_term(term) for term in exact_terms])
+    word_terms = _unique_terms([_normalize_word_search_term(term) for term in exact_terms])
+    has_card_type = "card_type" in _cols(conn, "prints")
     joins = _build_tag_joins(conn)
     if joins:
         has_tags_ko = _has_tags_ko_join(conn)
@@ -357,6 +408,17 @@ def query_exact(conn: sqlite3.Connection, q: str, limit: int | None = None) -> l
             if has_tags_ko:
                 sql += " OR (tk.tag IS NOT NULL AND (LOWER(COALESCE(tk.tag,'')) = LOWER(?) OR LOWER(COALESCE(tk.normalized,'')) = LOWER(?)))"
                 params += [term, term]
+            if has_card_type:
+                sql += " OR LOWER(TRIM(COALESCE(p.card_type,''))) = LOWER(?)"
+                params.append(term)
+
+        if word_terms:
+            word_name_ko = _sql_word_boundary_expr("ko.name")
+            word_name_ja = _sql_word_boundary_expr("p.name_ja")
+            for w_term in word_terms:
+                pattern = f"% {_escape_like(w_term)} %"
+                sql += f" OR {word_name_ko} LIKE ? ESCAPE '\\' OR {word_name_ja} LIKE ? ESCAPE '\\'"
+                params += [pattern, pattern]
 
         if normalized_terms:
             norm_card_number = _sql_normalize_expr("p.card_number")
@@ -399,7 +461,18 @@ def query_exact(conn: sqlite3.Connection, q: str, limit: int | None = None) -> l
         OR LOWER(COALESCE(p.name_ja,'')) = LOWER(?)
         OR LOWER(COALESCE(ko.name,'')) = LOWER(?)
     """
-    params: list[object] = [q, q, q]
+    params = [q, q, q]
+    if has_card_type:
+        for term in exact_terms:
+            sql += " OR LOWER(TRIM(COALESCE(p.card_type,''))) = LOWER(?)"
+            params.append(term)
+    if word_terms:
+        word_name_ko = _sql_word_boundary_expr("ko.name")
+        word_name_ja = _sql_word_boundary_expr("p.name_ja")
+        for w_term in word_terms:
+            pattern = f"% {_escape_like(w_term)} %"
+            sql += f" OR {word_name_ko} LIKE ? ESCAPE '\\' OR {word_name_ja} LIKE ? ESCAPE '\\'"
+            params += [pattern, pattern]
     if normalized_terms:
         norm_card_number = _sql_normalize_expr("p.card_number")
         norm_name_ja = _sql_normalize_expr("p.name_ja")
