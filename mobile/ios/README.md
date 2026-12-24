@@ -67,7 +67,7 @@ final class DatabaseProvider {
 
 ## Flet 동작 대응 네이티브 소스
 `app/ui.py`와 기능을 맞춘 최신 Swift 레퍼런스는 아래 경로에 있습니다.
-- `/Users/perlihite/Desktop/hololive_OCG_helper/mobile/ios/native`
+- `mobile/ios/native`
 
 ## 실행 가능한 iOS 프로젝트
-- `/Users/perlihite/Desktop/hololive_OCG_helper/mobile/ios/native-app`
+- `mobile/ios/native-app`

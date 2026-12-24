@@ -1,7 +1,7 @@
 # Android Native App Project
 
 실행 가능한 Android Studio/Gradle 프로젝트입니다.
-실제 앱 로직은 `/Users/perlihite/Desktop/hololive_OCG_helper/mobile/android/native/src/main/java`를 소스셋으로 직접 참조합니다.
+실제 앱 로직은 `mobile/android/native/src/main/java`를 소스셋으로 직접 참조합니다.
 
 ## 빌드 게이트 (권장)
 루트 경로에서 먼저 실행하세요.
@@ -13,16 +13,16 @@ python3 scripts/mobile_build_gate.py --target android
 
 ## 빌드
 ```bash
-cd /Users/perlihite/Desktop/hololive_OCG_helper/mobile/android/native-app
+cd mobile/android/native-app
 cat > local.properties <<'EOP'
-sdk.dir=/Users/perlihite/Library/Android/sdk
+sdk.dir=$HOME/Library/Android/sdk
 EOP
 JAVA_HOME=$(/usr/libexec/java_home -v 17) ./gradlew assembleDebug
 ```
 
 ## DB 에셋 처리
-- 빌드 시 `data/hololive_ocg.sqlite`가 있으면 `app/src/main/assets/hololive_ocg.sqlite`로 자동 복사됩니다.
-- 저장소 정책상 DB 파일은 커밋하지 않습니다.
+- 모바일 빌드(APK/AAB)에는 `hololive_ocg.sqlite`를 번들링하지 않습니다.
+- 앱 첫 실행 및 수동 갱신 시 GitHub Releases(`DB` 태그)에서 DB를 내려받습니다.
 
 ## APK 산출물
 - `app/build/outputs/apk/debug/app-debug.apk`
@@ -30,7 +30,7 @@ JAVA_HOME=$(/usr/libexec/java_home -v 17) ./gradlew assembleDebug
 ## Release APK 서명
 1. 키스토어 생성 (최초 1회):
 ```bash
-cd /Users/perlihite/Desktop/hololive_OCG_helper/mobile/android/native-app
+cd mobile/android/native-app
 keytool -genkeypair -v \
   -keystore hocg-release.jks \
   -alias hocg \
@@ -47,8 +47,8 @@ keyPassword=YOUR_KEY_PASSWORD
 
 3. 서명된 release APK 빌드:
 ```bash
-cd /Users/perlihite/Desktop/hololive_OCG_helper/mobile/android/native-app
-JAVA_HOME=$(/usr/libexec/java_home -v 17) ./gradlew clean assembleRelease
+cd mobile/android/native-app
+JAVA_HOME=$(/usr/libexec/java_home -v 17) ./gradlew assembleRelease
 ```
 
 4. 산출물:

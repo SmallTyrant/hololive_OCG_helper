@@ -77,7 +77,7 @@ class DeckStorage(private val paths: AppPaths) {
     private fun replaceAtomically(source: File, target: File) {
         val renamedByOs = runCatching {
             Os.rename(source.absolutePath, target.absolutePath)
-            true
+            !source.exists() && target.exists()
         }.getOrDefault(false)
         if (renamedByOs) return
         runCatching {

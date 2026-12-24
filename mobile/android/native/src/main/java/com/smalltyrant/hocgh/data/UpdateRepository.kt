@@ -160,9 +160,11 @@ class UpdateRepository {
             }
 
             java.io.RandomAccessFile(tempFile, "rw").use { it.fd.sync() }
-            runCatching {
+            val renamed = runCatching {
                 Os.rename(tempFile.absolutePath, targetApkFile.absolutePath)
-            }.onFailure {
+                !tempFile.exists() && targetApkFile.exists()
+            }.getOrDefault(false)
+            if (!renamed) {
                 tempFile.copyTo(targetApkFile, overwrite = true)
                 tempFile.delete()
             }
@@ -503,7 +505,17 @@ class UpdateRepository {
         if (sidecars.any { it.exists() }) throw IOException("DB has active journal files")
         java.io.RandomAccessFile(source, "rw").use { it.fd.sync() }
         // Same-directory rename replaces atomically; never delete the working DB first.
-        Os.rename(source.absolutePath, target.absolutePath)
+        val renamed = runCatching {
+            Os.rename(source.absolutePath, target.absolutePath)
+            !source.exists() && target.exists()
+        }.getOrDefault(false)
+        if (!renamed) {
+            java.nio.file.Files.move(
+                source.toPath(),
+                target.toPath(),
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+            )
+        }
         target.setLastModified(System.currentTimeMillis())
     }
 }

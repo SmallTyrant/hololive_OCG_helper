@@ -37,13 +37,14 @@ backups/
 _tmp_*
 tools/_tmp_*.py
 
-# Local runtime DBs, image caches, and temp SQLite sidecars
+# Local runtime DBs, image caches, and manual CSV inputs
 data/images/
 data/*.sqlite
 data/*.sqlite1
 data/*.sqlite-*
 data/*.db
 data/data.zip
+data/ko_input.csv
 data/pack_verification_sources/
 data/pack_verification_backups/
 *.sqlite1
@@ -59,11 +60,24 @@ mobile/android/native-app/keystore.properties
 .env
 .env.*
 
-# Local personal / agent scratch docs
+# Local-only launchers, AI rules/prompts, internal docs, and one-off reports
 .DS_Store
 .cursorrules
+/*.cmd
+/scripts/*.bat
+/scripts/*.ps1
+/scripts/git_ship.py
+/AGENTS.md
+/skills/
 실수.md
 CLAUDE.md
 bootstrap_opencode_parallel_final_ko.sh
 /docs/*.docx
-/docs/[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9].md
+/docs/*.md
+/docs/mobile_ui_preview*
+/tools/*.md
+/tools/reports/
+/tools/fix_card_texts_ko.sql
+/tools/complete_requested_packs.py
+/tools/migrate_tags_split.py
+/tools/test_db_download.swift

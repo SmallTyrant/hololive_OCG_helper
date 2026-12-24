@@ -1,7 +1,7 @@
 # iOS Native App Project
 
 실행 가능한 Xcode 프로젝트입니다.
-실제 앱 로직은 `/Users/perlihite/Desktop/hololive_OCG_helper/mobile/ios/native/Sources/HocgNative`를 직접 참조합니다.
+실제 앱 로직은 `mobile/ios/native/Sources/HocgNative`를 직접 참조합니다.
 
 ## 빌드 게이트 (권장)
 루트 경로에서 먼저 실행하세요.
@@ -23,19 +23,19 @@ python3 tools/check_ko_coverage.py --db app/assets/hololive_ocg.sqlite
 
 ## 프로젝트 재생성
 ```bash
-cd /Users/perlihite/Desktop/hololive_OCG_helper/mobile/ios/native-app
+cd mobile/ios/native-app
 xcodegen generate
 ```
 
 ## 빌드
 ```bash
-cd /Users/perlihite/Desktop/hololive_OCG_helper/mobile/ios/native-app
+cd mobile/ios/native-app
 xcodebuild -project HocgNative.xcodeproj -scheme HocgNative -destination 'generic/platform=iOS Simulator' build
 ```
 
 ## 사이드로드(서명 + IPA 생성)
 ```bash
-cd /Users/perlihite/Desktop/hololive_OCG_helper/mobile/ios/native-app
+cd mobile/ios/native-app
 TEAM_ID=<YOUR_TEAM_ID> BUNDLE_ID=com.smalltyrant.hocg.native ./scripts/build_sideload.sh
 ```
 
@@ -47,7 +47,7 @@ TEAM_ID=<YOUR_TEAM_ID> BUNDLE_ID=com.smalltyrant.hocg.native DEVICE_ID=<UDID> ./
 
 ## TestFlight(App Store Connect)용 IPA 생성
 ```bash
-cd /Users/perlihite/Desktop/hololive_OCG_helper/mobile/ios/native-app
+cd mobile/ios/native-app
 TEAM_ID=<YOUR_TEAM_ID> \
 BUNDLE_ID=com.smalltyrant.hocg.native \
 BUILD_NUMBER=<NEW_BUILD_NUMBER> \
