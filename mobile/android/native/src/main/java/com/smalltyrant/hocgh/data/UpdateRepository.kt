@@ -71,23 +71,17 @@ class UpdateRepository {
     }
 
     fun fetchLatestApkInfo(): ReleaseApkInfo {
-        val fromVersionJson = runCatching { fetchVersionJsonApkInfo() }.getOrNull()
-        val fromLatestRelease = runCatching { fetchLatestGitHubReleaseApkInfo() }.getOrNull()
-        val candidates = listOfNotNull(fromVersionJson, fromLatestRelease)
+        val versionJsonResult = runCatching { fetchVersionJsonApkInfo() }
+        val latestReleaseResult = runCatching { fetchLatestGitHubReleaseApkInfo() }
+        val candidates = listOfNotNull(versionJsonResult.getOrNull(), latestReleaseResult.getOrNull())
         if (candidates.isNotEmpty()) {
             return candidates.maxWithOrNull(
                 compareBy<ReleaseApkInfo> { it.versionCode }
                     .thenBy { if (it.tag == APP_RELEASE_TAG) 1 else 0 },
             )!!
         }
-        return ReleaseApkInfo(
-            tag = APP_RELEASE_TAG,
-            assetName = APP_APK_ASSET_NAME,
-            assetUrl = APP_APK_DIRECT_URL,
-            assetUpdatedAt = "",
-            versionName = "1.0",
-            versionCode = 100,
-        )
+        val cause = versionJsonResult.exceptionOrNull() ?: latestReleaseResult.exceptionOrNull()
+        throw IOException("최신 앱 버전 정보를 확인하지 못했습니다.", cause)
     }
 
     fun downloadApk(
@@ -510,5 +504,6 @@ class UpdateRepository {
         java.io.RandomAccessFile(source, "rw").use { it.fd.sync() }
         // Same-directory rename replaces atomically; never delete the working DB first.
         Os.rename(source.absolutePath, target.absolutePath)
+        target.setLastModified(System.currentTimeMillis())
     }
 }

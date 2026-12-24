@@ -4,10 +4,19 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 import csv
-import sqlite3
 from datetime import datetime
 from pathlib import Path
+import sqlite3
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from app.services.sqlite_store import replace_database
 
 
 def now_iso() -> str:
@@ -39,61 +48,73 @@ def resolve_print_id(conn: sqlite3.Connection, row: dict[str, str]) -> int | Non
 
 
 def import_csv(db_path: str, csv_path: str) -> None:
-    conn = sqlite3.connect(db_path)
-    conn.row_factory = sqlite3.Row
-    include_source = has_source_column(conn)
-
+    target = Path(db_path)
+    if not target.exists():
+        raise FileNotFoundError(db_path)
     p = Path(csv_path)
     if not p.exists():
         raise FileNotFoundError(csv_path)
 
-    updated = 0
     with p.open("r", newline="", encoding="utf-8") as f:
-        r = csv.DictReader(f)
-        for row in r:
-            pid = resolve_print_id(conn, row)
-            if pid is None:
-                continue
+        csv_rows = list(csv.DictReader(f))
 
-            ko_name = (row.get("ko_name") or "").strip()
-            ko_text = (row.get("ko_text") or "").strip()
-            ko_memo = (row.get("ko_memo") or "").strip()
+    updated = 0
+    with tempfile.TemporaryDirectory(prefix="hocg_ko_csv_") as tmp_dir:
+        staged = Path(tmp_dir) / "staged.sqlite"
+        with closing(sqlite3.connect(target.resolve().as_uri() + "?mode=ro", uri=True)) as src:
+            with closing(sqlite3.connect(staged)) as dst:
+                src.backup(dst)
 
-            if not (ko_name or ko_text or ko_memo):
-                continue
+        with closing(sqlite3.connect(staged)) as conn:
+            conn.row_factory = sqlite3.Row
+            include_source = has_source_column(conn)
+            with conn:
+                for row in csv_rows:
+                    pid = resolve_print_id(conn, row)
+                    if pid is None:
+                        continue
 
-            ts = now_iso()
-            if include_source:
-                conn.execute(
-                    """
-                    INSERT INTO card_texts_ko(print_id, name, effect_text, memo, source, updated_at)
-                    VALUES(?, ?, ?, ?, 'manual', ?)
-                    ON CONFLICT(print_id) DO UPDATE SET
-                      name=excluded.name,
-                      effect_text=excluded.effect_text,
-                      memo=excluded.memo,
-                      source='manual',
-                      updated_at=excluded.updated_at
-                    """,
-                    (pid, ko_name, ko_text, ko_memo, ts),
-                )
-            else:
-                conn.execute(
-                    """
-                    INSERT INTO card_texts_ko(print_id, name, effect_text, memo, updated_at)
-                    VALUES(?, ?, ?, ?, ?)
-                    ON CONFLICT(print_id) DO UPDATE SET
-                      name=excluded.name,
-                      effect_text=excluded.effect_text,
-                      memo=excluded.memo,
-                      updated_at=excluded.updated_at
-                    """,
-                    (pid, ko_name, ko_text, ko_memo, ts),
-                )
-            updated += 1
+                    ko_name = (row.get("ko_name") or "").strip()
+                    ko_text = (row.get("ko_text") or "").strip()
+                    ko_memo = (row.get("ko_memo") or "").strip()
+                    if not (ko_name or ko_text or ko_memo):
+                        continue
 
-    conn.commit()
-    conn.close()
+                    ts = now_iso()
+                    if include_source:
+                        conn.execute(
+                            """
+                            INSERT INTO card_texts_ko(print_id, name, effect_text, memo, source, updated_at)
+                            VALUES(?, ?, ?, ?, 'manual', ?)
+                            ON CONFLICT(print_id) DO UPDATE SET
+                              name=excluded.name,
+                              effect_text=excluded.effect_text,
+                              memo=excluded.memo,
+                              source='manual',
+                              updated_at=excluded.updated_at
+                            """,
+                            (pid, ko_name, ko_text, ko_memo, ts),
+                        )
+                    else:
+                        conn.execute(
+                            """
+                            INSERT INTO card_texts_ko(print_id, name, effect_text, memo, updated_at)
+                            VALUES(?, ?, ?, ?, ?)
+                            ON CONFLICT(print_id) DO UPDATE SET
+                              name=excluded.name,
+                              effect_text=excluded.effect_text,
+                              memo=excluded.memo,
+                              updated_at=excluded.updated_at
+                            """,
+                            (pid, ko_name, ko_text, ko_memo, ts),
+                        )
+                    updated += 1
+
+            if conn.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+                raise RuntimeError("Staged DB failed integrity check")
+
+        replace_database(staged, target)
+
     print(f"[DONE] import updated={updated}")
 
 

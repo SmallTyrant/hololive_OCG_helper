@@ -421,6 +421,51 @@ class StorageSafetyTests(unittest.TestCase):
                                 self.assertEqual(ln.count("■"), 1)
                                 self.assertTrue(ln.lstrip().startswith("■"))
 
+    def test_gitignore_does_not_globally_ignore_source_extensions(self):
+        gitignore = (Path(__file__).resolve().parents[1] / ".gitignore").read_text(encoding="utf-8")
+        lines = {ln.strip() for ln in gitignore.splitlines() if ln.strip() and not ln.strip().startswith("#")}
+        for dangerous_global in ("*.py", "*.json", "*.md", "*.sh", "*.png"):
+            self.assertNotIn(dangerous_global, lines)
+        for required_ignore in ("app/build/", "mobile/android/native-app/app/build/", ".artifacts/", "*.jks", "keystore.properties"):
+            self.assertIn(required_ignore, lines)
+
+    def test_git_ship_blocks_forbidden_secret_and_build_paths(self):
+        from scripts.git_ship import find_forbidden_paths
+
+        entries = [
+            (" M", "app/ui.py"),
+            ("??", "mobile/android/native-app/hocg-release.jks"),
+            ("??", "mobile/android/native-app/keystore.properties"),
+            (" M", "app/build/flutter/pubspec.lock"),
+            ("??", "backups/tmp.sqlite"),
+            ("??", "data/hololive_ocg.sqlite"),
+            ("D ", "app/build/.hash/icons"),
+        ]
+        blocked = find_forbidden_paths(entries)
+        self.assertEqual(len(blocked), 5)
+
+    def test_import_ko_tags_preserves_original_db_on_duplicate_failure(self):
+        from tools.import_ko_tags import import_csv
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "cards.sqlite"
+            csv_path = Path(tmp) / "tags.csv"
+            with closing(sqlite3.connect(db_path)) as conn:
+                conn.execute(
+                    "CREATE TABLE tags_ko(tag_id INTEGER PRIMARY KEY AUTOINCREMENT, tag TEXT NOT NULL UNIQUE, normalized TEXT NOT NULL)"
+                )
+                conn.execute("INSERT INTO tags_ko(tag_id, tag, normalized) VALUES (1, '기존태그', '기존태그')")
+                conn.commit()
+
+            # tag_id=2 tries to insert duplicate UNIQUE tag '기존태그' after tag_id=10 succeeds -> whole import must roll back
+            csv_path.write_text("tag_id,ko_tag\n10,신규태그\n2,기존태그\n", encoding="utf-8")
+            with self.assertRaises(sqlite3.IntegrityError):
+                import_csv(str(db_path), str(csv_path))
+
+            with closing(sqlite3.connect(db_path)) as conn:
+                rows = conn.execute("SELECT tag_id, tag FROM tags_ko ORDER BY tag_id").fetchall()
+            self.assertEqual(rows, [(1, "기존태그")])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -95,6 +95,16 @@ def parse_android_versions(gradle_text: str) -> tuple[str | None, str | None]:
     name_match = re.search(r'versionName\s*=\s*(?:.*\?:\s*)?"([^"]+)"', gradle_text)
     code = code_match.group(1) if code_match else None
     name = name_match.group(1) if name_match else None
+    if not code or not name:
+        version_json_path = ANDROID_APP_MODULE_DIR.parent / "version.json"
+        if version_json_path.exists():
+            import json
+
+            data = json.loads(read_text(version_json_path))
+            if not code and data.get("versionCode") is not None:
+                code = str(data["versionCode"])
+            if not name and isinstance(data.get("versionName"), str) and data["versionName"].strip():
+                name = data["versionName"].strip()
     return code, name
 
 

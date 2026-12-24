@@ -239,6 +239,7 @@ struct ContentView: View {
     @State private var savedDecks: [SavedDeckState] = []
     @State private var deckSearchQuery = ""
     @State private var deckCandidates: [DeckCardCandidate] = []
+    @State private var deckSearchTask: Task<Void, Never>?
     @State private var showingDeckImportSheet = false
     @State private var deckImportText = ""
     @State private var deckImportMode: DeckImportMode = .holoDuel
@@ -1018,7 +1019,7 @@ struct ContentView: View {
     }
 
     private func exportHoloDeltaCodeToClipboard(_ deck: SavedDeckState) {
-        let entries = deck.entries.map { (cardNumber: $0.card.cardNumber, qty: $0.qty, card: $0.card) }
+        let entries = deck.entries.map { (cardNumber: $0.card.cardNumber, qty: $0.qty, card: $0.card.withRarity($0.selectedRarity)) }
         guard let code = DeckCodeConverter.exportHoloDelta(entries: entries, title: deck.title) else {
             showDeckToast("오시 카드가 없습니다. 덱을 확인해 주세요.")
             return
@@ -1049,7 +1050,7 @@ struct ContentView: View {
     private func exportBushiroadCodeToClipboard(_ deck: SavedDeckState) {
         Task {
             await MainActor.run { showDeckToast("부시나비에 업로드 중...") }
-            let entries = deck.entries.map { (cardNumber: $0.card.cardNumber, qty: $0.qty, card: $0.card) }
+            let entries = deck.entries.map { (cardNumber: $0.card.cardNumber, qty: $0.qty, card: $0.card.withRarity($0.selectedRarity)) }
             do {
                 let url = try await DeckCodeConverter.publishBushiDeck(
                     entries: entries,
@@ -3020,7 +3021,14 @@ struct ContentView: View {
                     .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
                     .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).stroke(Color(.separator), lineWidth: 1))
                     .onChange(of: deckSearchQuery) { _ in
-                        Task { deckCandidates = await viewModel.searchDeckCards(deckSearchQuery) }
+                        let targetQuery = deckSearchQuery
+                        deckSearchTask?.cancel()
+                        deckSearchTask = Task {
+                            let rows = await viewModel.searchDeckCards(targetQuery)
+                            if !Task.isCancelled && deckSearchQuery == targetQuery {
+                                deckCandidates = rows
+                            }
+                        }
                     }
                 Button(action: dismissKeyboard) {
                     Image(systemName: "keyboard.chevron.compact.down")

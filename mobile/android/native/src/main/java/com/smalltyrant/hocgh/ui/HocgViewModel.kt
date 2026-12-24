@@ -254,6 +254,7 @@ class HocgViewModel(application: Application) : AndroidViewModel(application) {
         val file = pendingInstallApkFile ?: return
         if (!file.exists() || file.length() <= 0L) {
             pendingInstallApkFile = null
+            pushToast("다운로드한 APK 파일을 찾을 수 없습니다. 다시 업데이트를 시도해 주세요.")
             return
         }
         if (getApplication<Application>().packageManager.canRequestPackageInstalls()) {
@@ -663,7 +664,12 @@ class HocgViewModel(application: Application) : AndroidViewModel(application) {
             val localName = localPackageInfo.versionName.orEmpty()
 
             val remoteInfo = withContext(Dispatchers.IO) {
-                updateRepository.fetchLatestApkInfo()
+                runCatching { updateRepository.fetchLatestApkInfo() }
+            }.getOrElse {
+                if (manual) {
+                    pushToast("앱 업데이트 확인 실패: 네트워크 연결을 확인해 주세요.")
+                }
+                return@launch
             }
 
             val hasNewerUpdate = remoteInfo.versionCode > localCode ||

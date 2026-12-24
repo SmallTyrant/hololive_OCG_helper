@@ -33,10 +33,17 @@ def _install_requests_shim_if_missing() -> None:
         pass
 
     class _Response:
-        def __init__(self, body: bytes, status_code: int, url: str) -> None:
+        def __init__(
+            self,
+            body: bytes,
+            status_code: int,
+            url: str,
+            headers: dict[str, str] | None = None,
+        ) -> None:
             self._body = body
             self.status_code = status_code
             self.url = url
+            self.headers = dict(headers or {})
 
         def raise_for_status(self) -> None:
             if self.status_code >= 400:
@@ -54,11 +61,13 @@ def _install_requests_shim_if_missing() -> None:
         try:
             with urlopen(req, timeout=timeout) as response:
                 status = int(getattr(response, "status", 200))
+                resp_headers = dict(getattr(response, "headers", None) or {})
                 body = response.read()
-                return _Response(body, status, url)
+                return _Response(body, status, url, resp_headers)
         except UrlHTTPError as ex:
             body = ex.read() if hasattr(ex, "read") else b""
-            return _Response(body, int(getattr(ex, "code", 500)), url)
+            err_headers = dict(getattr(ex, "headers", None) or {})
+            return _Response(body, int(getattr(ex, "code", 500)), url, err_headers)
         except URLError as ex:
             raise RequestException(str(ex)) from ex
 

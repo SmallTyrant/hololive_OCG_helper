@@ -23,6 +23,15 @@ val hasReleaseSigning =
     listOf(releaseStoreFile, releaseStorePassword, releaseKeyAlias, releaseKeyPassword)
         .all { !it.isNullOrEmpty() }
 
+val versionJsonFile = rootProject.file("version.json")
+val versionJsonText = if (versionJsonFile.exists()) versionJsonFile.readText(Charsets.UTF_8) else ""
+val defaultVersionCode = Regex("\"versionCode\"\\s*:\\s*(\\d+)")
+    .find(versionJsonText)?.groupValues?.get(1)?.toIntOrNull()
+    ?: error("versionCode not found in version.json")
+val defaultVersionName = Regex("\"versionName\"\\s*:\\s*\"([^\"]+)\"")
+    .find(versionJsonText)?.groupValues?.get(1)?.takeIf { it.isNotBlank() }
+    ?: error("versionName not found in version.json")
+
 android {
     namespace = "com.smalltyrant.hocgh"
     compileSdk = 35
@@ -31,8 +40,8 @@ android {
         applicationId = "com.smalltyrant.hocgh"
         minSdk = 26
         targetSdk = 35
-        versionCode = (project.findProperty("versionCode") as String?)?.toIntOrNull() ?: 189
-        versionName = (project.findProperty("versionName") as String?) ?: "1.2.27"
+        versionCode = (project.findProperty("versionCode") as String?)?.toIntOrNull() ?: defaultVersionCode
+        versionName = (project.findProperty("versionName") as String?) ?: defaultVersionName
     }
 
     if (hasReleaseSigning) {

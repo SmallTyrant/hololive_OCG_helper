@@ -34,23 +34,27 @@ enum DeckCodeConverter {
     /// (cardNumber, qty, card) 배열 → HoloDuel Base64 코드
     static func exportHoloDuel(entries: [(cardNumber: String, qty: Int, card: DeckCardCandidate)]) -> String? {
         var oshiID: String? = nil
-        var deckCards: [(String, Int)] = []
-        var cheerCards: [(String, Int)] = []
+        var deckOrder: [String] = []
+        var deckCounts: [String: Int] = [:]
+        var cheerOrder: [String] = []
+        var cheerCounts: [String: Int] = [:]
 
-        for (cardNumber, qty, card) in entries {
+        for (cardNumber, qty, card) in entries where qty > 0 {
             if isOshiCard(card) {
                 oshiID = cardNumber
             } else if isYellCard(card) {
-                cheerCards.append((cardNumber, qty))
+                if cheerCounts[cardNumber] == nil { cheerOrder.append(cardNumber) }
+                cheerCounts[cardNumber, default: 0] += qty
             } else {
-                deckCards.append((cardNumber, qty))
+                if deckCounts[cardNumber] == nil { deckOrder.append(cardNumber) }
+                deckCounts[cardNumber, default: 0] += qty
             }
         }
 
         guard let oshi = oshiID else { return nil }
 
-        let deckPart = deckCards.map { "\($0.0)x\($0.1)" }.joined(separator: ",")
-        let cheerPart = cheerCards.map { "\($0.0)x\($0.1)" }.joined(separator: ",")
+        let deckPart = deckOrder.compactMap { cn in deckCounts[cn].map { "\(cn)x\($0)" } }.joined(separator: ",")
+        let cheerPart = cheerOrder.compactMap { cn in cheerCounts[cn].map { "\(cn)x\($0)" } }.joined(separator: ",")
         let raw = "O:\(oshi)|D:\(deckPart)|C:\(cheerPart)"
 
         return Data(raw.utf8).base64EncodedString()
@@ -233,6 +237,7 @@ enum DeckCodeConverter {
         let proxyBaseURL = "https://hocg-deck-convert-api.onrender.com"
         let apiURL = URL(string: "\(proxyBaseURL)/view-deck")!
         var req = URLRequest(url: apiURL)
+        req.timeoutInterval = 45
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
@@ -264,7 +269,10 @@ enum DeckCodeConverter {
         var cheerList: [[String: Any]] = []
 
         for (cardNumber, qty, card) in entries {
-            let mid = manageIdLookup(card.printId).map { "\($0)" } ?? ""
+            let illustrationMid = card.illustrations
+                .first(where: { $0.rarity.caseInsensitiveCompare(card.rarity) == .orderedSame })?
+                .manageIdJp
+            let mid = (illustrationMid ?? manageIdLookup(card.printId)).map { "\($0)" } ?? ""
             let item: [String: Any] = ["card_number": cardNumber, "num": qty, "manage_id": mid]
             if isOshiCard(card) {
                 oshiList.append(item)
@@ -289,6 +297,7 @@ enum DeckCodeConverter {
         let proxyBaseURL = "https://hocg-deck-convert-api.onrender.com"
         let apiURL = URL(string: "\(proxyBaseURL)/publish-deck")!
         var req = URLRequest(url: apiURL)
+        req.timeoutInterval = 45
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
@@ -386,7 +395,7 @@ enum DeckCodeConverter {
 
     private static func deltaArtIndex(card: DeckCardCandidate) -> Int {
         guard !card.illustrations.isEmpty else { return 0 }
-        if let idx = card.illustrations.firstIndex(where: { $0.rarity == card.rarity }) {
+        if let idx = card.illustrations.firstIndex(where: { $0.rarity.caseInsensitiveCompare(card.rarity) == .orderedSame }) {
             return idx
         }
         return 0

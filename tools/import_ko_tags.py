@@ -4,9 +4,18 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 import csv
-import sqlite3
 from pathlib import Path
+import sqlite3
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from app.services.sqlite_store import replace_database
 
 
 def ensure_tags_ko(conn: sqlite3.Connection) -> None:
@@ -29,18 +38,16 @@ def normalize(tag: str) -> str:
 
 
 def import_csv(db_path: str, csv_path: str) -> None:
-    conn = sqlite3.connect(db_path)
-    conn.row_factory = sqlite3.Row
-    ensure_tags_ko(conn)
-
+    target = Path(db_path)
+    if not target.exists():
+        raise FileNotFoundError(db_path)
     p = Path(csv_path)
     if not p.exists():
         raise FileNotFoundError(csv_path)
 
-    updated = 0
+    rows_to_apply: list[tuple[int, str, str]] = []
     with p.open("r", newline="", encoding="utf-8") as f:
-        r = csv.DictReader(f)
-        for row in r:
+        for row in csv.DictReader(f):
             tag_id_raw = (row.get("tag_id") or "").strip()
             ko_tag = (row.get("ko_tag") or "").strip()
             if not tag_id_raw or not ko_tag:
@@ -49,23 +56,35 @@ def import_csv(db_path: str, csv_path: str) -> None:
                 tag_id = int(tag_id_raw)
             except ValueError:
                 continue
+            rows_to_apply.append((tag_id, ko_tag, normalize(ko_tag)))
 
-            norm = normalize(ko_tag)
-            conn.execute(
-                """
-                INSERT INTO tags_ko(tag_id, tag, normalized)
-                VALUES(?, ?, ?)
-                ON CONFLICT(tag_id) DO UPDATE SET
-                  tag=excluded.tag,
-                  normalized=excluded.normalized
-                """,
-                (tag_id, ko_tag, norm),
-            )
-            updated += 1
+    with tempfile.TemporaryDirectory(prefix="hocg_ko_tags_") as tmp_dir:
+        staged = Path(tmp_dir) / "staged.sqlite"
+        with closing(sqlite3.connect(target.resolve().as_uri() + "?mode=ro", uri=True)) as src:
+            with closing(sqlite3.connect(staged)) as dst:
+                src.backup(dst)
 
-    conn.commit()
-    conn.close()
-    print(f"[DONE] import tags_ko updated={updated}")
+        with closing(sqlite3.connect(staged)) as conn:
+            conn.row_factory = sqlite3.Row
+            with conn:
+                ensure_tags_ko(conn)
+                for tag_id, ko_tag, norm in rows_to_apply:
+                    conn.execute(
+                        """
+                        INSERT INTO tags_ko(tag_id, tag, normalized)
+                        VALUES(?, ?, ?)
+                        ON CONFLICT(tag_id) DO UPDATE SET
+                          tag=excluded.tag,
+                          normalized=excluded.normalized
+                        """,
+                        (tag_id, ko_tag, norm),
+                    )
+            if conn.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+                raise RuntimeError("Staged DB failed integrity check")
+
+        replace_database(staged, target)
+
+    print(f"[DONE] import tags_ko updated={len(rows_to_apply)}")
 
 
 def main() -> int:

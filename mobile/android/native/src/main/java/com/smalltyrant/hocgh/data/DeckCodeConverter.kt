@@ -48,20 +48,21 @@ object DeckCodeConverter {
      */
     fun exportHoloDuel(entries: List<Triple<String, Int, DeckCardCandidate>>): String? {
         var oshiId: String? = null
-        val deck = mutableListOf<HoloDuelEntry>()
-        val cheer = mutableListOf<HoloDuelEntry>()
+        val deckCounts = LinkedHashMap<String, Int>()
+        val cheerCounts = LinkedHashMap<String, Int>()
 
         for ((cn, qty, card) in entries) {
+            if (qty <= 0) continue
             when {
                 isOshi(card) -> oshiId = cn
-                isYell(card) -> cheer += HoloDuelEntry(cn, qty)
-                else         -> deck  += HoloDuelEntry(cn, qty)
+                isYell(card) -> cheerCounts[cn] = (cheerCounts[cn] ?: 0) + qty
+                else         -> deckCounts[cn]  = (deckCounts[cn] ?: 0) + qty
             }
         }
         val oshi = oshiId ?: return null
 
-        val deckPart  = deck.joinToString(",")  { "${it.cardNumber}x${it.qty}" }
-        val cheerPart = cheer.joinToString(",") { "${it.cardNumber}x${it.qty}" }
+        val deckPart  = deckCounts.entries.joinToString(",")  { "${it.key}x${it.value}" }
+        val cheerPart = cheerCounts.entries.joinToString(",") { "${it.key}x${it.value}" }
         val raw = "O:$oshi|D:$deckPart|C:$cheerPart"
         return Base64.encodeToString(raw.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
     }
@@ -214,8 +215,8 @@ object DeckCodeConverter {
         conn.doOutput = true
         conn.setRequestProperty("Content-Type", "application/json")
         conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36")
-        conn.connectTimeout = 15000
-        conn.readTimeout    = 20000
+        conn.connectTimeout = 30000
+        conn.readTimeout    = 45000
 
         try {
             val body = JSONObject().apply {
@@ -249,7 +250,10 @@ object DeckCodeConverter {
         val subList = JSONArray()
 
         for ((cn, qty, card) in entries) {
-            val mid = manageIdLookup(card.printId)?.toString() ?: ""
+            val illustrationMid = card.illustrations
+                .firstOrNull { it.rarity.equals(card.rarity, ignoreCase = true) }
+                ?.manageIdJp
+            val mid = (illustrationMid ?: manageIdLookup(card.printId))?.toString() ?: ""
             val item = JSONObject().apply {
                 put("card_number", cn)
                 put("num", qty)
@@ -280,8 +284,8 @@ object DeckCodeConverter {
         conn.doOutput = true
         conn.setRequestProperty("Content-Type", "application/json")
         conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36")
-        conn.connectTimeout = 15000
-        conn.readTimeout    = 20000
+        conn.connectTimeout = 30000
+        conn.readTimeout    = 45000
 
         val respText = try {
             OutputStreamWriter(conn.outputStream).use { it.write(body) }
@@ -338,7 +342,7 @@ object DeckCodeConverter {
 
     private fun deltaArtIndex(card: DeckCardCandidate): Int {
         if (card.illustrations.isEmpty()) return 0
-        val idx = card.illustrations.indexOfFirst { it.rarity == card.rarity }
+        val idx = card.illustrations.indexOfFirst { it.rarity.equals(card.rarity, ignoreCase = true) }
         return if (idx >= 0) idx else 0
     }
 

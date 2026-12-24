@@ -1044,6 +1044,7 @@ fun HocgScreen(
     var deckTitle by remember { mutableStateOf("새 덱") }
     var deckSearchQuery by remember { mutableStateOf("") }
     var deckCandidates by remember { mutableStateOf<List<DeckCardCandidate>>(emptyList()) }
+    var deckSearchJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     var renamingDeckId by remember { mutableStateOf<String?>(null) }
     var renamingDeckTitle by remember { mutableStateOf("") }
     var showingDeckImportDialog by remember { mutableStateOf(false) }
@@ -1156,7 +1157,14 @@ fun HocgScreen(
         deckListReturnToEditor = false
         showDeckList = false
         showDeckEditor = true
-        scope.launch { deckCandidates = viewModel.searchDeckCards(deckSearchQuery) }
+        val targetQuery = deckSearchQuery
+        deckSearchJob?.cancel()
+        deckSearchJob = scope.launch {
+            val rows = viewModel.searchDeckCards(targetQuery)
+            if (deckSearchQuery == targetQuery) {
+                deckCandidates = rows
+            }
+        }
         Unit
     }
 
@@ -1882,7 +1890,11 @@ fun HocgScreen(
                     },
                     onExportDelta = { deck ->
                         scope.launch {
-                            val entries = deck.entries.map { Triple(it.card.cardNumber, it.qty, it.card) }
+                            val entries = deck.entries.map {
+                                val effectiveCard = it.displayRarity.takeIf { r -> r.isNotBlank() }
+                                    ?.let { r -> it.card.copy(rarity = r) } ?: it.card
+                                Triple(it.card.cardNumber, it.qty, effectiveCard)
+                            }
                             val code = DeckCodeConverter.exportHoloDelta(entries, title = deck.title)
                             if (code.isNullOrBlank()) {
                                 snackbarHostState.showSnackbar("오시 카드가 없습니다. 덱을 확인해 주세요.")
@@ -1903,7 +1915,11 @@ fun HocgScreen(
                     onExportBushi = { deck ->
                         scope.launch {
                             snackbarHostState.showSnackbar("부시나비에 업로드 중...")
-                            val entries = deck.entries.map { Triple(it.card.cardNumber, it.qty, it.card) }
+                            val entries = deck.entries.map {
+                                val effectiveCard = it.displayRarity.takeIf { r -> r.isNotBlank() }
+                                    ?.let { r -> it.card.copy(rarity = r) } ?: it.card
+                                Triple(it.card.cardNumber, it.qty, effectiveCard)
+                            }
                             runCatching {
                                 val dbRepo = viewModel.getDbRepository()
                                 val url = DeckCodeConverter.publishBushiDeck(
@@ -2031,7 +2047,14 @@ fun HocgScreen(
                     },
                     onSearchQueryChange = {
                         deckSearchQuery = it
-                        scope.launch { deckCandidates = viewModel.searchDeckCards(deckSearchQuery) }
+                        val targetQuery = it
+                        deckSearchJob?.cancel()
+                        deckSearchJob = scope.launch {
+                            val rows = viewModel.searchDeckCards(targetQuery)
+                            if (deckSearchQuery == targetQuery) {
+                                deckCandidates = rows
+                            }
+                        }
                     },
                     onSelectCandidate = { card ->
                         if (card.hasMultipleRarities) {

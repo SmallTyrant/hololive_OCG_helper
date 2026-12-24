@@ -84,6 +84,24 @@ struct DeckCardCandidate: Identifiable {
 
     /// 실제 선택 가능한 레어리티가 2개 이상일 때만 true
     var hasMultipleRarities: Bool { selectableIllustrations.count > 1 }
+
+    func withRarity(_ selectedRarity: String?) -> DeckCardCandidate {
+        let trimmed = (selectedRarity ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != rarity else { return self }
+        return DeckCardCandidate(
+            printId: printId,
+            cardNumber: cardNumber,
+            nameJa: nameJa,
+            nameKo: nameKo,
+            imageUrl: imageUrl,
+            cardType: cardType,
+            color: color,
+            rarity: trimmed,
+            koText: koText,
+            jaText: jaText,
+            illustrations: illustrations
+        )
+    }
 }
 
 struct DeckEntryRecord: Codable {

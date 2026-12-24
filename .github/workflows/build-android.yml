@@ -9,39 +9,98 @@ on:
       - 'mobile/android/native/**'
       - '.github/release-notes/android/**'
       - '.github/workflows/build-android.yml'
+  pull_request:
+    paths:
+      - 'mobile/android/native-app/**'
+      - 'mobile/android/native/**'
+      - '.github/release-notes/android/**'
+      - '.github/workflows/build-android.yml'
   workflow_dispatch:
 
 permissions:
-  contents: write
-
-concurrency:
-  group: android-release
-  cancel-in-progress: false
+  contents: read
 
 jobs:
-  build-and-release:
-    name: Android signed APK 빌드 및 버전별 릴리즈 생성
+  verify-pr:
+    name: Android PR 단위 테스트 및 Debug 빌드 검증
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    concurrency:
+      group: android-pr-${{ github.ref }}
+      cancel-in-progress: true
 
     steps:
       - name: 코드 체크아웃
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: JDK 17 설정
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Gradle 캐시
-        uses: actions/cache@v4
+      - name: Gradle 설정 및 캐시
+        uses: gradle/actions/setup-gradle@v6
         with:
-          path: |
-            ~/.gradle/caches
-            ~/.gradle/wrapper
-          key: ${{ runner.os }}-gradle-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties') }}
-          restore-keys: |
-            ${{ runner.os }}-gradle-
+          cache-read-only: true
+
+      - name: version.json 형식 검증
+        working-directory: mobile/android/native-app
+        run: |
+          set -euo pipefail
+          VERSION_NAME="$(jq -r '.versionName' version.json)"
+          VERSION_CODE="$(jq -r '.versionCode' version.json)"
+          APK_URL="$(jq -r '.apkUrl' version.json)"
+
+          if ! [[ "$VERSION_NAME" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "❌ versionName은 X.Y.Z 형식이어야 합니다: $VERSION_NAME"
+            exit 1
+          fi
+          if ! [[ "$VERSION_CODE" =~ ^[0-9]+$ ]] || [ "$VERSION_CODE" -le 0 ]; then
+            echo "❌ version.json의 versionCode가 올바르지 않습니다: $VERSION_CODE"
+            exit 1
+          fi
+          if [ "$APK_URL" != "https://github.com/SmallTyrant/hololive_OCG_helper/releases/download/install_file1/app-release.apk" ]; then
+            echo "❌ version.json apkUrl은 install_file1/app-release.apk 고정 URL이어야 합니다: $APK_URL"
+            exit 1
+          fi
+
+      - name: Gradlew 실행 권한 부여
+        working-directory: mobile/android/native-app
+        run: chmod +x ./gradlew
+
+      - name: 단위 테스트 및 Debug APK 빌드
+        working-directory: mobile/android/native-app
+        run: |
+          set -euo pipefail
+          ./gradlew :app:testDebugUnitTest :app:assembleDebug --no-daemon
+
+      - name: Debug APK SQLite 번들링 금지 검증
+        working-directory: mobile/android/native-app
+        run: |
+          set -euo pipefail
+          APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
+          if unzip -Z1 "$APK_PATH" | grep -iE '\.sqlite([0-9]*|\.db)?$'; then
+            echo "❌ 모바일 APK에 SQLite DB 파일이 포함되어 있습니다."
+            exit 1
+          fi
+          echo "✅ APK 내 SQLite DB 번들링 없음 확인 완료."
+
+  build-and-release:
+    name: Android signed APK 빌드 및 버전별 릴리즈 생성
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: write
+    concurrency:
+      group: android-release
+      cancel-in-progress: false
+
+    steps:
+      - name: 코드 체크아웃
+        uses: actions/checkout@v7
 
       - name: 버전 정보 로드
         id: version
@@ -70,16 +129,46 @@ jobs:
           echo "apk_url=$APK_URL" >> "$GITHUB_OUTPUT"
           echo "release_tag=android-v${VERSION_NAME}-build${VERSION_CODE}" >> "$GITHUB_OUTPUT"
 
-      - name: 버전별 릴리즈 노트 확인
+      - name: 버전별 릴리즈 노트 및 게시 여부 사전 확인
+        id: precheck
         env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.version.outputs.release_tag }}
           VERSION_NAME: ${{ steps.version.outputs.version_name }}
+          VERSION_CODE: ${{ steps.version.outputs.version_code }}
         run: |
           set -euo pipefail
           NOTES_FILE=".github/release-notes/android/${VERSION_NAME}.md"
-          if [ ! -f "$NOTES_FILE" ]; then
+          SHOULD_RELEASE="true"
+
+          if gh release view "$RELEASE_TAG" --json isDraft,targetCommitish > release-state.json 2>/dev/null; then
+            IS_DRAFT="$(jq -r '.isDraft' release-state.json)"
+            TARGET_COMMIT="$(jq -r '.targetCommitish' release-state.json)"
+            if [ "$IS_DRAFT" = "false" ]; then
+              DOWNLOAD_DIR="$(mktemp -d)"
+              if gh release download "$RELEASE_TAG" --pattern version.json --dir "$DOWNLOAD_DIR" 2>/dev/null && \
+                jq -e --arg commit "$GITHUB_SHA" --arg version "$VERSION_NAME" --argjson code "$VERSION_CODE" \
+                  '.sourceCommit == $commit and .versionName == $version and .versionCode == $code' \
+                  "$DOWNLOAD_DIR/version.json" >/dev/null; then
+                echo "✅ 동일 커밋의 기존 릴리즈 재실행입니다: $RELEASE_TAG"
+                SHOULD_RELEASE="true"
+              else
+                echo "ℹ️ $RELEASE_TAG 릴리즈가 이미 게시되어 있으므로 이번 커밋은 단위 테스트·서명 APK 빌드·무결성 검증만 수행하고 GitHub Release 업로드는 건너뜁니다."
+                SHOULD_RELEASE="false"
+              fi
+            elif [ "$TARGET_COMMIT" != "$GITHUB_SHA" ]; then
+              echo "❌ 같은 버전/빌드의 초안이 다른 커밋에 연결되어 있습니다: $RELEASE_TAG"
+              exit 1
+            fi
+          fi
+          rm -f release-state.json
+
+          if [ "$SHOULD_RELEASE" = "true" ] && [ ! -f "$NOTES_FILE" ]; then
             echo "❌ 릴리즈 노트 파일이 없습니다: $NOTES_FILE"
             exit 1
           fi
+
+          echo "should_release=$SHOULD_RELEASE" >> "$GITHUB_OUTPUT"
 
       - name: Android 서명 시크릿 확인
         env:
@@ -95,29 +184,28 @@ jobs:
             exit 1
           fi
 
-      - name: keystore.properties 생성
+      - name: JDK 17 설정
+        uses: actions/setup-java@v6
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Gradle 설정 및 캐시
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: 서명 키스토어 복원
         working-directory: mobile/android/native-app
         env:
           KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          KEYSTORE_PATH="$(pwd)/hocg-release.jks"
-          echo "$KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_PATH"
-          {
-            echo "storeFile=$KEYSTORE_PATH"
-            echo "storePassword=$KEYSTORE_PASSWORD"
-            echo "keyAlias=$KEY_ALIAS"
-            echo "keyPassword=$KEY_PASSWORD"
-          } > keystore.properties
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > hocg-release.jks
 
       - name: Gradlew 실행 권한 부여
         working-directory: mobile/android/native-app
         run: chmod +x ./gradlew
 
-      - name: Release APK 빌드
+      - name: 단위 테스트 및 Release APK 빌드
         working-directory: mobile/android/native-app
         env:
           VERSION_CODE: ${{ steps.version.outputs.version_code }}
@@ -128,7 +216,22 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          ./gradlew clean :app:assembleRelease --no-daemon -PversionCode="$VERSION_CODE" -PversionName="$VERSION_NAME"
+          ./gradlew :app:testDebugUnitTest :app:assembleRelease --no-daemon -PversionCode="$VERSION_CODE" -PversionName="$VERSION_NAME"
+
+      - name: APK SQLite 번들링 금지 검증
+        working-directory: mobile/android/native-app
+        run: |
+          set -euo pipefail
+          APK_PATH="app/build/outputs/apk/release/app-release.apk"
+          if [ ! -s "$APK_PATH" ]; then
+            echo "❌ Release APK가 생성되지 않았습니다: $APK_PATH"
+            exit 1
+          fi
+          if unzip -Z1 "$APK_PATH" | grep -iE '\.sqlite([0-9]*|\.db)?$'; then
+            echo "❌ 모바일 APK에 SQLite DB 파일이 포함되어 있습니다."
+            exit 1
+          fi
+          echo "✅ APK 내 SQLite DB 번들링 없음 확인 완료."
 
       - name: APK 서명 인증서 검증
         working-directory: mobile/android/native-app
@@ -165,17 +268,25 @@ jobs:
 
           echo "✅ APK 서명 인증서가 GitHub Secret 키스토어 인증서와 일치합니다."
 
+      - name: 빌드 검증 요약 (버전 미변경 — 릴리즈 생략)
+        if: steps.precheck.outputs.should_release != 'true'
+        run: |
+          {
+            echo "## Android 빌드·서명 검증 완료 (릴리즈 업로드 생략)"
+            echo ""
+            echo "- 현재 `version.json`: v${{ steps.version.outputs.version_name }} (build ${{ steps.version.outputs.version_code }})"
+            echo "- 기존 릴리즈 태그(`${{ steps.version.outputs.release_tag }}`)가 이미 게시되어 있으므로 기존 릴리즈를 보존하고 검증만 수행했습니다."
+            echo "- 단위 테스트, 서명 APK 빌드, SQLite 미번들, 키스토어 인증서 일치 확인을 모두 통과했습니다."
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: 릴리즈 업로드 파일 준비
+        if: steps.precheck.outputs.should_release == 'true'
         working-directory: mobile/android/native-app
         env:
           RELEASE_TAG: ${{ steps.version.outputs.release_tag }}
         run: |
           set -euo pipefail
           APK_PATH="app/build/outputs/apk/release/app-release.apk"
-          if [ ! -s "$APK_PATH" ]; then
-            echo "❌ Release APK가 생성되지 않았습니다: $APK_PATH"
-            exit 1
-          fi
           cp "$APK_PATH" app-release.apk
           mkdir -p release-archive
           APK_SHA256="$(sha256sum app-release.apk | awk '{print $1}')"
@@ -188,6 +299,7 @@ jobs:
           echo "version_json_path=mobile/android/native-app/version.json" >> "$GITHUB_ENV"
 
       - name: 버전별 Android 릴리즈 게시
+        if: steps.precheck.outputs.should_release == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ steps.version.outputs.release_tag }}
@@ -199,9 +311,8 @@ jobs:
           TITLE="Android v${VERSION_NAME} (build ${VERSION_CODE})"
           ARCHIVE_JSON="mobile/android/native-app/release-archive/version.json"
 
-          if gh release view "$RELEASE_TAG" --json isDraft,targetCommitish > release-state.json; then
+          if gh release view "$RELEASE_TAG" --json isDraft,targetCommitish > release-state.json 2>/dev/null; then
             if [ "$(jq -r '.isDraft' release-state.json)" = "false" ]; then
-              # A successful rerun reuses the published files, preserving history.
               DOWNLOAD_DIR="$(mktemp -d)"
               gh release download "$RELEASE_TAG" --pattern app-release.apk --pattern version.json --dir "$DOWNLOAD_DIR"
               if ! jq -e --arg commit "$GITHUB_SHA" --arg version "$VERSION_NAME" --argjson code "$VERSION_CODE" \
@@ -242,17 +353,13 @@ jobs:
             "$ARCHIVE_JSON" > "$version_json_path"
 
       - name: install_file1 릴리즈 준비
+        if: steps.precheck.outputs.should_release == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION_NAME: ${{ steps.version.outputs.version_name }}
         run: |
           set -euo pipefail
-          NOTES_FILE=".github/release-notes/android/${{ steps.version.outputs.version_name }}.md"
-          if [ ! -f "$NOTES_FILE" ]; then
-            echo "❌ 릴리즈 노트 파일이 없습니다: $NOTES_FILE"
-            echo "버전이 올라갈 때마다 .github/release-notes/android/<version>.md 파일을 추가하세요."
-            exit 1
-          fi
-
+          NOTES_FILE=".github/release-notes/android/${VERSION_NAME}.md"
           if gh release view install_file1 >/dev/null 2>&1; then
             gh release edit install_file1 \
               --draft=false \
@@ -269,6 +376,7 @@ jobs:
           fi
 
       - name: 기존 릴리즈 자산 정리
+        if: steps.precheck.outputs.should_release == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -282,6 +390,7 @@ jobs:
           done
 
       - name: 단일 APK 및 version.json 업로드
+        if: steps.precheck.outputs.should_release == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -292,6 +401,7 @@ jobs:
             --clobber
 
       - name: 릴리즈 자산 검증 및 요약
+        if: steps.precheck.outputs.should_release == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ steps.version.outputs.release_tag }}
@@ -324,7 +434,6 @@ jobs:
             echo "❌ 버전별 릴리즈 검증 실패: $RELEASE_TAG"
             exit 1
           fi
-          gh release edit "$RELEASE_TAG" --latest
 
           {
             echo "## Android Release 결과"
@@ -339,11 +448,9 @@ jobs:
             echo "- versionCode: ${{ steps.version.outputs.version_code }}"
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: APK 아티팩트 업로드
-        uses: actions/upload-artifact@v4
-        with:
-          name: android-release-apk-${{ steps.version.outputs.version_code }}
-          path: |
-            ${{ env.apk_path }}
-            ${{ env.version_json_path }}
-          retention-days: 30
+      - name: 임시 서명 및 상태 파일 정리
+        if: always()
+        run: |
+          rm -f mobile/android/native-app/hocg-release.jks \
+            mobile/android/native-app/keystore.properties \
+            release-state.json
