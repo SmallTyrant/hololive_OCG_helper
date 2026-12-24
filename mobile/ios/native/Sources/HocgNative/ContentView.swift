@@ -28,9 +28,27 @@ private let sectionLabels: [String] = [
     "속성",
     "레벨",
     "배턴 터치",
+    "サポート / アイテム",
+    "サポート / スタッフ",
+    "サポート / イベント",
+    "サポート / ツール",
+    "サポート / マスコット",
+    "サポート / ファン",
+    "サポート・アイテム・LIMITED",
+    "サポート・イベント・LIMITED",
+    "サポート・スタッフ・LIMITED",
+    "サポート・アイテム",
+    "サポート・スタッフ",
+    "サポート・イベント",
+    "サポート・ツール",
+    "サポート・マスコット",
+    "サポート・ファン",
     "SP推しスキル",
     "推しステージスキル",
     "推しスキル",
+    "コラボエフェクト",
+    "ブルームエフェクト",
+    "ギフト",
     "カードタイプ",
     "タグ",
     "レアリティ",
@@ -51,7 +69,7 @@ private let koSectionMarkerRegex = try! NSRegularExpression(
     pattern: "서포트 / 아이템|서포트 / 스태프|서포트 / 이벤트|서포트 / 툴|서포트 / 마스코트|서포트 / 팬|SP 오시 스킬|오시 스테이지 스킬|오시 스킬|콜라보 이펙트|블룸 이펙트|기프트|엑스트라|아츠(?=\\s+(?![+\\-]\\d)\\S)|#"
 )
 private let jaSectionMarkerRegex = try! NSRegularExpression(
-    pattern: "SP推しスキル|推しステージスキル|推しスキル|コラボエフェクト|ブルームエフェクト|ギフト|エクストラ|アーツ(?=\\s+(?![+\\-]\\d)\\S)|カードタイプ|タグ|レアリティ|能力テキスト|バトンタッチ|#"
+    pattern: "SP推しスキル|推しステージスキル|推しスキル|コラボエフェクト|ブルームエフェクト|ギフト|エクストラ|アーツ(?=\\s+(?![+\\-]\\d)\\S)|カードタイプ|タグ|レアリティ|能力テキスト|バトンタッチ(?=\\s|$)|#"
 )
 private let tagTokenRegex = try! NSRegularExpression(pattern: "#[^\\s#]+")
 private let koMetadataTokenSet: Set<String> = [
@@ -77,9 +95,14 @@ private let jaMetadataTokenSet: Set<String> = [
     "buzz",
 ]
 private let koDetailReplacements: [(String, String)] = [
+    ("【SP 오시 스킬】", "SP 오시 스킬"),
+    ("【오시 스테이지 스킬】", "오시 스테이지 스킬"),
+    ("【오시 스킬】", "오시 스킬"),
     ("【콜라보 이펙트】", "콜라보 이펙트"),
     ("【블룸 이펙트】", "블룸 이펙트"),
     ("【기프트】", "기프트"),
+    ("【아츠】", "아츠"),
+    ("【엑스트라】", "엑스트라"),
 ]
 private let jaDetailReplacements: [(String, String)] = [
     ("【SP推しスキル】", "SP推しスキル"),
@@ -104,6 +127,7 @@ private let koLineBreakRules: [(String, String)] = [
     ("\\s*기프트\\s*", "\n기프트\n"),
     ("\\s*엑스트라\\s*", "\n엑스트라\n"),
     ("\\s*아츠(?=\\s+(?![+\\-]\\d)\\S)\\s*", "\n아츠\n"),
+    ("\\s*■\\s*", "\n■"),
     ("\\s+#", "\n#"),
 ]
 private let jaLineBreakRules: [(String, String)] = [
@@ -119,8 +143,9 @@ private let jaLineBreakRules: [(String, String)] = [
     ("\\s*タグ\\s*", "\nタグ\n"),
     ("\\s*レアリティ\\s*", "\nレアリティ\n"),
     ("\\s*能力テキスト\\s*", "\n能力テキスト\n"),
-    ("\\s*バトンタッチ\\s*", "\nバトンタッチ\n"),
+    ("\\s*バトンタッチ(?=\\s|$)\\s*", "\nバトンタッチ\n"),
     ("(?:^|\\s)色(?=\\s+\\S)", "\n色\n"),
+    ("\\s*■\\s*", "\n■"),
     ("\\s+#", "\n#"),
 ]
 private let htmlTagPattern = "<[^>]+>"
@@ -2354,6 +2379,7 @@ struct ContentView: View {
         if stripJapaneseCharacters {
             normalized = normalized.replacingOccurrences(of: japaneseCharPattern, with: " ", options: .regularExpression)
         }
+        normalized = normalized.replacingOccurrences(of: "(?<!^)(?<!\\n)\\s*■\\s*", with: "\n■", options: .regularExpression)
 
         var lines = normalized
             .split(whereSeparator: { $0.isNewline })
@@ -2364,7 +2390,7 @@ struct ContentView: View {
             var merged = normalizeInlineWhitespace(lines.joined(separator: " "))
             if let markerRange = firstSectionRange(in: merged, regex: sectionMarkerRegex), markerRange.lowerBound > merged.startIndex {
                 let markerChar = merged[markerRange.lowerBound]
-                if markerChar != "#" && !matchesDetailPrefix(merged) {
+                if markerChar != "#" && !merged.hasPrefix("■") && !merged.hasPrefix("◆") && !matchesDetailPrefix(merged) {
                     merged = String(merged[markerRange.lowerBound...])
                 }
             }
@@ -2387,7 +2413,8 @@ struct ContentView: View {
         let expanded = lines
 
         let markerIndex = expanded.firstIndex(where: { splitSectionLabel($0) != nil })
-        let trimmed = markerIndex.map { Array(expanded[$0...]) } ?? expanded
+        let hasLeadingBullet = (markerIndex ?? 0) > 0 && expanded.prefix(markerIndex ?? 0).contains(where: { $0.hasPrefix("■") || $0.hasPrefix("◆") })
+        let trimmed = (markerIndex != nil && !hasLeadingBullet) ? Array(expanded[markerIndex!...]) : expanded
         let filtered = trimmed.filter { !isNoiseMetadataLine($0, metadataTokens: metadataTokens) }
 
         var result: [String] = []
@@ -2491,17 +2518,11 @@ struct ContentView: View {
     private func detailLine(_ line: String) -> AnyView {
         if let (label, rest) = splitSectionLabel(line) {
             if rest.isEmpty {
-                return AnyView(
-                    Text(label)
-                        .font(.caption)
-                        .fontWeight(.bold)
-                )
+                return AnyView(sectionChip(label))
             }
             return AnyView(
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(label)
-                        .font(.caption)
-                        .fontWeight(.bold)
+                    sectionChip(label)
                     highlightedTagText(rest)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -2745,13 +2766,50 @@ struct ContentView: View {
         return composed
     }
 
+    private func sectionChipColor(_ text: String) -> Color {
+        let normalized = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if normalized == "아츠" || normalized == "アーツ" {
+            return .gray
+        }
+        if normalized == "기프트" || normalized == "ギフト" {
+            return .green
+        }
+        if normalized == "콜라보 이펙트" || normalized == "コラボエフェクト" {
+            return .red
+        }
+        if normalized == "블룸 이펙트" || normalized == "ブルームエフェクト" {
+            return .blue
+        }
+        if normalized == "SP 오시 스킬" || normalized == "SP推しスキル" {
+            return .orange
+        }
+        if normalized == "오시 스테이지 스킬" || normalized == "推しステージスキル" {
+            return .purple
+        }
+        if normalized == "오시 스킬" || normalized == "推しスキル" {
+            return .pink
+        }
+        if normalized == "엑스트라" || normalized == "エクストラ" {
+            return .indigo
+        }
+        if normalized.hasPrefix("서포트") || normalized.hasPrefix("サポート") {
+            return .teal
+        }
+        if normalized == "태그" || normalized == "タグ" {
+            return .cyan
+        }
+        return .secondary
+    }
+
     private func sectionChip(_ text: String) -> some View {
-        Text(text)
+        let tone = sectionChipColor(text)
+        return Text(text)
             .font(.caption.weight(.bold))
-            .padding(.horizontal, 9)
+            .foregroundColor(tone)
+            .padding(.horizontal, 10)
             .padding(.vertical, 4)
-            .background(Color.blue.opacity(0.15), in: Capsule())
-            .overlay(Capsule().stroke(Color.blue.opacity(0.35), lineWidth: 1))
+            .background(tone.opacity(0.18), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(tone.opacity(0.55), lineWidth: 1))
     }
 
     private func panel<Content: View>(height: CGFloat?, fillHeight: Bool = false, @ViewBuilder content: () -> Content) -> some View {

@@ -47,6 +47,12 @@ from app.services.decks import (
 COLORS = ft.Colors if hasattr(ft, "Colors") else ft.colors
 ICONS = ft.Icons if hasattr(ft, "Icons") else ft.icons
 SECTION_LABELS = (
+    "서포트 / 아이템",
+    "서포트 / 스태프",
+    "서포트 / 이벤트",
+    "서포트 / 툴",
+    "서포트 / 마스코트",
+    "서포트 / 팬",
     "SP 오시 스킬",
     "오시 스테이지 스킬",
     "오시 스킬",
@@ -56,12 +62,30 @@ SECTION_LABELS = (
     "블룸 이펙트",
     "기프트",
     "엑스트라",
+    "サポート / アイテム",
+    "サポート / スタッフ",
+    "サポート / イベント",
+    "サポート / ツール",
+    "サポート / マスコット",
+    "サポート / ファン",
+    "サポート・アイテム・LIMITED",
+    "サポート・イベント・LIMITED",
+    "サポート・スタッフ・LIMITED",
+    "サポート・アイテム",
+    "サポート・スタッフ",
+    "サポート・イベント",
+    "サポート・ツール",
+    "サポート・マスコット",
+    "サポート・ファン",
     "カードタイプ",
     "タグ",
     "レアリティ",
     "推しステージスキル",
     "推しスキル",
     "SP推しスキル",
+    "コラボエフェクト",
+    "ブルームエフェクト",
+    "ギフト",
     "アーツ",
     "エクストラ",
     "Bloomレベル",
@@ -156,7 +180,7 @@ KO_SECTION_MARKER_RE = re.compile(
     r"SP 오시 스킬|오시 스테이지 스킬|오시 스킬|콜라보 이펙트|블룸 이펙트|기프트|엑스트라|아츠(?=\s+(?![+\-]\d)\S)|#"
 )
 JA_SECTION_MARKER_RE = re.compile(
-    r"SP推しスキル|推しステージスキル|推しスキル|コラボエフェクト|ブルームエフェクト|ギフト|エクストラ|アーツ(?=\s+(?![+\-]\d)\S)|カードタイプ|レアリティ|能力テキスト|タグ|バトンタッチ|#"
+    r"SP推しスキル|推しステージスキル|推しスキル|コラボエフェクト|ブルームエフェクト|ギフト|エクストラ|アーツ(?=\s+(?![+\-]\d)\S)|カードタイプ|レアリティ|能力テキスト|タグ|バトンタッチ(?=\s|$)|#"
 )
 
 
@@ -271,12 +295,19 @@ def _prettify_detail_text(
         normalized = normalized.replace(before, after)
     if strip_japanese_chars:
         normalized = JAPANESE_CHAR_RE.sub(" ", normalized)
+    normalized = re.sub(r"(?<!^)(?<!\n)\s*■\s*", "\n■", normalized)
 
     lines = _normalize_nonempty_lines(normalized)
     if len(lines) <= 2:
         merged = normalize_inline_ws(" ".join(lines) if lines else normalized)
         marker = section_marker_re.search(merged)
-        if marker and marker.start() > 0 and marker.group() != "#" and not DETAIL_PREFIX_RE.match(merged):
+        if (
+            marker
+            and marker.start() > 0
+            and marker.group() != "#"
+            and not merged.startswith(("■", "◆"))
+            and not DETAIL_PREFIX_RE.match(merged)
+        ):
             merged = merged[marker.start():]
 
         merged = _protect_multiword_tags(merged)
@@ -296,9 +327,14 @@ def prettify_ko_detail_text(text: str) -> str:
     return _prettify_detail_text(
         text,
         replacements=(
+            ("【SP 오시 스킬】", "SP 오시 스킬"),
+            ("【오시 스테이지 스킬】", "오시 스테이지 스킬"),
+            ("【오시 스킬】", "오시 스킬"),
             ("【콜라보 이펙트】", "콜라보 이펙트"),
             ("【블룸 이펙트】", "블룸 이펙트"),
             ("【기프트】", "기프트"),
+            ("【아츠】", "아츠"),
+            ("【엑스트라】", "엑스트라"),
         ),
         section_marker_re=KO_SECTION_MARKER_RE,
         section_break_rules=(
@@ -309,6 +345,7 @@ def prettify_ko_detail_text(text: str) -> str:
             (r"\s*기프트\s*", "\n기프트\n"),
             (r"\s*엑스트라\s*", "\n엑스트라\n"),
             (r"\s*아츠(?=\s+(?![+\-]\d)\S)\s*", "\n아츠\n"),
+            (r"\s*■\s*", "\n■"),
             (r"\s+#", "\n#"),
         ),
         tag_label="태그",
@@ -348,8 +385,9 @@ def prettify_ja_detail_text(text: str) -> str:
             (r"\s*タグ\s*", "\nタグ\n"),
             (r"\s*レアリティ\s*", "\nレアリティ\n"),
             (r"\s*能力テキスト\s*", "\n能力テキスト\n"),
-            (r"\s*バトンタッチ\s*", "\nバトンタッチ\n"),
+            (r"\s*バトンタッチ(?=\s|$)\s*", "\nバトンタッチ\n"),
             (r"(?:^|\s)色(?=\s+\S)", "\n色\n"),
+            (r"\s*■\s*", "\n■"),
             (r"\s+#", "\n#"),
         ),
         tag_label="タグ",
@@ -1218,13 +1256,42 @@ def launch_app(db_path: str) -> None:
                 padding=ft.padding.only(bottom=2),
             )
 
+        def _resolve_section_chip_style(text: str) -> tuple[str, str, str]:
+            t = (text or "").strip()
+            if t in ("아츠", "アーツ"):
+                return (with_opacity(0.26, "#9E9E9E"), with_opacity(0.60, "#BDBDBD"), "#EEEEEE")
+            if t in ("기프트", "ギフト"):
+                return (with_opacity(0.32, "#2E7D32"), with_opacity(0.70, "#66BB6A"), "#A5D6A7")
+            if t in ("콜라보 이펙트", "コラボエフェクト"):
+                return (with_opacity(0.32, "#C62828"), with_opacity(0.70, "#EF5350"), "#FFCDD2")
+            if t in ("블룸 이펙트", "ブルームエフェクト"):
+                return (with_opacity(0.32, "#1565C0"), with_opacity(0.70, "#42A5F5"), "#90CAF9")
+            if t in ("SP 오시 스킬", "SP推しスキル"):
+                return (with_opacity(0.32, "#EF6C00"), with_opacity(0.70, "#FFA726"), "#FFCC80")
+            if t in ("오시 스테이지 스킬", "推しステージスキル"):
+                return (with_opacity(0.32, "#7B1FA2"), with_opacity(0.70, "#AB47BC"), "#CE93D8")
+            if t in ("오시 스킬", "推しスキル"):
+                return (with_opacity(0.32, "#AD1457"), with_opacity(0.70, "#EC407A"), "#F48FB1")
+            if t in ("엑스트라", "エクストラ"):
+                return (with_opacity(0.32, "#4527A0"), with_opacity(0.70, "#7E57C2"), "#B39DDB")
+            if t.startswith("서포트") or t.startswith("サポート"):
+                return (with_opacity(0.32, "#00695C"), with_opacity(0.70, "#26A69A"), "#80CBC4")
+            if t in ("태그", "タグ"):
+                return (with_opacity(0.28, "#0277BD"), with_opacity(0.65, "#29B6F6"), "#81D4FA")
+            return (
+                with_opacity(0.18, COLORS.BLUE_GREY_700),
+                with_opacity(0.40, COLORS.BLUE_GREY_200),
+                COLORS.WHITE,
+            )
+
         def build_section_chip(text: str) -> ft.Control:
+            bg, border_col, fg = _resolve_section_chip_style(text)
             return ft.Container(
-                content=ft.Text(text, weight=ft.FontWeight.BOLD, size=12),
-                bgcolor=with_opacity(0.18, COLORS.BLUE_GREY_700),
-                padding=ft.padding.symmetric(horizontal=8, vertical=3),
-                border_radius=12,
-                border=ft.border.all(1, with_opacity(0.40, COLORS.BLUE_GREY_200)),
+                content=ft.Text(text, weight=ft.FontWeight.BOLD, size=12, color=fg),
+                bgcolor=bg,
+                padding=ft.padding.symmetric(horizontal=10, vertical=4),
+                border_radius=8,
+                border=ft.border.all(1, border_col),
             )
 
         def build_detail_line(line: str) -> ft.Control:
@@ -1232,7 +1299,7 @@ def launch_app(db_path: str) -> None:
                 return build_section_chip(line)
 
             for label in SECTION_LABELS_SORTED:
-                if line.startswith(label + " "):
+                if line.startswith(label) and len(line) > len(label) and line[len(label)] in (" ", ":", "：", "[", "(", "【"):
                     rest = line[len(label):].strip()
                     if not rest:
                         return build_section_chip(label)

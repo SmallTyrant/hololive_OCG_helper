@@ -395,6 +395,32 @@ class StorageSafetyTests(unittest.TestCase):
             ).fetchall()
             self.assertEqual(missing, [])
 
+    def test_bullet_square_always_breaks_onto_separate_lines_in_db_and_ui(self):
+        from app.ui import prettify_ja_detail_text, prettify_ko_detail_text
+
+        yell_two_line = (
+            "■홀로멤이 스테이지에서 벗어날 때, 그 홀로멤의 엘을 모두 아카이브한다.\n"
+            "■홀로멤이 배턴 터치할 때, 그 홀로멤의 엘을 지정된 장수만큼 아카이브한다."
+        )
+        ko_lines = [ln for ln in prettify_ko_detail_text(yell_two_line).splitlines() if ln.strip()]
+        self.assertEqual(len(ko_lines), 2)
+        self.assertTrue(all(ln.startswith("■") for ln in ko_lines))
+
+        ja_one_line = "■ホロメンがステージから離れる時、すべてをアーカイブする。 ■ホロメンがバトンタッチする時、アーカイブする。"
+        ja_lines = [ln for ln in prettify_ja_detail_text(ja_one_line).splitlines() if ln.strip()]
+        self.assertEqual(len(ja_lines), 2)
+        self.assertTrue(all(ln.startswith("■") for ln in ja_lines))
+
+        assets_db = Path(__file__).resolve().parents[1] / "app" / "assets" / "hololive_ocg.sqlite"
+        if assets_db.exists():
+            with closing(sqlite3.connect(assets_db.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+                for tbl in ("card_texts_ko", "card_texts_ja"):
+                    for (eff,) in conn.execute(f"SELECT COALESCE(effect_text, '') FROM {tbl} WHERE effect_text LIKE '%■%'"):
+                        for ln in eff.splitlines():
+                            if "■" in ln:
+                                self.assertEqual(ln.count("■"), 1)
+                                self.assertTrue(ln.lstrip().startswith("■"))
+
 
 if __name__ == "__main__":
     unittest.main()

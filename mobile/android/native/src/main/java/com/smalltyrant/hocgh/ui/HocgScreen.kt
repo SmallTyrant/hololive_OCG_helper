@@ -169,9 +169,27 @@ private val SECTION_LABELS = listOf(
     "속성",
     "레벨",
     "배턴 터치",
+    "サポート / アイテム",
+    "サポート / スタッフ",
+    "サポート / イベント",
+    "サポート / ツール",
+    "サポート / マスコット",
+    "サポート / ファン",
+    "サポート・アイテム・LIMITED",
+    "サポート・イベント・LIMITED",
+    "サポート・スタッフ・LIMITED",
+    "サポート・アイテム",
+    "サポート・スタッフ",
+    "サポート・イベント",
+    "サポート・ツール",
+    "サポート・マスコット",
+    "サポート・ファン",
     "SP推しスキル",
     "推しステージスキル",
     "推しスキル",
+    "コラボエフェクト",
+    "ブルームエフェクト",
+    "ギフト",
     "カードタイプ",
     "タグ",
     "レアリティ",
@@ -191,7 +209,7 @@ private val KO_SECTION_MARKER_REGEX = Regex(
     "서포트 / 아이템|서포트 / 스태프|서포트 / 이벤트|서포트 / 툴|서포트 / 마스코트|서포트 / 팬|SP 오시 스킬|오시 스테이지 스킬|오시 스킬|콜라보 이펙트|블룸 이펙트|기프트|엑스트라|아츠(?=\\s+(?![+\\-]\\d)\\S)|#",
 )
 private val JA_SECTION_MARKER_REGEX = Regex(
-    "SP推しスキル|推しステージスキル|推しスキル|コラボエフェクト|ブルームエフェクト|ギフト|エクストラ|アーツ(?=\\s+(?![+\\-]\\d)\\S)|カードタイプ|タグ|レアリティ|能力テキスト|バトンタッチ|#",
+    "SP推しスキル|推しステージスキル|推しスキル|コラボエフェクト|ブルームエフェクト|ギフト|エクストラ|アーツ(?=\\s+(?![+\\-]\\d)\\S)|カードタイプ|タグ|レアリティ|能力テキスト|バトンタッチ(?=\\s|$)|#",
 )
 private val TAG_TOKEN_REGEX = Regex("#[^\\s#]+")
 private val JA_TAG_OBJECT_SPLIT_REGEX = Regex("^(#[^\\s#を]+(?:\\s+[^\\s#を]+)*)(を.+)$")
@@ -218,9 +236,14 @@ private val JA_METADATA_TOKEN_SET = setOf(
     "buzz",
 )
 private val KO_DETAIL_REPLACEMENTS = listOf(
+    "【SP 오시 스킬】" to "SP 오시 스킬",
+    "【오시 스테이지 스킬】" to "오시 스테이지 스킬",
+    "【오시 스킬】" to "오시 스킬",
     "【콜라보 이펙트】" to "콜라보 이펙트",
     "【블룸 이펙트】" to "블룸 이펙트",
     "【기프트】" to "기프트",
+    "【아츠】" to "아츠",
+    "【엑스트라】" to "엑스트라",
 )
 private val JA_DETAIL_REPLACEMENTS = listOf(
     "【SP推しスキル】" to "SP推しスキル",
@@ -237,6 +260,7 @@ private val JA_DETAIL_REPLACEMENTS = listOf(
     "【バトンタッチ】" to "バトンタッチ",
     "【色】" to "色",
 )
+private val BULLET_SQUARE_SPLIT_REGEX = Regex("(?<!^)(?<!\\n)\\s*■\\s*")
 private val KO_LINE_BREAK_PATTERNS = listOf(
     Regex("\\s*SP 오시 스킬\\s*") to "\nSP 오시 스킬\n",
     Regex("\\s*오시 스테이지 스킬\\s*") to "\n오시 스테이지 스킬\n",
@@ -245,6 +269,7 @@ private val KO_LINE_BREAK_PATTERNS = listOf(
     Regex("\\s*기프트\\s*") to "\n기프트\n",
     Regex("\\s*엑스트라\\s*") to "\n엑스트라\n",
     Regex("\\s*아츠(?=\\s+(?![+\\-]\\d)\\S)\\s*") to "\n아츠\n",
+    Regex("\\s*■\\s*") to "\n■",
     Regex("\\s+#") to "\n#",
 )
 private val JA_LINE_BREAK_PATTERNS = listOf(
@@ -260,8 +285,9 @@ private val JA_LINE_BREAK_PATTERNS = listOf(
     Regex("\\s*タグ\\s*") to "\nタグ\n",
     Regex("\\s*レアリティ\\s*") to "\nレアリティ\n",
     Regex("\\s*能力テキスト\\s*") to "\n能力テキスト\n",
-    Regex("\\s*バトンタッチ\\s*") to "\nバトンタッチ\n",
+    Regex("\\s*バトンタッチ(?=\\s|$)\\s*") to "\nバトンタッチ\n",
     Regex("(?:^|\\s)色(?=\\s+\\S)") to "\n色\n",
+    Regex("\\s*■\\s*") to "\n■",
     Regex("\\s+#") to "\n#",
 )
 
@@ -3238,15 +3264,180 @@ private fun ExpandableDetailSection(
     }
 }
 
+private data class SectionChipPalette(
+    val background: androidx.compose.ui.graphics.Color,
+    val border: androidx.compose.ui.graphics.Color,
+    val content: androidx.compose.ui.graphics.Color,
+)
+
+@Composable
+private fun resolveSectionChipPalette(text: String): SectionChipPalette {
+    val normalized = text.trim()
+    val isDark = MaterialTheme.colorScheme.background.red < 0.5f
+    return when {
+        // 아츠 -> 회색 칩셋 (카드 아츠 배지 색상)
+        normalized == "아츠" || normalized == "アーツ" -> if (isDark) {
+            SectionChipPalette(
+                background = androidx.compose.ui.graphics.Color(0xFF9E9E9E).copy(alpha = 0.26f),
+                border = androidx.compose.ui.graphics.Color(0xFFBDBDBD).copy(alpha = 0.60f),
+                content = androidx.compose.ui.graphics.Color(0xFFEEEEEE),
+            )
+        } else {
+            SectionChipPalette(
+                background = androidx.compose.ui.graphics.Color(0xFF757575).copy(alpha = 0.18f),
+                border = androidx.compose.ui.graphics.Color(0xFF616161).copy(alpha = 0.55f),
+                content = androidx.compose.ui.graphics.Color(0xFF373737),
+            )
+        }
+        // 기프트 -> 녹색 칩셋 (카드 기프트 배지 색상)
+        normalized == "기프트" || normalized == "ギフト" -> if (isDark) {
+            SectionChipPalette(
+                background = androidx.compose.ui.graphics.Color(0xFF2E7D32).copy(alpha = 0.34f),
+                border = androidx.compose.ui.graphics.Color(0xFF66BB6A).copy(alpha = 0.70f),
+                content = androidx.compose.ui.graphics.Color(0xFFA5D6A7),
+            )
+        } else {
+            SectionChipPalette(
+                background = androidx.compose.ui.graphics.Color(0xFF43A047).copy(alpha = 0.18f),
+                border = androidx.compose.ui.graphics.Color(0xFF2E7D32).copy(alpha = 0.60f),
+                content = androidx.compose.ui.graphics.Color(0xFF1B5E20),
+            )
+        }
+        // 콜라보 이펙트 -> 빨간 칩셋 (카드 콜라보 배지 색상)
+        normalized == "콜라보 이펙트" || normalized == "コラボエフェクト" -> if (isDark) {
+            SectionChipPalette(
+                background = androidx.compose.ui.graphics.Color(0xFFC62828).copy(alpha = 0.34f),
+                border = androidx.compose.ui.graphics.Color(0xFFEF5350).copy(alpha = 0.70f),
+                content = androidx.compose.ui.graphics.Color(0xFFFFCDD2),
+            )
+        } else {
+            SectionChipPalette(
+                background = androidx.compose.ui.graphics.Color(0xFFE53935).copy(alpha = 0.16f),
+                border = androidx.compose.ui.graphics.Color(0xFFC62828).copy(alpha = 0.60f),
+                content = androidx.compose.ui.graphics.Color(0xFFB71C1C),
+            )
+        }
+        // 블룸 이펙트 -> 파란 칩셋 (카드 블룸 배지 색상)
+        normalized == "블룸 이펙트" || normalized == "ブルームエフェクト" -> if (isDark) {
+            SectionChipPalette(
+                background = androidx.compose.ui.graphics.Color(0xFF1565C0).copy(alpha = 0.34f),
+                border = androidx.compose.ui.graphics.Color(0xFF42A5F5).copy(alpha = 0.70f),
+                content = androidx.compose.ui.graphics.Color(0xFF90CAF9),
+            )
+        } else {
+            SectionChipPalette(
+                background = androidx.compose.ui.graphics.Color(0xFF1E88E5).copy(alpha = 0.16f),
+                border = androidx.compose.ui.graphics.Color(0xFF1565C0).copy(alpha = 0.60f),
+                content = androidx.compose.ui.graphics.Color(0xFF0D47A1),
+            )
+        }
+        // SP 오시 스킬 -> 골드/주황 칩셋
+        normalized == "SP 오시 스킬" || normalized == "SP推しスキル" -> if (isDark) {
+            SectionChipPalette(
+                background = androidx.compose.ui.graphics.Color(0xFFEF6C00).copy(alpha = 0.34f),
+                border = androidx.compose.ui.graphics.Color(0xFFFFA726).copy(alpha = 0.70f),
+                content = androidx.compose.ui.graphics.Color(0xFFFFCC80),
+            )
+        } else {
+            SectionChipPalette(
+                background = androidx.compose.ui.graphics.Color(0xFFFB8C00).copy(alpha = 0.18f),
+                border = androidx.compose.ui.graphics.Color(0xFFEF6C00).copy(alpha = 0.60f),
+                content = androidx.compose.ui.graphics.Color(0xFFE65100),
+            )
+        }
+        // 오시 스테이지 스킬 -> 보라 칩셋
+        normalized == "오시 스테이지 스킬" || normalized == "推しステージスキル" -> if (isDark) {
+            SectionChipPalette(
+                background = androidx.compose.ui.graphics.Color(0xFF7B1FA2).copy(alpha = 0.34f),
+                border = androidx.compose.ui.graphics.Color(0xFFAB47BC).copy(alpha = 0.70f),
+                content = androidx.compose.ui.graphics.Color(0xFFCE93D8),
+            )
+        } else {
+            SectionChipPalette(
+                background = androidx.compose.ui.graphics.Color(0xFF8E24AA).copy(alpha = 0.16f),
+                border = androidx.compose.ui.graphics.Color(0xFF6A1B9A).copy(alpha = 0.60f),
+                content = androidx.compose.ui.graphics.Color(0xFF4A148C),
+            )
+        }
+        // 오시 스킬 -> 핑크/마젠타 칩셋
+        normalized == "오시 스킬" || normalized == "推しスキル" -> if (isDark) {
+            SectionChipPalette(
+                background = androidx.compose.ui.graphics.Color(0xFFAD1457).copy(alpha = 0.34f),
+                border = androidx.compose.ui.graphics.Color(0xFFEC407A).copy(alpha = 0.70f),
+                content = androidx.compose.ui.graphics.Color(0xFFF48FB1),
+            )
+        } else {
+            SectionChipPalette(
+                background = androidx.compose.ui.graphics.Color(0xFFD81B60).copy(alpha = 0.16f),
+                border = androidx.compose.ui.graphics.Color(0xFFAD1457).copy(alpha = 0.60f),
+                content = androidx.compose.ui.graphics.Color(0xFF880E4F),
+            )
+        }
+        // 엑스트라 -> 남보라/인디고 칩셋
+        normalized == "엑스트라" || normalized == "エクストラ" -> if (isDark) {
+            SectionChipPalette(
+                background = androidx.compose.ui.graphics.Color(0xFF4527A0).copy(alpha = 0.34f),
+                border = androidx.compose.ui.graphics.Color(0xFF7E57C2).copy(alpha = 0.70f),
+                content = androidx.compose.ui.graphics.Color(0xFFB39DDB),
+            )
+        } else {
+            SectionChipPalette(
+                background = androidx.compose.ui.graphics.Color(0xFF5E35B1).copy(alpha = 0.16f),
+                border = androidx.compose.ui.graphics.Color(0xFF4527A0).copy(alpha = 0.60f),
+                content = androidx.compose.ui.graphics.Color(0xFF311B92),
+            )
+        }
+        // 서포트 유형 -> 청록/틸 칩셋
+        normalized.startsWith("서포트") || normalized.startsWith("サポート") -> if (isDark) {
+            SectionChipPalette(
+                background = androidx.compose.ui.graphics.Color(0xFF00695C).copy(alpha = 0.34f),
+                border = androidx.compose.ui.graphics.Color(0xFF26A69A).copy(alpha = 0.70f),
+                content = androidx.compose.ui.graphics.Color(0xFF80CBC4),
+            )
+        } else {
+            SectionChipPalette(
+                background = androidx.compose.ui.graphics.Color(0xFF00897B).copy(alpha = 0.16f),
+                border = androidx.compose.ui.graphics.Color(0xFF00695C).copy(alpha = 0.60f),
+                content = androidx.compose.ui.graphics.Color(0xFF004D40),
+            )
+        }
+        // 태그 -> 스카이블루 칩셋
+        normalized == "태그" || normalized == "タグ" -> if (isDark) {
+            SectionChipPalette(
+                background = androidx.compose.ui.graphics.Color(0xFF0277BD).copy(alpha = 0.30f),
+                border = androidx.compose.ui.graphics.Color(0xFF29B6F6).copy(alpha = 0.65f),
+                content = androidx.compose.ui.graphics.Color(0xFF81D4FA),
+            )
+        } else {
+            SectionChipPalette(
+                background = androidx.compose.ui.graphics.Color(0xFF0288D1).copy(alpha = 0.15f),
+                border = androidx.compose.ui.graphics.Color(0xFF0277BD).copy(alpha = 0.55f),
+                content = androidx.compose.ui.graphics.Color(0xFF01579B),
+            )
+        }
+        else -> SectionChipPalette(
+            background = MaterialTheme.colorScheme.secondaryContainer,
+            border = MaterialTheme.colorScheme.outline.copy(alpha = 0.40f),
+            content = MaterialTheme.colorScheme.onSecondaryContainer,
+        )
+    }
+}
+
 @Composable
 private fun SectionChip(text: String) {
+    val palette = resolveSectionChipPalette(text)
     Box(
         modifier = Modifier
-            .background(MaterialTheme.colorScheme.secondaryContainer, RoundedCornerShape(999.dp))
-            .border(BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.40f)), RoundedCornerShape(999.dp))
-            .padding(horizontal = 9.dp, vertical = 4.dp),
+            .background(palette.background, RoundedCornerShape(8.dp))
+            .border(BorderStroke(1.dp, palette.border), RoundedCornerShape(8.dp))
+            .padding(horizontal = 10.dp, vertical = 4.dp),
     ) {
-        Text(text = text, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.Bold,
+            color = palette.content,
+        )
     }
 }
 
@@ -3254,10 +3445,10 @@ private fun SectionChip(text: String) {
 private fun DetailLine(line: String, highlightRegex: Regex) {
     splitSectionLabel(line)?.let { (label, rest) ->
         if (rest.isBlank()) {
-            Text(label, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+            SectionChip(label)
         } else {
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(label, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                SectionChip(label)
                 Text(buildHighlightedTagText(rest, MaterialTheme.colorScheme.primary, highlightRegex), style = MaterialTheme.typography.bodyMedium)
             }
         }
@@ -3427,6 +3618,7 @@ private fun prettifyDetailText(
     if (stripJapaneseChars) {
         normalized = JAPANESE_CHAR_REGEX.replace(normalized, " ")
     }
+    normalized = BULLET_SQUARE_SPLIT_REGEX.replace(normalized, "\n■")
 
     var lines = normalized.lines()
         .map(::normalizeInlineWhitespace)
@@ -3439,6 +3631,8 @@ private fun prettifyDetailText(
                 marker != null &&
                 marker.range.first > 0 &&
                 !marker.value.startsWith("#") &&
+                !merged.startsWith("■") &&
+                !merged.startsWith("◆") &&
                 !DETAIL_PREFIX_PATTERN.containsMatchIn(merged)
             ) {
                 merged = merged.substring(marker.range.first)
@@ -3461,7 +3655,8 @@ private fun prettifyDetailText(
     val expanded = lines
 
     val markerIndex = expanded.indexOfFirst { splitSectionLabel(it) != null }
-    val trimmed = if (markerIndex >= 0) expanded.drop(markerIndex) else expanded
+    val hasLeadingBullet = markerIndex > 0 && expanded.take(markerIndex).any { it.startsWith("■") || it.startsWith("◆") }
+    val trimmed = if (markerIndex >= 0 && !hasLeadingBullet) expanded.drop(markerIndex) else expanded
     val filtered = trimmed.filterNot { isNoiseMetadataLine(it, metadataTokens) }
 
     val result = mutableListOf<String>()
