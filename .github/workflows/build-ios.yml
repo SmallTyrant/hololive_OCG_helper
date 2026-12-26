@@ -15,6 +15,20 @@ on:
       - '.github/workflows/build-ios.yml'
   workflow_dispatch:
     inputs:
+      runner:
+        description: 'iOS 27+ SDK 지원 macOS 러너 (기본: xcode-27 / 풀 혼잡 시 xcode-27-xlarge 선택)'
+        required: false
+        default: 'xcode-27'
+        type: choice
+        options:
+          - xcode-27
+          - xcode-27-xlarge
+          - macos-latest
+      min_ios_sdk:
+        description: '최소 요구 iOS SDK 메이저 버전 (기본: 27 이상)'
+        required: false
+        default: '27'
+        type: string
       upload_testflight:
         description: '빌드 성공 후 TestFlight 업로드 실행 (false면 빌드 검증만 수행)'
         required: false
@@ -30,8 +44,8 @@ concurrency:
 
 jobs:
   build-and-upload:
-    name: iOS 빌드 검증 및 TestFlight 업로드 (iOS 27 SDK)
-    runs-on: xcode-27
+    name: iOS 빌드 검증 및 TestFlight 업로드 (iOS 27+ SDK)
+    runs-on: ${{ inputs.runner || 'xcode-27' }}
     timeout-minutes: 35
 
     steps:
@@ -108,29 +122,44 @@ jobs:
             exit 1
           fi
 
-      - name: Xcode 27 선택 및 iOS 27 SDK 검증
+      - name: 최신 Xcode 선택 및 iOS 27+ SDK 검증
+        env:
+          MIN_IOS_SDK: ${{ inputs.min_ios_sdk || '27' }}
         run: |
           set -euo pipefail
+          if ! [[ "$MIN_IOS_SDK" =~ ^[0-9]+$ ]] || [ "$MIN_IOS_SDK" -lt 27 ]; then
+            echo "❌ min_ios_sdk는 27 이상의 정수여야 합니다: $MIN_IOS_SDK"
+            exit 1
+          fi
+
           echo "설치된 Xcode 목록:"
           ls -ld /Applications/Xcode*.app || true
 
           BEST_XCODE=""
-          BEST_VER=""
+          BEST_SDK_VER=""
+          BEST_XCODE_VER=""
           for app in /Applications/Xcode*.app; do
             [ -d "$app" ] || continue
+            [ -L "$app" ] && continue
             PLIST="$app/Contents/Info.plist"
             [ -f "$PLIST" ] || continue
-            VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PLIST" 2>/dev/null || true)"
-            [ -n "$VER" ] || continue
-            echo "  - $app (Xcode $VER)"
-            if [ -z "$BEST_VER" ] || [ "$(printf '%s\n%s\n' "$BEST_VER" "$VER" | sort -V | tail -n 1)" = "$VER" ]; then
-              BEST_VER="$VER"
+            XVER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PLIST" 2>/dev/null || true)"
+            [ -n "$XVER" ] || continue
+            SDKS="$(DEVELOPER_DIR="$app/Contents/Developer" xcodebuild -showsdks 2>/dev/null | grep -oE 'iphoneos[0-9]+(\.[0-9]+)?' | sort -V | tail -n 1 || true)"
+            SDK_VER="${SDKS#iphoneos}"
+            echo "  - $app (Xcode $XVER, iOS SDK ${SDK_VER:-없음})"
+            [ -n "$SDK_VER" ] || continue
+            if [ -z "$BEST_SDK_VER" ] || \
+              [ "$(printf '%s\n%s\n' "$BEST_SDK_VER" "$SDK_VER" | sort -V | tail -n 1)" != "$BEST_SDK_VER" ] || \
+              { [ "$BEST_SDK_VER" = "$SDK_VER" ] && [ "$(printf '%s\n%s\n' "$BEST_XCODE_VER" "$XVER" | sort -V | tail -n 1)" = "$XVER" ]; }; then
+              BEST_SDK_VER="$SDK_VER"
+              BEST_XCODE_VER="$XVER"
               BEST_XCODE="$app"
             fi
           done
 
           if [ -n "$BEST_XCODE" ]; then
-            echo "선택된 최신 Xcode: $BEST_XCODE (Xcode $BEST_VER)"
+            echo "선택된 최신 Xcode: $BEST_XCODE (Xcode $BEST_XCODE_VER / iOS SDK $BEST_SDK_VER)"
             sudo xcode-select -s "$BEST_XCODE/Contents/Developer"
           fi
 
@@ -139,11 +168,11 @@ jobs:
           echo "$IOS_SDKS"
 
           IOS_SDK_ID="$(echo "$IOS_SDKS" | grep -oE 'iphoneos[0-9]+(\.[0-9]+)?' | sort -V | tail -n 1 || true)"
-          echo "감지된 iOS SDK: ${IOS_SDK_ID:-없음}"
+          echo "감지된 iOS SDK: ${IOS_SDK_ID:-없음} (요구 최소: iOS ${MIN_IOS_SDK}+)"
           IOS_SDK_MAJOR="${IOS_SDK_ID#iphoneos}"
           IOS_SDK_MAJOR="${IOS_SDK_MAJOR%%.*}"
-          if [ -z "$IOS_SDK_MAJOR" ] || [ "$IOS_SDK_MAJOR" -lt 27 ]; then
-            echo "❌ iOS 27 이상 SDK가 필요합니다. 현재 SDK: ${IOS_SDK_ID:-없음} (xcode-27 러너를 사용해 주세요)"
+          if [ -z "$IOS_SDK_MAJOR" ] || [ "$IOS_SDK_MAJOR" -lt "$MIN_IOS_SDK" ]; then
+            echo "❌ iOS ${MIN_IOS_SDK} 이상 SDK가 필요합니다. 현재 SDK: ${IOS_SDK_ID:-없음} (xcode-27 또는 xcode-27-xlarge 러너를 사용해 주세요)"
             exit 1
           fi
           echo "ios_sdk_id=$IOS_SDK_ID" >> "$GITHUB_ENV"

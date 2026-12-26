@@ -640,35 +640,12 @@ fun CardOcrScannerDialog(
                     }
                 }
 
-                // 4. 상태 표시 필
-                Surface(
+                // 4. 상태 표시 필 (앱 공통 하단 토스트 필 디자인 통일)
+                FloatingToastPill(
+                    message = statusText,
+                    loading = busyProcessing,
                     modifier = Modifier.padding(top = 8.dp),
-                    shape = RoundedCornerShape(18.dp),
-                    color = Color.Black.copy(alpha = 0.54f),
-                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.22f)),
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        if (busyProcessing) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(15.dp),
-                                strokeWidth = 2.dp,
-                                color = Color.White,
-                            )
-                        }
-                        Text(
-                            text = statusText,
-                            color = Color.White,
-                            style = MaterialTheme.typography.bodySmall,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                            textAlign = TextAlign.Center,
-                        )
-                    }
-                }
+                )
 
                 // 5. 하단 컨트롤 바: 좌측 '사진 불러오기', 우측 '초점 조절' + 충분한 하단·좌우 마진
                 Row(
