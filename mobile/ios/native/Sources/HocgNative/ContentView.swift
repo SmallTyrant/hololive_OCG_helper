@@ -1449,7 +1449,7 @@ struct ContentView: View {
                                         .shadow(color: .black.opacity(0.28), radius: 10, x: 0, y: 4)
                                         .padding(.horizontal, 20)
                                         .fixedSize(horizontal: false, vertical: true)
-                                        .alignmentGuide(.top) { d in d[.bottom] + 10 }
+                                        .alignmentGuide(.top) { d in d[.bottom] + 13 }
                                         .transition(.opacity.combined(with: .move(edge: .bottom)))
                                         .allowsHitTesting(false)
                                 }
