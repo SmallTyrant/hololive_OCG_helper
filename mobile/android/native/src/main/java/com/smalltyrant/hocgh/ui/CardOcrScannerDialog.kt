@@ -669,11 +669,11 @@ fun CardOcrScannerDialog(
                     }
                 }
 
-                // 5. 하단 컨트롤 바: 좌측 '사진 불러오기', 우측 '초점 조절' + 넉넉한 하단 마진
+                // 5. 하단 컨트롤 바: 좌측 '사진 불러오기', 우측 '초점 조절' + 충분한 하단·좌우 마진
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(top = 12.dp, bottom = 38.dp),
+                        .padding(start = 8.dp, end = 8.dp, top = 12.dp, bottom = 76.dp),
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {

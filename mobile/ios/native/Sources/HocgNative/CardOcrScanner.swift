@@ -1112,8 +1112,9 @@ struct CardOcrScannerSheet: View {
                         }
                     }
                 }
+                .padding(.horizontal, 8)
                 .padding(.top, 4)
-                .padding(.bottom, 34)
+                .padding(.bottom, 64)
             }
             .padding(.horizontal, 16)
         }
