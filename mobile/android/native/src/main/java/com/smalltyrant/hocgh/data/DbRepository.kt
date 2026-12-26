@@ -34,7 +34,7 @@ private val WORD_BOUNDARY_SEPARATORS = listOf(
 
 class DbRepository(private val paths: AppPaths) {
 
-    private val rarityOrder = listOf("C", "U", "R", "RR", "SR", "S", "RE", "RRR", "OSR", "OUR", "UR", "SEC", "SY", "OC", "HR", "P")
+    private val rarityOrder = AppConfig.DeckRules.RARITY_DISPLAY_ORDER
     private val rarityOrderIndex = rarityOrder.withIndex().associate { it.value to it.index }
 
     data class ImageTarget(

@@ -12,23 +12,20 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import com.smalltyrant.hocgh.data.AppConfig
 import com.smalltyrant.hocgh.ui.AppThemeMode
 import com.smalltyrant.hocgh.ui.HocgScreen
 import com.smalltyrant.hocgh.ui.PreferredLanguage
-
-private const val PREFS_NAME = "hocg_settings"
-private const val PREF_THEME_MODE = "theme_mode"
-private const val PREF_PREFERRED_LANGUAGE = "preferred_language"
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
-            val prefs = remember { getSharedPreferences(PREFS_NAME, MODE_PRIVATE) }
+            val prefs = remember { getSharedPreferences(AppConfig.App.PREFS_NAME, MODE_PRIVATE) }
             var themeMode by remember {
                 mutableStateOf(
                     AppThemeMode.fromValue(
-                        prefs.getString(PREF_THEME_MODE, AppThemeMode.SYSTEM.value),
+                        prefs.getString(AppConfig.App.PREF_THEME_MODE, AppThemeMode.SYSTEM.value),
                     ),
                 )
             }
@@ -36,7 +33,7 @@ class MainActivity : ComponentActivity() {
                 mutableStateOf(
                     PreferredLanguage.fromValue(
                         prefs.getString(
-                            PREF_PREFERRED_LANGUAGE,
+                            AppConfig.App.PREF_PREFERRED_LANGUAGE,
                             PreferredLanguage.fromSystemLocale().value,
                         ),
                     ),
@@ -56,12 +53,12 @@ class MainActivity : ComponentActivity() {
                         themeMode = themeMode,
                         onThemeModeChange = { nextMode ->
                             themeMode = nextMode
-                            prefs.edit().putString(PREF_THEME_MODE, nextMode.value).apply()
+                            prefs.edit().putString(AppConfig.App.PREF_THEME_MODE, nextMode.value).apply()
                         },
                         preferredLanguage = preferredLanguage,
                         onPreferredLanguageChange = { nextLanguage ->
                             preferredLanguage = nextLanguage
-                            prefs.edit().putString(PREF_PREFERRED_LANGUAGE, nextLanguage.value).apply()
+                            prefs.edit().putString(AppConfig.App.PREF_PREFERRED_LANGUAGE, nextLanguage.value).apply()
                         },
                     )
                 }

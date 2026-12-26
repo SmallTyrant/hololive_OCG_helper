@@ -13,17 +13,7 @@ import android.system.Os
 import kotlin.concurrent.withLock
 import java.security.MessageDigest
 
-private const val GITHUB_REPO = "SmallTyrant/hololive_OCG_helper"
-private const val DB_RELEASE_TAG = "DB"
-private const val DB_RELEASE_API = "https://api.github.com/repos/$GITHUB_REPO/releases/tags/$DB_RELEASE_TAG"
-private const val DB_DIRECT_URL = "https://github.com/$GITHUB_REPO/releases/download/$DB_RELEASE_TAG/hololive_ocg.sqlite"
-private const val APP_RELEASE_TAG = "install_file1"
-private const val APP_APK_ASSET_NAME = "app-release.apk"
-private const val APP_APK_DIRECT_URL = "https://github.com/$GITHUB_REPO/releases/download/$APP_RELEASE_TAG/$APP_APK_ASSET_NAME"
-private const val APP_VERSION_JSON_URL = "https://github.com/$GITHUB_REPO/releases/download/$APP_RELEASE_TAG/version.json"
-private const val LATEST_RELEASE_API = "https://api.github.com/repos/$GITHUB_REPO/releases/latest"
 private val ANDROID_TAG_REGEX = Regex("^android-v(\\d+\\.\\d+\\.\\d+)-build(\\d+)$")
-private val DB_EXTENSIONS = listOf(".sqlite", ".sqlite3", ".db")
 
 data class ReleaseDbInfo(
     val tag: String,
@@ -55,7 +45,7 @@ data class ReleaseApkInfo(
 
 class UpdateRepository {
     private val http = OkHttpClient.Builder()
-        .callTimeout(Duration.ofSeconds(120))
+        .callTimeout(Duration.ofSeconds(AppConfig.Network.DB_DOWNLOAD_TIMEOUT_SECONDS))
         .build()
 
     fun getLatestReleaseDbInfo(): ReleaseDbInfo {
@@ -77,7 +67,7 @@ class UpdateRepository {
         if (candidates.isNotEmpty()) {
             return candidates.maxWithOrNull(
                 compareBy<ReleaseApkInfo> { it.versionCode }
-                    .thenBy { if (it.tag == APP_RELEASE_TAG) 1 else 0 },
+                    .thenBy { if (it.tag == AppConfig.Release.APP_RELEASE_TAG) 1 else 0 },
             )!!
         }
         val cause = versionJsonResult.exceptionOrNull() ?: latestReleaseResult.exceptionOrNull()
@@ -89,7 +79,7 @@ class UpdateRepository {
         targetApkFile: File,
         onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit = { _, _ -> },
     ): File {
-        val url = apkInfo.assetUrl.trim().ifBlank { APP_APK_DIRECT_URL }
+        val url = apkInfo.assetUrl.trim().ifBlank { AppConfig.Release.APP_APK_DIRECT_URL }
         val parent = targetApkFile.parentFile ?: throw IOException("APK target directory is null")
         parent.mkdirs()
         val tempFile = File.createTempFile("hocg-apk-", ".download", parent)
@@ -97,7 +87,7 @@ class UpdateRepository {
         try {
             val request = Request.Builder()
                 .url(url)
-                .header("User-Agent", "hOCG_H/1.1")
+                .header("User-Agent", AppConfig.App.HTTP_USER_AGENT)
                 .header("Accept", "application/octet-stream")
                 .build()
 
@@ -179,9 +169,9 @@ class UpdateRepository {
     fun downloadLatestDb(targetDbFile: File): ReleaseDbInfo {
         val releaseInfo = runCatching { getLatestReleaseDbInfo() }.getOrElse {
             ReleaseDbInfo(
-                tag = DB_RELEASE_TAG,
-                assetName = "hololive_ocg.sqlite",
-                assetUrl = DB_DIRECT_URL,
+                tag = AppConfig.Release.DB_RELEASE_TAG,
+                assetName = AppConfig.Release.DB_ASSET_NAME,
+                assetUrl = AppConfig.Release.DB_DIRECT_DOWNLOAD_URL,
                 assetUpdatedAt = "",
                 assetDigest = "",
                 publishedAt = "",
@@ -195,7 +185,7 @@ class UpdateRepository {
         try {
             val request = Request.Builder()
                 .url(releaseInfo.assetUrl)
-                .header("User-Agent", "hOCG_H/1.1")
+                .header("User-Agent", AppConfig.App.HTTP_USER_AGENT)
                 .header("Accept", "application/octet-stream")
                 .build()
 
@@ -236,13 +226,13 @@ class UpdateRepository {
     }
 
     private fun fetchLatestReleasePayload(): JSONObject {
-        return fetchReleasePayload(DB_RELEASE_API)
+        return fetchReleasePayload(AppConfig.Release.DB_RELEASE_API_URL)
     }
 
     private fun fetchReleasePayload(url: String): JSONObject {
         val request = Request.Builder()
             .url(url)
-            .header("User-Agent", "hOCG_H/1.1")
+            .header("User-Agent", AppConfig.App.HTTP_USER_AGENT)
             .header("Accept", "application/vnd.github+json")
             .build()
 
@@ -293,7 +283,7 @@ class UpdateRepository {
     }
 
     private fun pickAsset(assets: JSONArray): Pair<String, String> {
-        for (preferred in listOf("hololive_ocg.sqlite")) {
+        for (preferred in listOf(AppConfig.Release.DB_ASSET_NAME)) {
             for (i in 0 until assets.length()) {
                 val item = assets.optJSONObject(i) ?: continue
                 val name = item.optString("name", "")
@@ -308,7 +298,7 @@ class UpdateRepository {
             val item = assets.optJSONObject(i) ?: continue
             val name = item.optString("name", "")
             val url = item.optString("browser_download_url", "")
-            if (url.isNotBlank() && DB_EXTENSIONS.any { ext -> name.endsWith(ext) }) {
+            if (url.isNotBlank() && AppConfig.Release.DB_ALLOWED_EXTENSIONS.any { ext -> name.endsWith(ext) }) {
                 return name to url
             }
         }
@@ -318,8 +308,8 @@ class UpdateRepository {
 
     private fun fetchVersionJsonApkInfo(): ReleaseApkInfo {
         val request = Request.Builder()
-            .url(APP_VERSION_JSON_URL)
-            .header("User-Agent", "hOCG_H/1.1")
+            .url(AppConfig.Release.APP_VERSION_JSON_URL)
+            .header("User-Agent", AppConfig.App.HTTP_USER_AGENT)
             .header("Accept", "application/json")
             .build()
 
@@ -340,12 +330,12 @@ class UpdateRepository {
         val fallbackCode = versionCodeFromName(versionName)
         val versionCode = payload.optLong("versionCode", fallbackCode).takeIf { it > 0 } ?: fallbackCode
         val downloadUrl = payload.optString("apkUrl", "").ifBlank {
-            payload.optString("downloadUrl", APP_APK_DIRECT_URL)
+            payload.optString("downloadUrl", AppConfig.Release.APP_APK_DIRECT_URL)
         }
 
         return ReleaseApkInfo(
-            tag = payload.optString("tag", APP_RELEASE_TAG),
-            assetName = APP_APK_ASSET_NAME,
+            tag = payload.optString("tag", AppConfig.Release.APP_RELEASE_TAG),
+            assetName = AppConfig.Release.APP_APK_ASSET_NAME,
             assetUrl = downloadUrl,
             assetUpdatedAt = payload.optString("updatedAt", ""),
             versionName = versionName,
@@ -355,7 +345,7 @@ class UpdateRepository {
     }
 
     private fun fetchLatestGitHubReleaseApkInfo(): ReleaseApkInfo {
-        val payload = fetchReleasePayload(LATEST_RELEASE_API)
+        val payload = fetchReleasePayload(AppConfig.Release.LATEST_RELEASE_API_URL)
         val tag = payload.optString("tag_name", "").trim()
         val assets = payload.optJSONArray("assets") ?: JSONArray()
 
@@ -368,12 +358,12 @@ class UpdateRepository {
             val item = assets.optJSONObject(i) ?: continue
             val name = item.optString("name", "")
             val url = item.optString("browser_download_url", "")
-            if (url.isNotBlank() && (name == APP_APK_ASSET_NAME || name.endsWith(".apk", ignoreCase = true))) {
+            if (url.isNotBlank() && (name == AppConfig.Release.APP_APK_ASSET_NAME || name.endsWith(".apk", ignoreCase = true))) {
                 apkName = name
                 apkUrl = url
                 apkUpdatedAt = item.optString("updated_at", "")
                 apkDigest = normalizeHash(item.optString("digest", ""))
-                if (name == APP_APK_ASSET_NAME) break
+                if (name == AppConfig.Release.APP_APK_ASSET_NAME) break
             }
         }
 
@@ -389,8 +379,8 @@ class UpdateRepository {
             ?: versionCodeFromName(versionName)
 
         return ReleaseApkInfo(
-            tag = tag.ifBlank { APP_RELEASE_TAG },
-            assetName = apkName.ifBlank { APP_APK_ASSET_NAME },
+            tag = tag.ifBlank { AppConfig.Release.APP_RELEASE_TAG },
+            assetName = apkName.ifBlank { AppConfig.Release.APP_APK_ASSET_NAME },
             assetUrl = apkUrl,
             assetUpdatedAt = apkUpdatedAt,
             versionName = versionName,

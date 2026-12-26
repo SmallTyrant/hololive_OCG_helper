@@ -25,7 +25,7 @@ private let wordBoundarySeparators: [String] = [
 
 final class DatabaseRepository {
     private let paths: AppPaths
-    private let rarityOrder = ["C", "U", "R", "RR", "SR", "S", "RE", "RRR", "OSR", "OUR", "UR", "SEC", "SY", "OC", "HR", "P"]
+    private let rarityOrder = AppConfig.DeckRules.rarityDisplayOrder
 
     private struct DbFingerprint: Equatable {
         let path: String

@@ -22,15 +22,15 @@ final class ImageRepository {
     private let tracker = ImageDownloadTracker()
     private let monitor = NWPathMonitor()
     private let monitorQueue = DispatchQueue(label: "hocg.network.monitor")
-    private let offlineImageMessage = "네트워크 연결이 필요합니다.\n또는 캐시된 이미지가 없습니다."
+    private let offlineImageMessage = AppConfig.Messages.offlineImageMessage
     private let session: URLSession
 
     init(paths: AppPaths) {
         self.paths = paths
         let config = URLSessionConfiguration.ephemeral
         config.waitsForConnectivity = false
-        config.timeoutIntervalForRequest = 20
-        config.timeoutIntervalForResource = 25
+        config.timeoutIntervalForRequest = AppConfig.Network.imageRequestTimeoutSeconds
+        config.timeoutIntervalForResource = AppConfig.Network.imageResourceTimeoutSeconds
         self.session = URLSession(configuration: config)
         monitor.start(queue: monitorQueue)
     }
@@ -75,8 +75,8 @@ final class ImageRepository {
 
         do {
             var request = URLRequest(url: resolved)
-            request.timeoutInterval = 20
-            request.setValue("hOCG_H/1.1", forHTTPHeaderField: "User-Agent")
+            request.timeoutInterval = AppConfig.Network.imageRequestTimeoutSeconds
+            request.setValue(AppConfig.App.httpUserAgent, forHTTPHeaderField: "User-Agent")
             let (tempFile, response) = try await session.download(for: request)
             guard let http = response as? HTTPURLResponse else {
                 return .error("이미지 로딩 실패")

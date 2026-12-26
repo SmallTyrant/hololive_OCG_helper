@@ -2,11 +2,6 @@ import Foundation
 import SQLite3
 import CryptoKit
 
-private let githubRepo = "SmallTyrant/hololive_OCG_helper"
-private let dbReleaseTag = "DB"
-private let dbReleaseAPI = URL(string: "https://api.github.com/repos/\(githubRepo)/releases/tags/\(dbReleaseTag)")!
-private let dbDirectURL = URL(string: "https://github.com/\(githubRepo)/releases/download/\(dbReleaseTag)/hololive_ocg.sqlite")!
-
 struct ReleaseDbInfo {
     let tag: String
     let assetName: String
@@ -23,9 +18,9 @@ struct ReleaseDbInfo {
 final class UpdateRepository {
 
     func latestReleaseDbInfo() async throws -> ReleaseDbInfo {
-        var request = URLRequest(url: dbReleaseAPI)
-        request.timeoutInterval = 20
-        request.setValue("hOCG_H/1.1", forHTTPHeaderField: "User-Agent")
+        var request = URLRequest(url: AppConfig.Release.dbReleaseAPIURL)
+        request.timeoutInterval = AppConfig.Network.apiTimeoutSeconds
+        request.setValue(AppConfig.App.httpUserAgent, forHTTPHeaderField: "User-Agent")
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
 
         let (data, response) = try await URLSession.shared.data(for: request)
@@ -57,9 +52,9 @@ final class UpdateRepository {
             releaseInfo = try await latestReleaseDbInfo()
         } catch {
             releaseInfo = ReleaseDbInfo(
-                tag: dbReleaseTag,
-                assetName: "hololive_ocg.sqlite",
-                assetURL: dbDirectURL,
+                tag: AppConfig.Release.dbReleaseTag,
+                assetName: AppConfig.Release.dbAssetName,
+                assetURL: AppConfig.Release.dbDirectDownloadURL,
                 assetUpdatedAt: "",
                 assetDigest: "",
                 publishedAt: "",
@@ -68,8 +63,8 @@ final class UpdateRepository {
         }
 
         var request = URLRequest(url: releaseInfo.assetURL)
-        request.timeoutInterval = 120
-        request.setValue("hOCG_H/1.1", forHTTPHeaderField: "User-Agent")
+        request.timeoutInterval = AppConfig.Network.dbDownloadTimeoutSeconds
+        request.setValue(AppConfig.App.httpUserAgent, forHTTPHeaderField: "User-Agent")
         request.setValue("application/octet-stream", forHTTPHeaderField: "Accept")
 
         let (tempDownloadedURL, response) = try await URLSession.shared.download(for: request)
@@ -150,7 +145,7 @@ final class UpdateRepository {
         for item in assets {
             let name = item["name"] as? String ?? ""
             let urlString = item["browser_download_url"] as? String ?? ""
-            if name == "hololive_ocg.sqlite", let url = URL(string: urlString) {
+            if name == AppConfig.Release.dbAssetName, let url = URL(string: urlString) {
                 return (name, url)
             }
         }
@@ -158,7 +153,7 @@ final class UpdateRepository {
         for item in assets {
             let name = item["name"] as? String ?? ""
             let urlString = item["browser_download_url"] as? String ?? ""
-            if [".sqlite", ".sqlite3", ".db"].contains(where: { name.hasSuffix($0) }),
+            if AppConfig.Release.dbAllowedExtensions.contains(where: { name.hasSuffix($0) }),
                let url = URL(string: urlString) {
                 return (name, url)
             }

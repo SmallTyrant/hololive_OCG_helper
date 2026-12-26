@@ -1,12 +1,12 @@
 import Foundation
 
-private let dbMissingToast = "DB파일이 없습니다. 네트워크 연결 후 메뉴에서 DB 수동갱신을 실행해주세요"
-private let dbUpdatingToast = "갱신중..."
-private let dbUpdatedToast = "갱신완료"
-private let bulkImageMaxConcurrency = 10
-private let bulkImageRetryCount = 1
-private let detailPrefetchLimit = 20
-private let detailPrefetchMaxConcurrency = 4
+private let dbMissingToast = AppConfig.Messages.dbMissingToast
+private let dbUpdatingToast = AppConfig.Messages.dbUpdatingToast
+private let dbUpdatedToast = AppConfig.Messages.dbUpdatedToast
+private let bulkImageMaxConcurrency = AppConfig.Network.bulkImageMaxConcurrency
+private let bulkImageRetryCount = AppConfig.Network.bulkImageRetryCount
+private let detailPrefetchLimit = AppConfig.Network.detailPrefetchLimit
+private let detailPrefetchMaxConcurrency = AppConfig.Network.detailPrefetchMaxConcurrency
 
 @MainActor
 final class HocgViewModel: ObservableObject {
@@ -77,7 +77,7 @@ final class HocgViewModel: ObservableObject {
             return
         }
         let now = ProcessInfo.processInfo.systemUptime
-        guard now - lastAutoDbCheckUptime >= 15.0 else {
+        guard now - lastAutoDbCheckUptime >= AppConfig.Network.foregroundDbCheckCooldownSeconds else {
             return
         }
         lastAutoDbCheckUptime = now

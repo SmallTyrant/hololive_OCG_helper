@@ -357,7 +357,7 @@ struct ContentView: View {
     }
 
     private func isOshi(_ card: DeckCardCandidate) -> Bool {
-        card.cardType.contains("오시") || card.cardType.contains("推し")
+        AppConfig.DeckRules.oshiTypeKeywords.contains(where: { card.cardType.contains($0) })
     }
 
     private func isYell(_ card: DeckCardCandidate) -> Bool {
@@ -369,8 +369,7 @@ struct ContentView: View {
         }
         let c = card.color.lowercased()
         let t = card.cardType.lowercased()
-        return c.contains("옐") || c.contains("엘") || c.contains("yell") || c.contains("エール")
-            || t.contains("옐") || t.contains("엘") || t.contains("yell") || t.contains("エール")
+        return AppConfig.DeckRules.yellKeywords.contains(where: { c.contains($0) || t.contains($0) })
     }
 
     private func hasUnlimitedPerCardRule(_ card: DeckCardCandidate) -> Bool {
@@ -379,16 +378,10 @@ struct ContentView: View {
             .filter { !$0.isWhitespace }
         let normalizedJa = card.jaText
             .filter { !$0.isWhitespace }
-        return normalizedKo.contains("덱에몇장이라도넣을수있")
-            || normalizedKo.contains("이카드는갯수제한이없다")
-            || normalizedKo.contains("이카드는수량제한이없다")
-            || normalizedKo.contains("갯수제한이없다")
-            || normalizedKo.contains("수량제한이없다")
-            || normalizedKo.contains("몇장이라도넣을수있다")
-            || normalizedKo.contains("갯수상관없이여러장넣을수있다")
-            || normalizedKo.contains("수량상관없이여러장넣을수있다")
-            || normalizedJa.contains("デッキに何枚でも入れられる")
-            || (normalizedJa.contains("何枚でも") && normalizedJa.contains("入れられる"))
+        return AppConfig.DeckRules.unlimitedKoPhrases.contains(where: { normalizedKo.contains($0) })
+            || normalizedJa.contains(AppConfig.DeckRules.unlimitedJaFullPhrase)
+            || (normalizedJa.contains(AppConfig.DeckRules.unlimitedJaPartA)
+                && normalizedJa.contains(AppConfig.DeckRules.unlimitedJaPartB))
     }
 
     private func hasOneCopyByRarity(_ card: DeckCardCandidate) -> Bool {
@@ -403,15 +396,15 @@ struct ContentView: View {
                 rarities.insert(rarity)
             }
         }
-        return rarities.contains("OUR") || rarities.contains("OSR")
+        return !rarities.isDisjoint(with: AppConfig.DeckRules.oneCopyRarities)
     }
 
     private func maxPerCard(_ card: DeckCardCandidate) -> Int {
-        if isOshi(card) { return 1 }
-        if hasOneCopyByRarity(card) { return 1 }
+        if isOshi(card) { return AppConfig.DeckRules.oneCopyLimit }
+        if hasOneCopyByRarity(card) { return AppConfig.DeckRules.oneCopyLimit }
         if isYell(card) { return Int.max }
         if hasUnlimitedPerCardRule(card) { return Int.max }
-        return 4
+        return AppConfig.DeckRules.defaultMaxCopiesPerCard
     }
 
     private func totalQuantity(_ entries: [DeckEntryState]) -> Int {
@@ -462,14 +455,14 @@ struct ContentView: View {
         if perCardLimit != .max, qty >= perCardLimit {
             return "이 카드는 최대 \(perCardLimit)장까지만 편성 가능합니다."
         }
-        if isOshi(card), deckOshiCount >= 1 {
-            return "오시는 1장만 편성 가능합니다."
+        if isOshi(card), deckOshiCount >= AppConfig.DeckRules.maxOshiCards {
+            return "오시는 \(AppConfig.DeckRules.maxOshiCards)장만 편성 가능합니다."
         }
-        if isYell(card), deckYellCount >= 20 {
-            return "옐 슬롯이 가득 찼습니다 (20/20)."
+        if isYell(card), deckYellCount >= AppConfig.DeckRules.maxYellCards {
+            return "옐 슬롯이 가득 찼습니다 (\(AppConfig.DeckRules.maxYellCards)/\(AppConfig.DeckRules.maxYellCards))."
         }
-        if !isOshi(card) && !isYell(card) && deckMainCount >= 50 {
-            return "덱이 가득 찼습니다 (50/50)."
+        if !isOshi(card) && !isYell(card) && deckMainCount >= AppConfig.DeckRules.maxMainCards {
+            return "덱이 가득 찼습니다 (\(AppConfig.DeckRules.maxMainCards)/\(AppConfig.DeckRules.maxMainCards))."
         }
         return nil
     }
@@ -477,7 +470,7 @@ struct ContentView: View {
     private func showDeckToast(_ message: String) {
         deckToastMessage = message
         Task {
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            try? await Task.sleep(nanoseconds: AppConfig.Network.deckToastDurationNanoseconds)
             if deckToastMessage == message {
                 deckToastMessage = nil
             }
@@ -1164,18 +1157,18 @@ struct ContentView: View {
                         return (printId, nil)
                     }
                     var request = URLRequest(url: url)
-                    request.timeoutInterval = 20
+                    request.timeoutInterval = AppConfig.Network.imageRequestTimeoutSeconds
                     guard let (file, response) = try? await URLSession.shared.download(for: request) else {
                         return (printId, nil)
                     }
                     defer { try? FileManager.default.removeItem(at: file) }
                     guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
                           let attributes = try? FileManager.default.attributesOfItem(atPath: file.path),
-                          let size = attributes[.size] as? NSNumber, size.int64Value <= 5 * 1024 * 1024,
+                          let size = attributes[.size] as? NSNumber, size.int64Value <= AppConfig.Network.maxDeckImageDownloadBytes,
                           let source = CGImageSourceCreateWithURL(file as CFURL, nil),
                           let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, [
                               kCGImageSourceCreateThumbnailFromImageAlways: true,
-                              kCGImageSourceThumbnailMaxPixelSize: 210,
+                              kCGImageSourceThumbnailMaxPixelSize: AppConfig.Network.deckGridThumbnailMaxPixelSize,
                               kCGImageSourceCreateThumbnailWithTransform: true,
                           ] as CFDictionary) else {
                         return (printId, nil)
@@ -1195,7 +1188,7 @@ struct ContentView: View {
 
     private func buildDeckGridImage(deck: SavedDeckState, images: [Int64: UIImage]) -> UIImage? {
         let entries = deck.entries
-        guard !entries.isEmpty, entries.count <= 200 else { return nil }
+        guard !entries.isEmpty, entries.count <= AppConfig.DeckRules.maxSavedDeckEntries else { return nil }
 
         let oshiEntries = entries.filter { isOshi($0.card) }
         let yellEntries = entries.filter { !isOshi($0.card) && isYell($0.card) }
@@ -3511,8 +3504,8 @@ private struct MenuTabView: View {
                     Text("Licensed under MIT.")
                         .font(.footnote)
                         .foregroundColor(.secondary)
-                    Link("hocg-deck-convert GitHub", destination: URL(string: "https://github.com/Qrimpuff/hocg-deck-convert")!)
-                    Link("MIT License", destination: URL(string: "https://github.com/Qrimpuff/hocg-deck-convert/blob/main/LICENSE")!)
+                    Link("hocg-deck-convert GitHub", destination: AppConfig.External.deckConvertGitHubURL)
+                    Link("MIT License", destination: AppConfig.External.deckConvertLicenseURL)
                 }
             }
             .navigationTitle("메뉴 및 설정")

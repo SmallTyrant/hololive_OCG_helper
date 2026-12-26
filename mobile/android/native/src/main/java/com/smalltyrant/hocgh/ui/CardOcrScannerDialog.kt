@@ -88,6 +88,7 @@ import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.japanese.JapaneseTextRecognizerOptions
 import com.smalltyrant.hocgh.data.CardOcrMatcher
+import com.smalltyrant.hocgh.data.AppConfig
 import com.smalltyrant.hocgh.data.OcrMatchResult
 import com.smalltyrant.hocgh.data.OcrScoredCandidate
 import com.smalltyrant.hocgh.model.PrintRow
@@ -154,7 +155,7 @@ fun CardOcrScannerDialog(
 
     LaunchedEffect(focusTriggerToken) {
         if (focusTriggerToken > 0) {
-            delay(850L)
+            delay(AppConfig.Network.OCR_FOCUS_RING_MS)
             focusRingPoint = null
         }
     }

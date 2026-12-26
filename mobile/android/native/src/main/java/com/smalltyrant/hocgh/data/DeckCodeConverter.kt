@@ -22,7 +22,7 @@ object DeckCodeConverter {
     // ─── 카드 분류 helpers ───
 
     fun isOshi(card: DeckCardCandidate): Boolean =
-        card.cardType.contains("오시") || card.cardType.contains("推し")
+        AppConfig.DeckRules.OSHI_TYPE_KEYWORDS.any { card.cardType.contains(it) }
 
     private fun isYellCardNumber(cardNumber: String): Boolean {
         val cn = cardNumber.trim()
@@ -34,8 +34,7 @@ object DeckCodeConverter {
         if (isYellCardNumber(card.cardNumber)) return true
         val c = card.color.lowercase()
         val t = card.cardType.lowercase()
-        return c.contains("옐") || c.contains("엘") || c.contains("yell") || c.contains("エール") ||
-            t.contains("옐") || t.contains("엘") || t.contains("yell") || t.contains("エール")
+        return AppConfig.DeckRules.YELL_KEYWORDS.any { kw -> c.contains(kw) || t.contains(kw) }
     }
 
     // ─── HoloDuel Export ───
@@ -208,19 +207,18 @@ object DeckCodeConverter {
             "올바르지 않은 부시나비 코드입니다."
         }
 
-        val proxyBaseUrl = "https://hocg-deck-convert-api.onrender.com"
-        val apiUrl = URL("$proxyBaseUrl/view-deck")
+        val apiUrl = URL("${AppConfig.External.DECK_CONVERT_PROXY_BASE_URL}/view-deck")
         val conn = apiUrl.openConnection() as HttpURLConnection
         conn.requestMethod = "POST"
         conn.doOutput = true
         conn.setRequestProperty("Content-Type", "application/json")
-        conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36")
-        conn.connectTimeout = 30000
-        conn.readTimeout    = 45000
+        conn.setRequestProperty("User-Agent", AppConfig.External.DECK_LOG_USER_AGENT)
+        conn.connectTimeout = AppConfig.Network.DECK_LOG_CONNECT_TIMEOUT_MS
+        conn.readTimeout    = AppConfig.Network.DECK_LOG_READ_TIMEOUT_MS
 
         try {
             val body = JSONObject().apply {
-                put("game_title_id", 9)
+                put("game_title_id", AppConfig.External.DECK_LOG_GAME_TITLE_ID)
                 put("code", normalizedCode)
             }.toString()
             OutputStreamWriter(conn.outputStream).use { it.write(body) }
@@ -266,9 +264,9 @@ object DeckCodeConverter {
             }
         }
 
-        val safeTitle = title.take(25).ifBlank { "덱" }
+        val safeTitle = title.take(AppConfig.External.DECK_LOG_MAX_TITLE_LENGTH).ifBlank { "덱" }
         val body = JSONObject().apply {
-            put("game_title_id", 9)
+            put("game_title_id", AppConfig.External.DECK_LOG_GAME_TITLE_ID)
             put("deck_id", "")
             put("title", safeTitle)
             put("p_list", pList)
@@ -276,16 +274,14 @@ object DeckCodeConverter {
             put("sub_list", subList)
         }.toString()
 
-        val deckLogBaseUrl = "https://decklog.bushiroad.com"
-        val proxyBaseUrl = "https://hocg-deck-convert-api.onrender.com"
-        val apiUrl  = URL("$proxyBaseUrl/publish-deck")
+        val apiUrl  = URL("${AppConfig.External.DECK_CONVERT_PROXY_BASE_URL}/publish-deck")
         val conn = apiUrl.openConnection() as HttpURLConnection
         conn.requestMethod = "POST"
         conn.doOutput = true
         conn.setRequestProperty("Content-Type", "application/json")
-        conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36")
-        conn.connectTimeout = 30000
-        conn.readTimeout    = 45000
+        conn.setRequestProperty("User-Agent", AppConfig.External.DECK_LOG_USER_AGENT)
+        conn.connectTimeout = AppConfig.Network.DECK_LOG_CONNECT_TIMEOUT_MS
+        conn.readTimeout    = AppConfig.Network.DECK_LOG_READ_TIMEOUT_MS
 
         val respText = try {
             OutputStreamWriter(conn.outputStream).use { it.write(body) }
@@ -304,7 +300,7 @@ object DeckCodeConverter {
         val deckId = json.optString("deck_id", "").takeIf { it.isNotEmpty() }
             ?: error("부시나비 업로드 실패: ${respText.take(200)}")
 
-        "$deckLogBaseUrl/view/$deckId"
+        "${AppConfig.External.DECK_LOG_BASE_URL}/view/$deckId"
     }
 
     // ─── private helpers ───
@@ -314,15 +310,8 @@ object DeckCodeConverter {
         if (trimmed.isEmpty()) return ""
 
         val lower = trimmed.lowercase()
-        val extracted = when {
-            lower.startsWith("https://decklog-en.bushiroad.com/ja/view/") ->
-                trimmed.drop("https://decklog-en.bushiroad.com/ja/view/".length)
-            lower.startsWith("https://decklog-en.bushiroad.com/view/") ->
-                trimmed.drop("https://decklog-en.bushiroad.com/view/".length)
-            lower.startsWith("https://decklog.bushiroad.com/view/") ->
-                trimmed.drop("https://decklog.bushiroad.com/view/".length)
-            else -> trimmed
-        }
+        val matchedPrefix = AppConfig.External.DECK_LOG_VIEW_PREFIXES.firstOrNull { lower.startsWith(it) }
+        val extracted = if (matchedPrefix != null) trimmed.drop(matchedPrefix.length) else trimmed
 
         val withoutQuery = extracted.substringBefore('?')
         val withoutHash = withoutQuery.substringBefore('#')

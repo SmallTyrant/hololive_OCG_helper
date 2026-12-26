@@ -55,7 +55,7 @@ jobs:
           import os
           import sqlite3
           from pathlib import Path
-          from app.services.db import validate_app_schema
+          from app.services.schema import validate_app_schema
 
           db_path = Path("app/assets/hololive_ocg.sqlite")
           if not db_path.is_file() or db_path.stat().st_size == 0:

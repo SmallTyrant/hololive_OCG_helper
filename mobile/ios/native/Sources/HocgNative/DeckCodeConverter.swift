@@ -9,7 +9,7 @@ enum DeckCodeConverter {
     // MARK: - 카드 분류 helpers
 
     static func isOshiCard(_ card: DeckCardCandidate) -> Bool {
-        card.cardType.contains("오시") || card.cardType.contains("推し")
+        AppConfig.DeckRules.oshiTypeKeywords.contains(where: { card.cardType.contains($0) })
     }
 
     private static func isYellCardNumber(_ cardNumber: String) -> Bool {
@@ -25,8 +25,7 @@ enum DeckCodeConverter {
         if isYellCardNumber(card.cardNumber) { return true }
         let c = card.color.lowercased()
         let t = card.cardType.lowercased()
-        return c.contains("옐") || c.contains("엘") || c.contains("yell") || c.contains("エール")
-            || t.contains("옐") || t.contains("엘") || t.contains("yell") || t.contains("エール")
+        return AppConfig.DeckRules.yellKeywords.contains(where: { c.contains($0) || t.contains($0) })
     }
 
     // MARK: - HoloDuel Export
@@ -234,15 +233,14 @@ enum DeckCodeConverter {
             throw DeckCodeError.parseError("올바르지 않은 부시나비 코드입니다.")
         }
 
-        let proxyBaseURL = "https://hocg-deck-convert-api.onrender.com"
-        let apiURL = URL(string: "\(proxyBaseURL)/view-deck")!
+        let apiURL = URL(string: "\(AppConfig.External.deckConvertProxyBaseURL)/view-deck")!
         var req = URLRequest(url: apiURL)
-        req.timeoutInterval = 45
+        req.timeoutInterval = AppConfig.Network.deckLogTimeoutSeconds
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+        req.setValue(AppConfig.External.deckLogUserAgent, forHTTPHeaderField: "User-Agent")
         let requestBody: [String: Any] = [
-            "game_title_id": 9,
+            "game_title_id": AppConfig.External.deckLogGameTitleId,
             "code": normalizedCode,
         ]
         req.httpBody = try JSONSerialization.data(withJSONObject: requestBody)
@@ -283,9 +281,9 @@ enum DeckCodeConverter {
             }
         }
 
-        let clampedTitle = String(title.prefix(25))
+        let clampedTitle = String(title.prefix(AppConfig.External.deckLogMaxTitleLength))
         let body: [String: Any] = [
-            "game_title_id": 9,
+            "game_title_id": AppConfig.External.deckLogGameTitleId,
             "deck_id": "",
             "title": clampedTitle.isEmpty ? "덱" : clampedTitle,
             "p_list": oshiList,
@@ -293,14 +291,12 @@ enum DeckCodeConverter {
             "sub_list": cheerList,
         ]
 
-        let deckLogBaseURL = "https://decklog.bushiroad.com"
-        let proxyBaseURL = "https://hocg-deck-convert-api.onrender.com"
-        let apiURL = URL(string: "\(proxyBaseURL)/publish-deck")!
+        let apiURL = URL(string: "\(AppConfig.External.deckConvertProxyBaseURL)/publish-deck")!
         var req = URLRequest(url: apiURL)
-        req.timeoutInterval = 45
+        req.timeoutInterval = AppConfig.Network.deckLogTimeoutSeconds
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+        req.setValue(AppConfig.External.deckLogUserAgent, forHTTPHeaderField: "User-Agent")
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
 
         let (data, resp) = try await URLSession.shared.data(for: req)
@@ -315,7 +311,7 @@ enum DeckCodeConverter {
             throw DeckCodeError.publishFailed(raw.prefix(120).description)
         }
 
-        return "\(deckLogBaseURL)/view/\(deckId)"
+        return "\(AppConfig.External.deckLogBaseURL)/view/\(deckId)"
     }
 
     // MARK: - Private helpers
@@ -326,12 +322,8 @@ enum DeckCodeConverter {
         let lower = trimmed.lowercased()
 
         let extracted: String
-        if lower.hasPrefix("https://decklog-en.bushiroad.com/ja/view/") {
-            extracted = String(trimmed.dropFirst("https://decklog-en.bushiroad.com/ja/view/".count))
-        } else if lower.hasPrefix("https://decklog-en.bushiroad.com/view/") {
-            extracted = String(trimmed.dropFirst("https://decklog-en.bushiroad.com/view/".count))
-        } else if lower.hasPrefix("https://decklog.bushiroad.com/view/") {
-            extracted = String(trimmed.dropFirst("https://decklog.bushiroad.com/view/".count))
+        if let matchedPrefix = AppConfig.External.deckLogViewPrefixes.first(where: { lower.hasPrefix($0) }) {
+            extracted = String(trimmed.dropFirst(matchedPrefix.count))
         } else {
             extracted = trimmed
         }

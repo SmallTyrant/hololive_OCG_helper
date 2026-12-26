@@ -133,6 +133,7 @@ import coil.request.SuccessResult
 import com.smalltyrant.hocgh.data.AppPaths
 import com.smalltyrant.hocgh.data.DeckCodeConverter
 import com.smalltyrant.hocgh.data.DeckStorage
+import com.smalltyrant.hocgh.data.AppConfig
 import com.smalltyrant.hocgh.data.DbRepository
 import com.smalltyrant.hocgh.model.DeckEntryRecord
 import com.smalltyrant.hocgh.model.HocgUiState
@@ -389,7 +390,8 @@ private fun isYellCardNumber(cardNumber: String): Boolean {
     return cn.length >= 3 && cn.startsWith("HY", ignoreCase = true) && cn[2].isDigit()
 }
 
-private fun isOshi(card: DeckCardCandidate): Boolean = card.cardType.contains("오시") || card.cardType.contains("推し")
+private fun isOshi(card: DeckCardCandidate): Boolean =
+    AppConfig.DeckRules.OSHI_TYPE_KEYWORDS.any { card.cardType.contains(it) }
 private fun isYell(card: DeckCardCandidate): Boolean {
     if (isOshi(card)) {
         return false
@@ -399,8 +401,7 @@ private fun isYell(card: DeckCardCandidate): Boolean {
     }
     val c = card.color.lowercase()
     val t = card.cardType.lowercase()
-    return c.contains("옐") || c.contains("엘") || c.contains("yell") || c.contains("エール") ||
-        t.contains("옐") || t.contains("엘") || t.contains("yell") || t.contains("エール")
+    return AppConfig.DeckRules.YELL_KEYWORDS.any { kw -> c.contains(kw) || t.contains(kw) }
 }
 
 private fun hasUnlimitedPerCardRule(card: DeckCardCandidate): Boolean {
@@ -409,16 +410,10 @@ private fun hasUnlimitedPerCardRule(card: DeckCardCandidate): Boolean {
         .filterNot { it.isWhitespace() }
     val normalizedJa = card.jaText
         .filterNot { it.isWhitespace() }
-    return normalizedKo.contains("덱에몇장이라도넣을수있") ||
-        normalizedKo.contains("이카드는갯수제한이없다") ||
-        normalizedKo.contains("이카드는수량제한이없다") ||
-        normalizedKo.contains("갯수제한이없다") ||
-        normalizedKo.contains("수량제한이없다") ||
-        normalizedKo.contains("몇장이라도넣을수있다") ||
-        normalizedKo.contains("갯수상관없이여러장넣을수있다") ||
-        normalizedKo.contains("수량상관없이여러장넣을수있다") ||
-        normalizedJa.contains("デッキに何枚でも入れられる") ||
-        (normalizedJa.contains("何枚でも") && normalizedJa.contains("入れられる"))
+    return AppConfig.DeckRules.UNLIMITED_KO_PHRASES.any { normalizedKo.contains(it) } ||
+        normalizedJa.contains(AppConfig.DeckRules.UNLIMITED_JA_FULL_PHRASE) ||
+        (normalizedJa.contains(AppConfig.DeckRules.UNLIMITED_JA_PART_A) &&
+            normalizedJa.contains(AppConfig.DeckRules.UNLIMITED_JA_PART_B))
 }
 
 private fun hasOneCopyByRarity(card: DeckCardCandidate): Boolean {
@@ -430,15 +425,15 @@ private fun hasOneCopyByRarity(card: DeckCardCandidate): Boolean {
             if (rarity.isNotEmpty()) add(rarity)
         }
     }
-    return "OUR" in rarities || "OSR" in rarities
+    return rarities.any { it in AppConfig.DeckRules.ONE_COPY_RARITIES }
 }
 
 private fun maxPerCard(card: DeckCardCandidate): Int {
-    if (isOshi(card)) return 1
-    if (hasOneCopyByRarity(card)) return 1
+    if (isOshi(card)) return AppConfig.DeckRules.ONE_COPY_LIMIT
+    if (hasOneCopyByRarity(card)) return AppConfig.DeckRules.ONE_COPY_LIMIT
     if (isYell(card)) return Int.MAX_VALUE
     if (hasUnlimitedPerCardRule(card)) return Int.MAX_VALUE
-    return 4
+    return AppConfig.DeckRules.DEFAULT_MAX_COPIES_PER_CARD
 }
 
 private fun blockReason(entries: List<DeckEntryUi>, card: DeckCardCandidate): String? {
@@ -450,14 +445,14 @@ private fun blockReason(entries: List<DeckEntryUi>, card: DeckCardCandidate): St
     val oshi = entries.filter { isOshi(it.card) }.sumOf { it.qty }
     val yell = entries.filter { !isOshi(it.card) && isYell(it.card) }.sumOf { it.qty }
     val main = entries.filter { !isOshi(it.card) && !isYell(it.card) }.sumOf { it.qty }
-    if (isOshi(card) && oshi >= 1) {
-        return "오시는 1장만 편성 가능합니다."
+    if (isOshi(card) && oshi >= AppConfig.DeckRules.MAX_OSHI_CARDS) {
+        return "오시는 ${AppConfig.DeckRules.MAX_OSHI_CARDS}장만 편성 가능합니다."
     }
-    if (isYell(card) && yell >= 20) {
-        return "옐 슬롯이 가득 찼습니다 (20/20)."
+    if (isYell(card) && yell >= AppConfig.DeckRules.MAX_YELL_CARDS) {
+        return "옐 슬롯이 가득 찼습니다 (${AppConfig.DeckRules.MAX_YELL_CARDS}/${AppConfig.DeckRules.MAX_YELL_CARDS})."
     }
-    if (!isOshi(card) && !isYell(card) && main >= 50) {
-        return "덱이 가득 찼습니다 (50/50)."
+    if (!isOshi(card) && !isYell(card) && main >= AppConfig.DeckRules.MAX_MAIN_CARDS) {
+        return "덱이 가득 찼습니다 (${AppConfig.DeckRules.MAX_MAIN_CARDS}/${AppConfig.DeckRules.MAX_MAIN_CARDS})."
     }
     return null
 }
@@ -950,8 +945,8 @@ private fun resolveCardImageUrl(url: String): String {
     return when {
         s.isEmpty() -> ""
         s.startsWith("http://") || s.startsWith("https://") -> s
-        s.startsWith("/") -> "https://hololive-official-cardgame.com$s"
-        else -> "https://hololive-official-cardgame.com/$s"
+        s.startsWith("/") -> "${AppConfig.External.OFFICIAL_SITE_BASE_URL}$s"
+        else -> "${AppConfig.External.OFFICIAL_SITE_BASE_URL}/$s"
     }
 }
 
@@ -2368,10 +2363,10 @@ private fun MenuTabScreen(
                 color = MaterialTheme.colorScheme.outline,
             )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                TextButton(onClick = { onOpenUrl("https://github.com/Qrimpuff/hocg-deck-convert") }) {
+                TextButton(onClick = { onOpenUrl(AppConfig.External.DECK_CONVERT_GITHUB_URL) }) {
                     Text("hocg-deck-convert GitHub")
                 }
-                TextButton(onClick = { onOpenUrl("https://github.com/Qrimpuff/hocg-deck-convert/blob/main/LICENSE") }) {
+                TextButton(onClick = { onOpenUrl(AppConfig.External.DECK_CONVERT_LICENSE_URL) }) {
                     Text("MIT License")
                 }
             }

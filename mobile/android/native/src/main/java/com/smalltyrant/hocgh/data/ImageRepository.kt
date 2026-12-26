@@ -9,9 +9,9 @@ import java.time.Duration
 
 class ImageRepository(private val paths: AppPaths) {
     private val http = OkHttpClient.Builder()
-        .callTimeout(Duration.ofSeconds(30))
+        .callTimeout(Duration.ofSeconds(AppConfig.Network.IMAGE_TIMEOUT_SECONDS))
         .build()
-    private val offlineImageMessage = "네트워크 연결이 필요합니다.\n또는 캐시된 이미지가 없습니다."
+    private val offlineImageMessage = AppConfig.Messages.OFFLINE_IMAGE_MESSAGE
 
     private val lock = Any()
     private val downloading = mutableSetOf<String>()

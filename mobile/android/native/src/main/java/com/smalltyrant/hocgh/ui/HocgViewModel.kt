@@ -10,6 +10,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.smalltyrant.hocgh.data.AppConfig
 import com.smalltyrant.hocgh.data.AppPaths
 import com.smalltyrant.hocgh.data.CardOcrMatcher
 import com.smalltyrant.hocgh.data.DbRepository
@@ -39,19 +40,19 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 
-private const val DB_MISSING_TOAST = "DB파일이 없습니다. 네트워크 연결 후 메뉴에서 DB 수동갱신을 실행해주세요"
-private const val DB_UPDATING_TOAST = "갱신중..."
-private const val DB_UPDATED_TOAST = "갱신완료"
-private const val APP_UPDATE_AVAILABLE_TOAST = "업데이트가 있습니다"
+private const val DB_MISSING_TOAST = AppConfig.Messages.DB_MISSING_TOAST
+private const val DB_UPDATING_TOAST = AppConfig.Messages.DB_UPDATING_TOAST
+private const val DB_UPDATED_TOAST = AppConfig.Messages.DB_UPDATED_TOAST
+private const val APP_UPDATE_AVAILABLE_TOAST = AppConfig.Messages.APP_UPDATE_AVAILABLE_TOAST
 
 sealed interface AppInstallEvent {
     data class InstallApk(val apkFile: File) : AppInstallEvent
     data object RequestInstallPermission : AppInstallEvent
 }
-private const val BULK_IMAGE_MAX_CONCURRENCY = 10
-private const val BULK_IMAGE_RETRY_COUNT = 1
-private const val DETAIL_PREFETCH_MAX_CONCURRENCY = 4
-private const val DETAIL_PREFETCH_LIMIT = 20
+private const val BULK_IMAGE_MAX_CONCURRENCY = AppConfig.Network.BULK_IMAGE_MAX_CONCURRENCY
+private const val BULK_IMAGE_RETRY_COUNT = AppConfig.Network.BULK_IMAGE_RETRY_COUNT
+private const val DETAIL_PREFETCH_MAX_CONCURRENCY = AppConfig.Network.DETAIL_PREFETCH_MAX_CONCURRENCY
+private const val DETAIL_PREFETCH_LIMIT = AppConfig.Network.DETAIL_PREFETCH_LIMIT
 
 class HocgViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -104,7 +105,7 @@ class HocgViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         val now = SystemClock.elapsedRealtime()
-        if (now - lastAutoUpdateCheckElapsedMs < 15_000L) {
+        if (now - lastAutoUpdateCheckElapsedMs < AppConfig.Network.FOREGROUND_UPDATE_COOLDOWN_MS) {
             return
         }
         lastAutoUpdateCheckElapsedMs = now
@@ -277,8 +278,8 @@ class HocgViewModel(application: Application) : AndroidViewModel(application) {
 
         viewModelScope.launch {
             val apkInfo = ReleaseApkInfo(
-                tag = "install_file1",
-                assetName = "app-release.apk",
+                tag = AppConfig.Release.APP_RELEASE_TAG,
+                assetName = AppConfig.Release.APP_APK_ASSET_NAME,
                 assetUrl = dialog.downloadUrl,
                 assetUpdatedAt = "",
                 versionName = dialog.remoteVersionName,
@@ -548,7 +549,7 @@ class HocgViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
 
-            delay(120)
+            delay(AppConfig.Network.SEARCH_DEBOUNCE_MS)
 
             val needsUpdate = withContext(Dispatchers.IO) {
                 dbRepository.needsDbUpdate()
@@ -870,7 +871,7 @@ class HocgViewModel(application: Application) : AndroidViewModel(application) {
         var retryCount = 0
         while (imageState is ImageState.Error && retryCount < BULK_IMAGE_RETRY_COUNT) {
             retryCount += 1
-            delay(120)
+            delay(AppConfig.Network.SEARCH_DEBOUNCE_MS)
             imageState = imageRepository.downloadIfNeeded(target.cardNumber, target.imageUrl)
         }
 
