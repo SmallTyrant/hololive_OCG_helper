@@ -266,6 +266,7 @@ struct ContentView: View {
     @State private var deckEntries: [DeckEntryState] = []
     @State private var savedDecks: [SavedDeckState] = []
     @State private var deckSearchQuery = ""
+    @State private var deckCardFilter: DeckCardFilter = .all
     @State private var deckCandidates: [DeckCardCandidate] = []
     @State private var deckSearchTask: Task<Void, Never>?
     @State private var showingDeckImportSheet = false
@@ -279,7 +280,19 @@ struct ContentView: View {
         case holoDuel = "홀로듀얼"
         case bushiroad = "부시나비"
     }
+
+    private enum DeckCardFilter: String, CaseIterable, Identifiable {
+        case all = "전체"
+        case oshi = "오시"
+        case normal = "일반"
+        case yell = "옐"
+        case skill = "스킬"
+
+        var id: String { rawValue }
+    }
+
     @State private var deckToastMessage: String?
+    @State private var deckToastTask: Task<Void, Never>?
     @State private var renamingDeckID: UUID?
     /// 레어리티 선택 시트를 위해 대기 중인 카드 (2개 이상 레어리티 보유 시)
     @State private var pendingCardForRarity: DeckCardCandidate?
@@ -373,6 +386,77 @@ struct ContentView: View {
         return AppConfig.DeckRules.yellKeywords.contains(where: { c.contains($0) || t.contains($0) })
     }
 
+    private func isSupportCard(_ card: DeckCardCandidate) -> Bool {
+        let t = card.cardType.lowercased()
+        return t.contains("서포트") || t.contains("サポート") || t.contains("support")
+    }
+
+    private func matchesDeckCardFilter(_ card: DeckCardCandidate, filter: DeckCardFilter) -> Bool {
+        switch filter {
+        case .all:
+            return true
+        case .oshi:
+            return isOshi(card)
+        case .yell:
+            return !isOshi(card) && isYell(card)
+        case .skill:
+            return !isOshi(card) && !isYell(card) && isSupportCard(card)
+        case .normal:
+            return !isOshi(card) && !isYell(card) && !isSupportCard(card)
+        }
+    }
+
+    private struct DeckSlotSummary {
+        let oshi: Int
+        let yell: Int
+        let main: Int
+        let total: Int
+        let entryByPrintId: [Int64: DeckEntryState]
+    }
+
+    private func makeDeckSlotSummary() -> DeckSlotSummary {
+        var oshi = 0
+        var yell = 0
+        var main = 0
+        var total = 0
+        var byPrintId: [Int64: DeckEntryState] = [:]
+        byPrintId.reserveCapacity(deckEntries.count)
+        for entry in deckEntries {
+            let qty = max(0, entry.qty)
+            total = total.addingReportingOverflow(qty).overflow ? Int.max : total + qty
+            byPrintId[entry.id] = entry
+            if isOshi(entry.card) {
+                oshi += qty
+            } else if isYell(entry.card) {
+                yell += qty
+            } else {
+                main += qty
+            }
+        }
+        return DeckSlotSummary(oshi: oshi, yell: yell, main: main, total: total, entryByPrintId: byPrintId)
+    }
+
+    private func blockReason(for card: DeckCardCandidate, summary: DeckSlotSummary) -> String? {
+        let existing = summary.entryByPrintId[card.printId]
+        let qty = existing?.qty ?? 0
+        let perCardLimit = existing?.maxPerCard ?? maxPerCard(card)
+        if perCardLimit != .max, qty >= perCardLimit {
+            return "이 카드는 최대 \(perCardLimit)장까지만 편성 가능합니다."
+        }
+        let cardIsOshi = isOshi(card)
+        if cardIsOshi, summary.oshi >= AppConfig.DeckRules.maxOshiCards {
+            return "오시는 \(AppConfig.DeckRules.maxOshiCards)장만 편성 가능합니다."
+        }
+        let cardIsYell = !cardIsOshi && isYell(card)
+        if cardIsYell, summary.yell >= AppConfig.DeckRules.maxYellCards {
+            return "옐 슬롯이 가득 찼습니다 (\(AppConfig.DeckRules.maxYellCards)/\(AppConfig.DeckRules.maxYellCards))."
+        }
+        if !cardIsOshi && !cardIsYell && summary.main >= AppConfig.DeckRules.maxMainCards {
+            return "덱이 가득 찼습니다 (\(AppConfig.DeckRules.maxMainCards)/\(AppConfig.DeckRules.maxMainCards))."
+        }
+        return nil
+    }
+
     private func hasUnlimitedPerCardRule(_ card: DeckCardCandidate) -> Bool {
         let normalizedKo = card.koText
             .lowercased()
@@ -439,7 +523,7 @@ struct ContentView: View {
         let targetQuery = deckSearchQuery
         deckSearchTask?.cancel()
         deckSearchTask = Task {
-            let rows = await viewModel.searchDeckCards(targetQuery)
+            let rows = await viewModel.searchDeckCards(targetQuery, limit: 5000)
             if !Task.isCancelled && deckSearchQuery == targetQuery {
                 deckCandidates = rows
             }
@@ -451,27 +535,15 @@ struct ContentView: View {
     }
 
     private func blockReason(for card: DeckCardCandidate) -> String? {
-        let qty = deckQuantity(for: card)
-        let perCardLimit = maxPerCard(card)
-        if perCardLimit != .max, qty >= perCardLimit {
-            return "이 카드는 최대 \(perCardLimit)장까지만 편성 가능합니다."
-        }
-        if isOshi(card), deckOshiCount >= AppConfig.DeckRules.maxOshiCards {
-            return "오시는 \(AppConfig.DeckRules.maxOshiCards)장만 편성 가능합니다."
-        }
-        if isYell(card), deckYellCount >= AppConfig.DeckRules.maxYellCards {
-            return "옐 슬롯이 가득 찼습니다 (\(AppConfig.DeckRules.maxYellCards)/\(AppConfig.DeckRules.maxYellCards))."
-        }
-        if !isOshi(card) && !isYell(card) && deckMainCount >= AppConfig.DeckRules.maxMainCards {
-            return "덱이 가득 찼습니다 (\(AppConfig.DeckRules.maxMainCards)/\(AppConfig.DeckRules.maxMainCards))."
-        }
-        return nil
+        blockReason(for: card, summary: makeDeckSlotSummary())
     }
 
     private func showDeckToast(_ message: String) {
+        deckToastTask?.cancel()
         deckToastMessage = message
-        Task {
+        deckToastTask = Task {
             try? await Task.sleep(nanoseconds: AppConfig.Network.deckToastDurationNanoseconds)
+            guard !Task.isCancelled else { return }
             if deckToastMessage == message {
                 deckToastMessage = nil
             }
@@ -535,12 +607,12 @@ struct ContentView: View {
         deckEntries[idx].selectedRarity = rarity
     }
 
+    private static let sharedPaths = AppPaths()
+    private static let sharedDeckStorage = DeckStorage(paths: sharedPaths)
+
     private func deckThumbnail(url: String, qty: Int, width: CGFloat, height: CGFloat) -> some View {
         ZStack(alignment: .topTrailing) {
-            AsyncImage(url: AppPaths().resolveImageURL(url)) { phase in
-                remotePhaseView(phase)
-            }
-            .frame(width: width, height: height)
+            CachedDeckThumbnailView(url: Self.sharedPaths.resolveImageURL(url), width: width, height: height)
 
             if qty > 0 {
                 Text("\(qty)")
@@ -555,7 +627,7 @@ struct ContentView: View {
     }
 
     private var deckStorage: DeckStorage {
-        DeckStorage(paths: AppPaths())
+        Self.sharedDeckStorage
     }
 
     private func makeDeckRecords(from decks: [SavedDeckState]) -> [SavedDeckRecord] {
@@ -1603,10 +1675,7 @@ struct ContentView: View {
             .animation(.easeInOut(duration: 0.2), value: viewModel.toastMessage)
             .animation(.easeInOut(duration: 0.2), value: deckToastMessage)
             .task {
-                let tags = await Task.detached {
-                    DatabaseRepository(paths: AppPaths()).loadMultiWordTags()
-                }.value
-                multiWordTags = tags
+                multiWordTags = await viewModel.loadMultiWordTags()
                 await loadSavedDecks()
             }
             .preferredColorScheme(selectedThemeMode.colorScheme)
@@ -1723,11 +1792,16 @@ struct ContentView: View {
         let hasSearchArea = !viewModel.state.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !viewModel.state.results.isEmpty
         let showListOnly = viewModel.state.selectedPrintId == nil && hasSearchArea
 
+        let hasUpdateStatus = viewModel.state.updateRunning
+            || (viewModel.state.updateStatusError && !viewModel.state.updateStatus.isEmpty)
+            || !(viewModel.state.persistentMessage ?? "").isEmpty
+
         return VStack(spacing: 0) {
-            // 항시 상단 고정 검색 헤더 (우측 끝 카드 OCR 스캔 버튼 통합)
-            VStack(alignment: .leading, spacing: 6) {
+            // 항시 상단 고정 검색 헤더 (안드로이드 CompactInputField와 동일 모양 + 우측 끝 카메라 뷰파인더 OCR 버튼)
+            VStack(alignment: .leading, spacing: metrics.sectionSpacing) {
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass")
+                        .font(.system(size: 16))
                         .foregroundColor(.secondary)
                     TextField(
                         "카드번호 / 이름 / 태그 검색",
@@ -1748,6 +1822,7 @@ struct ContentView: View {
                             viewModel.onSearchQueryChanged("")
                         } label: {
                             Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 15))
                                 .foregroundColor(.secondary)
                         }
                         .buttonStyle(.plain)
@@ -1770,9 +1845,10 @@ struct ContentView: View {
                     .accessibilityLabel("카드 OCR 스캔")
                     .disabled(viewModel.state.updateRunning)
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 9)
-                .modifier(LiquidGlassCapsuleModifier(tint: nil, interactive: false))
+                .padding(.horizontal, 12)
+                .frame(height: metrics.inputHeight)
+                .background(Color(.secondarySystemBackground), in: Capsule())
+                .overlay(Capsule().stroke(Color(.separator), lineWidth: 1))
 
                 // 검색 모드 + 목록 드롭다운 토글
                 HStack(spacing: 6) {
@@ -1818,13 +1894,16 @@ struct ContentView: View {
                     }
                 }
 
-                updateStatusBlock
+                if hasUpdateStatus {
+                    updateStatusBlock
+                }
             }
             .padding(.horizontal, metrics.screenPadding)
-            .padding(.vertical, metrics.sectionSpacing)
+            .padding(.top, metrics.sectionSpacing)
+            .padding(.bottom, metrics.sectionSpacing)
 
             // 본문: 검색 시에는 목록만 노출하고, 목록에서 카드를 선택해야 상세가 표시됩니다.
-            VStack(spacing: 0) {
+            VStack(spacing: metrics.sectionSpacing) {
                 if hasSearchArea {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
@@ -1868,9 +1947,7 @@ struct ContentView: View {
                     .padding(8)
                     .background(Color(.secondarySystemBackground).opacity(0.65), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color(.separator), lineWidth: 1))
-                    .padding(.horizontal, 10)
-                    .padding(.top, 6)
-                    .padding(.bottom, showListOnly ? 8 : 4)
+                    .padding(.horizontal, metrics.screenPadding)
 
                     if showListOnly && searchDropdownOpen && viewModel.state.results.isEmpty {
                         Spacer(minLength: 0)
@@ -1950,8 +2027,8 @@ struct ContentView: View {
                                 }
                             }
                         }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 8)
+                        .padding(.horizontal, metrics.screenPadding)
+                        .padding(.bottom, metrics.sectionSpacing)
                     }
                 } else if !searchDropdownOpen {
                     panel(height: nil) {
@@ -1960,8 +2037,7 @@ struct ContentView: View {
                             .foregroundColor(.secondary)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.top, 8)
+                    .padding(.horizontal, metrics.screenPadding)
                     Spacer(minLength: 0)
                 }
             }
@@ -2918,7 +2994,12 @@ struct ContentView: View {
     }
 
     private func deckEditorLayout(metrics: ResponsiveMetrics) -> some View {
-        VStack(spacing: metrics.sectionSpacing) {
+        let slotSummary = makeDeckSlotSummary()
+        let filteredCandidates = deckCardFilter == .all
+            ? deckCandidates
+            : deckCandidates.filter { matchesDeckCardFilter($0, filter: deckCardFilter) }
+
+        return VStack(spacing: metrics.sectionSpacing) {
             // 1행: 취소 + 해상도 반응형 덱 이름 입력창
             HStack(spacing: 8) {
                 ModernActionButton("취소", compact: true) {
@@ -2971,24 +3052,24 @@ struct ContentView: View {
                     }
                 }
                 Spacer(minLength: 4)
-                Text("오시 \(deckOshiCount)/1 · 옐 \(deckYellCount)/20 · 덱 \(deckMainCount)/50 · 합계 \(deckTotalCount)")
+                Text("오시 \(slotSummary.oshi)/1 · 옐 \(slotSummary.yell)/20 · 덱 \(slotSummary.main)/50 · 합계 \(slotSummary.total)")
                     .font(.caption)
                     .foregroundColor(.secondary)
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
             }
 
-            // 카드 검색창 (우측 미동작 키보드 버튼 제거, 전체 폭 활용)
+            // 카드 검색창 (안드로이드와 동일한 캡슐 모양)
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass")
-                    .font(.system(size: 14))
+                    .font(.system(size: 16))
                     .foregroundColor(.secondary)
                 TextField("카드 검색", text: $deckSearchQuery)
                     .onChange(of: deckSearchQuery) { _ in
                         let targetQuery = deckSearchQuery
                         deckSearchTask?.cancel()
                         deckSearchTask = Task {
-                            let rows = await viewModel.searchDeckCards(targetQuery)
+                            let rows = await viewModel.searchDeckCards(targetQuery, limit: 5000)
                             if !Task.isCancelled && deckSearchQuery == targetQuery {
                                 deckCandidates = rows
                             }
@@ -2999,7 +3080,7 @@ struct ContentView: View {
                         deckSearchQuery = ""
                     } label: {
                         Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 14))
+                            .font(.system(size: 15))
                             .foregroundColor(.secondary)
                     }
                     .buttonStyle(.plain)
@@ -3007,21 +3088,59 @@ struct ContentView: View {
             }
             .padding(.horizontal, 12)
             .frame(height: metrics.inputHeight)
-            .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: metrics.inputHeight / 2, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: metrics.inputHeight / 2, style: .continuous).stroke(Color(.separator), lineWidth: 1))
+            .background(Color(.secondarySystemBackground), in: Capsule())
+            .overlay(Capsule().stroke(Color(.separator), lineWidth: 1))
+
+            // 카드 분류 필터 (안드로이드와 동일하게 전체 / 오시 / 일반 / 옐 / 스킬 상시 노출)
+            HStack(spacing: 6) {
+                ForEach(DeckCardFilter.allCases) { filter in
+                    let selected = deckCardFilter == filter
+                    Button {
+                        dismissKeyboard()
+                        deckCardFilter = filter
+                        if deckCandidates.isEmpty {
+                            let targetQuery = deckSearchQuery
+                            deckSearchTask?.cancel()
+                            deckSearchTask = Task {
+                                let rows = await viewModel.searchDeckCards(targetQuery, limit: 5000)
+                                if !Task.isCancelled && deckSearchQuery == targetQuery {
+                                    deckCandidates = rows
+                                }
+                            }
+                        }
+                    } label: {
+                        Text(filter.rawValue)
+                            .font(.caption.weight(selected ? .bold : .medium))
+                            .foregroundColor(selected ? AndroidPalette.onPrimaryContainer : AndroidPalette.onSurfaceVariant)
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 7)
+                            .background(
+                                selected ? AndroidPalette.primaryContainer : Color(.secondarySystemBackground),
+                                in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .stroke(selected ? AndroidPalette.primary : Color(.separator), lineWidth: 1)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
 
             panel(height: metrics.deckCandidatesHeight) {
-                if deckCandidates.isEmpty {
+                if filteredCandidates.isEmpty {
                     Text("검색 결과가 없습니다.")
                         .foregroundColor(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 } else {
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 4) {
-                            ForEach(deckCandidates) { card in
-                                let qty = deckQuantity(for: card)
-                                let maxQty = deckEntries.first(where: { $0.id == card.printId })?.maxPerCard ?? maxPerCard(card)
-                                let blockedReason = blockReason(for: card)
+                            ForEach(filteredCandidates) { card in
+                                let existingEntry = slotSummary.entryByPrintId[card.printId]
+                                let qty = existingEntry?.qty ?? 0
+                                let maxQty = existingEntry?.maxPerCard ?? maxPerCard(card)
+                                let blockedReason = blockReason(for: card, summary: slotSummary)
                                 Button {
                                     addCardToDeck(card)
                                 } label: {
@@ -3037,9 +3156,10 @@ struct ContentView: View {
                                                 .lineLimit(1)
                                             // 복수 레어리티 카드에는 선택 가능한 레어리티 칩 표시
                                             if card.hasMultipleRarities {
+                                                let activeRarity = existingEntry?.displayRarity ?? card.selectableIllustrations.first?.rarity ?? ""
                                                 HStack(spacing: 4) {
                                                     ForEach(card.selectableIllustrations.prefix(5)) { option in
-                                                        let isSelected = option.rarity == (deckEntries.first(where: { $0.id == card.printId })?.displayRarity ?? card.selectableIllustrations.first?.rarity ?? "")
+                                                        let isSelected = option.rarity == activeRarity
                                                         Text(option.rarity)
                                                             .font(.caption2.bold())
                                                             .padding(.horizontal, 5).padding(.vertical, 2)
@@ -3078,10 +3198,9 @@ struct ContentView: View {
                 .font(.headline)
 
             ScrollView {
-                VStack(spacing: 6) {
-                    ForEach(deckEntries.indices, id: \.self) { i in
-                        let entry = deckEntries[i]
-                        let blockedReason = blockReason(for: entry.card)
+                LazyVStack(spacing: 6) {
+                    ForEach(deckEntries) { entry in
+                        let blockedReason = blockReason(for: entry.card, summary: slotSummary)
                         HStack(spacing: 8) {
                             deckThumbnail(
                                 url: entry.effectiveImageUrl,
@@ -3119,9 +3238,11 @@ struct ContentView: View {
                             Spacer(minLength: 4)
                             HStack(spacing: 4) {
                                 Button {
-                                    deckEntries[i].qty -= 1
-                                    if deckEntries[i].qty <= 0 {
-                                        deckEntries.remove(at: i)
+                                    if let idx = deckEntries.firstIndex(where: { $0.id == entry.id }) {
+                                        deckEntries[idx].qty -= 1
+                                        if deckEntries[idx].qty <= 0 {
+                                            deckEntries.remove(at: idx)
+                                        }
                                     }
                                 } label: {
                                     Image(systemName: "minus")
@@ -3135,11 +3256,10 @@ struct ContentView: View {
                                 .accessibilityLabel("감소")
 
                                 Button {
-                                    let card = deckEntries[i].card
-                                    if let reason = blockReason(for: card) {
+                                    if let reason = blockReason(for: entry.card) {
                                         showDeckToast(reason)
-                                    } else {
-                                        deckEntries[i].qty += 1
+                                    } else if let idx = deckEntries.firstIndex(where: { $0.id == entry.id }) {
+                                        deckEntries[idx].qty += 1
                                     }
                                 } label: {
                                     Image(systemName: "plus")
@@ -3167,7 +3287,7 @@ struct ContentView: View {
         .padding(metrics.screenPadding)
         .task(id: showingDeckEditor) {
             guard showingDeckEditor else { return }
-            deckCandidates = await viewModel.searchDeckCards(deckSearchQuery)
+            deckCandidates = await viewModel.searchDeckCards(deckSearchQuery, limit: 5000)
         }
     }
 
@@ -3771,6 +3891,89 @@ private struct ActivityShareSheet: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
+
+private final class DeckThumbnailCache {
+    static let shared = DeckThumbnailCache()
+
+    private let cache: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.countLimit = 160
+        c.totalCostLimit = 24 * 1024 * 1024
+        return c
+    }()
+
+    func image(for url: URL) -> UIImage? {
+        cache.object(forKey: url.absoluteString as NSString)
+    }
+
+    func loadThumbnail(url: URL) async -> UIImage? {
+        let key = url.absoluteString as NSString
+        if let hit = cache.object(forKey: key) {
+            return hit
+        }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = AppConfig.Network.imageRequestTimeoutSeconds
+        request.cachePolicy = .returnCacheDataElseLoad
+        guard let (data, response) = try? await URLSession.shared.data(for: request) else {
+            return nil
+        }
+        if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            return nil
+        }
+        let decoded: UIImage? = await Task.detached(priority: .utility) {
+            guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+                  let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                      kCGImageSourceCreateThumbnailFromImageAlways: true,
+                      kCGImageSourceThumbnailMaxPixelSize: 224,
+                      kCGImageSourceCreateThumbnailWithTransform: true,
+                  ] as CFDictionary) else {
+                return UIImage(data: data)
+            }
+            return UIImage(cgImage: cgImage)
+        }.value
+        if let decoded {
+            let cost = Int(decoded.size.width * decoded.size.height * decoded.scale * decoded.scale * 4)
+            cache.setObject(decoded, forKey: key, cost: max(1, cost))
+        }
+        return decoded
+    }
+}
+
+private struct CachedDeckThumbnailView: View {
+    let url: URL?
+    let width: CGFloat
+    let height: CGFloat
+
+    @State private var loadedImage: UIImage?
+
+    var body: some View {
+        Group {
+            if let image = loadedImage ?? url.flatMap({ DeckThumbnailCache.shared.image(for: $0) }) {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                Color.secondary.opacity(0.12)
+            }
+        }
+        .frame(width: width, height: height)
+        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .task(id: url) {
+            guard let url else {
+                loadedImage = nil
+                return
+            }
+            if let cached = DeckThumbnailCache.shared.image(for: url) {
+                loadedImage = cached
+                return
+            }
+            let image = await DeckThumbnailCache.shared.loadThumbnail(url: url)
+            if !Task.isCancelled {
+                loadedImage = image
+            }
+        }
+    }
 }
 
 private extension Int {

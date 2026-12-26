@@ -28,6 +28,7 @@ final class HocgViewModel: ObservableObject {
     private var searchTask: Task<Void, Never>?
     private var detailTask: Task<Void, Never>?
     private var prefetchTask: Task<Void, Never>?
+    private var toastTask: Task<Void, Never>?
     private var remotePromptMarker: String?
     private var bootstrapCompleted = false
     private var dbUpdateCheckInFlight = false
@@ -324,13 +325,19 @@ final class HocgViewModel: ObservableObject {
                     nextIndex += 1
                 }
 
+                var lastProgressUpdateUptime = ProcessInfo.processInfo.systemUptime
                 while let outcome = await group.next() {
                     completed += 1
                     downloaded += outcome.downloaded
                     alreadyCached += outcome.cached
                     failed += outcome.failed
                     skipped += outcome.skipped
-                    state.updateStatus = "이미지 다운로드 중... (\(completed)/\(targets.count))"
+
+                    let now = ProcessInfo.processInfo.systemUptime
+                    if completed == targets.count || completed % 5 == 0 || now - lastProgressUpdateUptime >= 0.15 {
+                        lastProgressUpdateUptime = now
+                        state.updateStatus = "이미지 다운로드 중... (\(completed)/\(targets.count))"
+                    }
 
                     if nextIndex < targets.count {
                         let target = targets[nextIndex]
@@ -626,7 +633,13 @@ final class HocgViewModel: ObservableObject {
         dbRepository.getManageIdEn(cardNumber: cardNumber, rarity: rarity)
     }
 
-    func searchDeckCards(_ query: String, limit: Int = 240) async -> [DeckCardCandidate] {
+    func loadMultiWordTags() async -> [String] {
+        await runIO {
+            self.dbRepository.loadMultiWordTags()
+        }
+    }
+
+    func searchDeckCards(_ query: String, limit: Int = 5000) async -> [DeckCardCandidate] {
         await runIO {
             self.dbRepository.listDeckCards(query: query, limit: limit).map { row in
                 DeckCardCandidate(
@@ -653,9 +666,11 @@ final class HocgViewModel: ObservableObject {
     }
 
     private func pushToast(_ message: String) {
+        toastTask?.cancel()
         toastMessage = message
-        Task {
+        toastTask = Task {
             try? await Task.sleep(nanoseconds: 1_800_000_000)
+            guard !Task.isCancelled else { return }
             if self.toastMessage == message {
                 self.toastMessage = nil
             }

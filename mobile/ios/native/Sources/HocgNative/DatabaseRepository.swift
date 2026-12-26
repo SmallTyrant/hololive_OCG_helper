@@ -56,11 +56,17 @@ final class DatabaseRepository {
         let index: CardOcrIndex
     }
 
+    private struct DeckCatalogCache {
+        let fingerprint: DbFingerprint
+        let cards: [DeckCardCandidate]
+    }
+
     private let cacheLock = NSLock()
     private var dbHealthCache: DbHealthCache?
     private var schemaCache: SchemaCache?
     private var snapshotCache: SnapshotCache?
     private var ocrIndexCache: OcrIndexCache?
+    private var deckCatalogCache: DeckCatalogCache?
 
     private let snapshotCacheLimit = 256
 
@@ -396,11 +402,43 @@ final class DatabaseRepository {
             .replacingOccurrences(of: "_", with: "\\_")
     }
 
-    func listDeckCards(query: String, limit: Int = 240) -> [DeckCardCandidate] {
+    func listDeckCards(query: String, limit: Int = 5000) -> [DeckCardCandidate] {
+        let allCards = loadAllDeckCardsCached()
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let like = "%\(escapeLike(q))%"
+        let filtered: [DeckCardCandidate]
+        if q.isEmpty {
+            filtered = allCards
+        } else {
+            let upper = q.uppercased()
+            let lower = q.lowercased()
+            filtered = allCards.filter { card in
+                card.cardNumber.uppercased().contains(upper)
+                    || card.nameKo.lowercased().contains(lower)
+                    || card.nameJa.lowercased().contains(lower)
+            }
+        }
+        if limit > 0, filtered.count > limit {
+            return Array(filtered.prefix(limit))
+        }
+        return filtered
+    }
+
+    private func loadAllDeckCardsCached() -> [DeckCardCandidate] {
+        let dbPath = paths.dbURL.path
+        guard let fingerprint = dbFingerprint(path: dbPath) else {
+            return []
+        }
+
+        cacheLock.lock()
+        if let cached = deckCatalogCache, cached.fingerprint == fingerprint {
+            cacheLock.unlock()
+            return cached.cards
+        }
+        cacheLock.unlock()
+
+        let loaded: [DeckCardCandidate]
         do {
-            return try withSQLite(path: paths.dbURL.path, readOnly: true) { db in
+            loaded = try withSQLite(path: dbPath, readOnly: true) { db in
                 let sql = """
                 SELECT
                     p.print_id,
@@ -488,18 +526,12 @@ final class DatabaseRepository {
                 FROM prints p
                 LEFT JOIN card_texts_ko ko ON ko.print_id = p.print_id
                 LEFT JOIN card_texts_ja ja ON ja.print_id = p.print_id
-                WHERE
-                    ? = '%%'
-                    OR UPPER(COALESCE(p.card_number,'')) LIKE UPPER(?) ESCAPE '\\'
-                    OR LOWER(COALESCE(ko.name,'')) LIKE LOWER(?) ESCAPE '\\'
-                    OR LOWER(COALESCE(p.name_ja,'')) LIKE LOWER(?) ESCAPE '\\'
                 ORDER BY p.card_number
-                LIMIT ?
                 """
                 let stmt = try sqlitePrepare(db: db, sql: sql)
                 defer { sqlite3_finalize(stmt) }
-                try sqliteBind([.text(like), .text(like), .text(like), .text(like), .int64(Int64(limit))], to: stmt)
                 var rows: [DeckCardCandidate] = []
+                rows.reserveCapacity(1600)
                 while sqlite3_step(stmt) == SQLITE_ROW {
                     let illustrationsCSV = sqliteColumnString(stmt, index: 10)
                     let illustrations = parseIllustrationsCSV(illustrationsCSV)
@@ -522,8 +554,15 @@ final class DatabaseRepository {
                 return rows
             }
         } catch {
-            return []
+            loaded = []
         }
+
+        if !loaded.isEmpty {
+            cacheLock.lock()
+            deckCatalogCache = DeckCatalogCache(fingerprint: fingerprint, cards: loaded)
+            cacheLock.unlock()
+        }
+        return loaded
     }
 
     func getPrintBrief(printId: Int64) -> PrintBrief? {
@@ -1001,6 +1040,7 @@ final class DatabaseRepository {
         schemaCache = nil
         snapshotCache = nil
         ocrIndexCache = nil
+        deckCatalogCache = nil
         cacheLock.unlock()
     }
 

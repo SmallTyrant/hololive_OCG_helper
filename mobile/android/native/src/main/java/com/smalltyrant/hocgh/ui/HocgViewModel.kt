@@ -465,6 +465,7 @@ class HocgViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     }
 
+                    var lastProgressUpdateMs = SystemClock.elapsedRealtime()
                     jobs.forEach { job ->
                         val outcome = job.await()
                         completed += 1
@@ -472,7 +473,11 @@ class HocgViewModel(application: Application) : AndroidViewModel(application) {
                         alreadyCached += outcome.cached
                         failed += outcome.failed
                         skipped += outcome.skipped
-                        state = state.copy(updateStatus = "이미지 다운로드 중... (${completed}/${targets.size})")
+                        val now = SystemClock.elapsedRealtime()
+                        if (completed == targets.size || completed % 5 == 0 || now - lastProgressUpdateMs >= 150L) {
+                            lastProgressUpdateMs = now
+                            state = state.copy(updateStatus = "이미지 다운로드 중... (${completed}/${targets.size})")
+                        }
                     }
                 }
 
@@ -890,7 +895,7 @@ class HocgViewModel(application: Application) : AndroidViewModel(application) {
 
     fun getDbRepository(): DbRepository = dbRepository
 
-    suspend fun searchDeckCards(query: String, limit: Int = 240): List<DeckCardCandidate> {
+    suspend fun searchDeckCards(query: String, limit: Int = 5000): List<DeckCardCandidate> {
         return withContext(Dispatchers.IO) {
             dbRepository.listDeckCards(query, limit).map { candidate ->
                 candidate.copy(

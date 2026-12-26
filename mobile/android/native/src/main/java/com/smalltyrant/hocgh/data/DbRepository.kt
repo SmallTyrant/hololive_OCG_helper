@@ -70,6 +70,11 @@ class DbRepository(private val paths: AppPaths) {
         val index: CardOcrIndex,
     )
 
+    private data class DeckCatalogCache(
+        val fingerprint: DbFingerprint,
+        val cards: List<com.smalltyrant.hocgh.model.DeckCardCandidate>,
+    )
+
     @Volatile
     private var dbHealthCache: DbHealthCache? = null
 
@@ -81,6 +86,9 @@ class DbRepository(private val paths: AppPaths) {
 
     @Volatile
     private var ocrIndexCache: OcrIndexCache? = null
+
+    @Volatile
+    private var deckCatalogCache: DeckCatalogCache? = null
 
     fun needsDbUpdate(): Boolean {
         val fingerprint = dbFingerprint()
@@ -454,10 +462,28 @@ class DbRepository(private val paths: AppPaths) {
         return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
     }
 
-    fun listDeckCards(query: String, limit: Int = 240): List<com.smalltyrant.hocgh.model.DeckCardCandidate> {
+    fun listDeckCards(query: String, limit: Int = 5000): List<com.smalltyrant.hocgh.model.DeckCardCandidate> {
+        val allCards = loadAllDeckCardsCached()
         val trimmed = query.trim()
-        val like = "%${escapeLike(trimmed)}%"
-        return try {
+        val filtered = if (trimmed.isEmpty()) {
+            allCards
+        } else {
+            val upper = trimmed.uppercase()
+            val lower = trimmed.lowercase()
+            allCards.filter { card ->
+                card.cardNumber.uppercase().contains(upper) ||
+                    card.nameKo.lowercase().contains(lower) ||
+                    card.nameJa.lowercase().contains(lower)
+            }
+        }
+        return if (limit > 0 && filtered.size > limit) filtered.take(limit) else filtered
+    }
+
+    private fun loadAllDeckCardsCached(): List<com.smalltyrant.hocgh.model.DeckCardCandidate> {
+        val fingerprint = dbFingerprint() ?: return emptyList()
+        deckCatalogCache?.takeIf { it.fingerprint == fingerprint }?.let { return it.cards }
+
+        val loaded = try {
             withReadOnlyDb { db ->
                 db.rawQuery(
                     """
@@ -547,17 +573,11 @@ class DbRepository(private val paths: AppPaths) {
                     FROM prints p
                     LEFT JOIN card_texts_ko ko ON ko.print_id = p.print_id
                     LEFT JOIN card_texts_ja ja ON ja.print_id = p.print_id
-                    WHERE
-                        ? = '%%'
-                        OR UPPER(COALESCE(p.card_number,'')) LIKE UPPER(?) ESCAPE '\'
-                        OR LOWER(COALESCE(ko.name,'')) LIKE LOWER(?) ESCAPE '\'
-                        OR LOWER(COALESCE(p.name_ja,'')) LIKE LOWER(?) ESCAPE '\'
                     ORDER BY p.card_number
-                    LIMIT ?
                     """.trimIndent(),
-                    arrayOf(like, like, like, like, limit.toString()),
+                    null,
                 ).useCursor { cursor ->
-                    val out = mutableListOf<com.smalltyrant.hocgh.model.DeckCardCandidate>()
+                    val out = ArrayList<com.smalltyrant.hocgh.model.DeckCardCandidate>(cursor.count.coerceAtLeast(16))
                     while (cursor.moveToNext()) {
                         val illustrationsCSV = cursor.getStringOrEmpty("illustrations_csv")
                         val illustrations = parseIllustrationsCSV(illustrationsCSV)
@@ -581,6 +601,11 @@ class DbRepository(private val paths: AppPaths) {
         } catch (_: Throwable) {
             emptyList()
         }
+
+        if (loaded.isNotEmpty()) {
+            deckCatalogCache = DeckCatalogCache(fingerprint = fingerprint, cards = loaded)
+        }
+        return loaded
     }
 
     fun loadCardDetail(printId: Long): CardDetail? {
@@ -1070,6 +1095,7 @@ class DbRepository(private val paths: AppPaths) {
         schemaCache = null
         snapshotCache = null
         ocrIndexCache = null
+        deckCatalogCache = null
     }
 
     @Synchronized

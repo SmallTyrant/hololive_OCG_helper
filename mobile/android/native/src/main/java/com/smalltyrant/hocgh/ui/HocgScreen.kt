@@ -61,7 +61,8 @@ import androidx.compose.material.icons.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CloudDownload
-import androidx.compose.material.icons.filled.DocumentScanner
+import androidx.compose.material.icons.filled.CropFree
+import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Style
@@ -572,25 +573,58 @@ private fun maxPerCard(card: DeckCardCandidate): Int {
     return AppConfig.DeckRules.DEFAULT_MAX_COPIES_PER_CARD
 }
 
+private data class DeckSlotSummary(
+    val oshi: Int,
+    val yell: Int,
+    val main: Int,
+    val total: Int,
+    val entryByPrintId: Map<Long, DeckEntryUi>,
+) {
+    fun qtyFor(card: DeckCardCandidate): Int = entryByPrintId[card.printId]?.qty ?: 0
+
+    fun blockReasonFor(card: DeckCardCandidate): String? {
+        val entry = entryByPrintId[card.printId]
+        val qty = entry?.qty ?: 0
+        val perCardLimit = entry?.maxPerCard ?: maxPerCard(card)
+        if (perCardLimit != Int.MAX_VALUE && qty >= perCardLimit) {
+            return "이 카드는 최대 ${perCardLimit}장까지만 편성 가능합니다."
+        }
+        val cardIsOshi = isOshi(card)
+        if (cardIsOshi && oshi >= AppConfig.DeckRules.MAX_OSHI_CARDS) {
+            return "오시는 ${AppConfig.DeckRules.MAX_OSHI_CARDS}장만 편성 가능합니다."
+        }
+        val cardIsYell = !cardIsOshi && isYell(card)
+        if (cardIsYell && yell >= AppConfig.DeckRules.MAX_YELL_CARDS) {
+            return "옐 슬롯이 가득 찼습니다 (${AppConfig.DeckRules.MAX_YELL_CARDS}/${AppConfig.DeckRules.MAX_YELL_CARDS})."
+        }
+        if (!cardIsOshi && !cardIsYell && main >= AppConfig.DeckRules.MAX_MAIN_CARDS) {
+            return "덱이 가득 찼습니다 (${AppConfig.DeckRules.MAX_MAIN_CARDS}/${AppConfig.DeckRules.MAX_MAIN_CARDS})."
+        }
+        return null
+    }
+}
+
+private fun summarizeDeckSlots(entries: List<DeckEntryUi>): DeckSlotSummary {
+    var oshi = 0
+    var yell = 0
+    var main = 0
+    var total = 0
+    val map = HashMap<Long, DeckEntryUi>(entries.size * 2)
+    for (entry in entries) {
+        val qty = entry.qty
+        total += qty
+        map[entry.card.printId] = entry
+        when {
+            isOshi(entry.card) -> oshi += qty
+            isYell(entry.card) -> yell += qty
+            else -> main += qty
+        }
+    }
+    return DeckSlotSummary(oshi = oshi, yell = yell, main = main, total = total, entryByPrintId = map)
+}
+
 private fun blockReason(entries: List<DeckEntryUi>, card: DeckCardCandidate): String? {
-    val qty = deckQuantity(entries, card)
-    val perCardLimit = maxPerCard(card)
-    if (perCardLimit != Int.MAX_VALUE && qty >= perCardLimit) {
-        return "이 카드는 최대 ${perCardLimit}장까지만 편성 가능합니다."
-    }
-    val oshi = entries.filter { isOshi(it.card) }.sumOf { it.qty }
-    val yell = entries.filter { !isOshi(it.card) && isYell(it.card) }.sumOf { it.qty }
-    val main = entries.filter { !isOshi(it.card) && !isYell(it.card) }.sumOf { it.qty }
-    if (isOshi(card) && oshi >= AppConfig.DeckRules.MAX_OSHI_CARDS) {
-        return "오시는 ${AppConfig.DeckRules.MAX_OSHI_CARDS}장만 편성 가능합니다."
-    }
-    if (isYell(card) && yell >= AppConfig.DeckRules.MAX_YELL_CARDS) {
-        return "옐 슬롯이 가득 찼습니다 (${AppConfig.DeckRules.MAX_YELL_CARDS}/${AppConfig.DeckRules.MAX_YELL_CARDS})."
-    }
-    if (!isOshi(card) && !isYell(card) && main >= AppConfig.DeckRules.MAX_MAIN_CARDS) {
-        return "덱이 가득 찼습니다 (${AppConfig.DeckRules.MAX_MAIN_CARDS}/${AppConfig.DeckRules.MAX_MAIN_CARDS})."
-    }
-    return null
+    return summarizeDeckSlots(entries).blockReasonFor(card)
 }
 
 private fun deckQuantity(entries: List<DeckEntryUi>, card: DeckCardCandidate): Int {
@@ -1087,14 +1121,24 @@ private fun DeckThumbnail(
     width: Dp,
     height: Dp,
 ) {
+    val context = LocalContext.current
+    val resolvedUrl = remember(imageUrl) { resolveCardImageUrl(imageUrl) }
+    val request = remember(resolvedUrl) {
+        ImageRequest.Builder(context)
+            .data(resolvedUrl)
+            .size(160, 224)
+            .crossfade(true)
+            .build()
+    }
     Box(
         modifier = Modifier
             .size(width = width, height = height)
             .clip(RoundedCornerShape(6.dp)),
     ) {
         AsyncImage(
-            model = resolveCardImageUrl(imageUrl),
+            model = request,
             contentDescription = null,
+            contentScale = ContentScale.Crop,
             modifier = Modifier.fillMaxSize(),
         )
         if (qty > 0) {
@@ -1215,7 +1259,7 @@ fun HocgScreen(
     var rarityPickerNewCard by remember { mutableStateOf<DeckCardCandidate?>(null) }
     val deckDraft = remember { mutableStateListOf<DeckEntryUi>() }
     val savedDecks = remember { mutableStateListOf<DeckUi>() }
-    val imageLoader = remember(context) { ImageLoader(context) }
+    val imageLoader = remember(context) { coil.Coil.imageLoader(context) }
     suspend fun persistSavedDecks(previous: List<DeckUi>? = null): Boolean {
         val snapshot = toDeckRecords(savedDecks.toList())
         val saved = withContext(Dispatchers.IO) {
@@ -2055,12 +2099,14 @@ fun HocgScreen(
                 onTitleChange = { deckTitle = it },
                 onFilterChange = { nextFilter ->
                     deckCardFilter = nextFilter
-                    val targetQuery = deckSearchQuery
-                    deckSearchJob?.cancel()
-                    deckSearchJob = scope.launch {
-                        val rows = viewModel.searchDeckCards(targetQuery, limit = 5000)
-                        if (deckSearchQuery == targetQuery) {
-                            deckCandidates = rows
+                    if (deckCandidates.isEmpty()) {
+                        val targetQuery = deckSearchQuery
+                        deckSearchJob?.cancel()
+                        deckSearchJob = scope.launch {
+                            val rows = viewModel.searchDeckCards(targetQuery, limit = 5000)
+                            if (deckSearchQuery == targetQuery) {
+                                deckCandidates = rows
+                            }
                         }
                     }
                 },
@@ -2641,10 +2687,11 @@ private fun DeckEditorScreen(
         if (selectedFilter == DeckCardFilter.ALL) candidates
         else candidates.filter { matchesDeckCardFilter(it, selectedFilter) }
     }
-    val oshi = entries.filter { isOshi(it.card) }.sumOf { it.qty }
-    val yell = entries.filter { !isOshi(it.card) && isYell(it.card) }.sumOf { it.qty }
-    val main = entries.filter { !isOshi(it.card) && !isYell(it.card) }.sumOf { it.qty }
-    val total = entries.sumOf { it.qty }
+    val slotSummary = remember(entries.toList()) { summarizeDeckSlots(entries) }
+    val oshi = slotSummary.oshi
+    val yell = slotSummary.yell
+    val main = slotSummary.main
+    val total = slotSummary.total
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -2771,9 +2818,10 @@ private fun DeckEditorScreen(
             } else {
                 LazyColumn(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     items(filteredCandidates, key = { it.printId }) { card ->
-                        val qty = quantityForCard(card)
-                        val maxQty = entries.firstOrNull { it.card.printId == card.printId }?.maxPerCard ?: maxPerCard(card)
-                        val blockedReason = blockReason(entries, card)
+                        val existingEntry = slotSummary.entryByPrintId[card.printId]
+                        val qty = existingEntry?.qty ?: 0
+                        val maxQty = existingEntry?.maxPerCard ?: maxPerCard(card)
+                        val blockedReason = slotSummary.blockReasonFor(card)
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -2795,7 +2843,7 @@ private fun DeckEditorScreen(
                                 if (card.hasMultipleRarities) {
                                     // 복수 레어리티 칩
                                     Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                        val currentRarity = entries.firstOrNull { it.card.printId == card.printId }?.displayRarity
+                                        val currentRarity = existingEntry?.displayRarity
                                             ?: card.selectableIllustrations.firstOrNull()?.rarity
                                             ?: ""
                                         card.selectableIllustrations.take(5).forEach { option ->
@@ -2859,7 +2907,7 @@ private fun DeckEditorScreen(
                             Text(entry.displayRarity, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.outline)
                         }
                     }
-                    val blockedReason = blockReason(entries, entry.card)
+                    val blockedReason = slotSummary.blockReasonFor(entry.card)
                     IconButton(
                         onClick = { onDecrease(entry.card.printId) },
                         modifier = Modifier.size(metrics.deckQtyButtonSize),
@@ -3043,17 +3091,36 @@ private fun MobileLayout(
                             )
                         }
                     }
+                    Box(
+                        modifier = Modifier
+                            .padding(horizontal = 2.dp)
+                            .width(1.dp)
+                            .height(18.dp)
+                            .background(MaterialTheme.colorScheme.outlineVariant),
+                    )
                     IconButton(
                         onClick = onOpenOcrScanner,
                         enabled = !state.updateRunning,
                         modifier = Modifier.size(34.dp),
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.DocumentScanner,
-                            contentDescription = "카드 OCR 스캔",
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(20.dp),
-                        )
+                        // iOS camera.viewfinder 스타일과 동일한 뷰파인더 + 카메라 아이콘
+                        Box(
+                            modifier = Modifier.size(22.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.CropFree,
+                                contentDescription = "카드 OCR 스캔",
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(21.dp),
+                            )
+                            Icon(
+                                imageVector = Icons.Default.PhotoCamera,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(11.dp),
+                            )
+                        }
                     }
                 }
             },
