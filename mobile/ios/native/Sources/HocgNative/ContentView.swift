@@ -241,13 +241,14 @@ struct ContentView: View {
         var systemImage: String {
             switch self {
             case .search: return "magnifyingglass"
-            case .deck: return "square.stack.3d.up.fill"
+            case .deck: return "rectangle.on.rectangle.angled"
             case .menu: return "slider.horizontal.3"
             }
         }
     }
 
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.colorScheme) private var colorScheme
     @StateObject private var viewModel = HocgViewModel()
     @State private var activeTab: AppBottomTab = .search
     @State private var showingOcrScanner = false
@@ -270,12 +271,12 @@ struct ContentView: View {
     @State private var showingDeckImportSheet = false
     @State private var deckImportText = ""
     @State private var deckImportMode: DeckImportMode = .holoDuel
-    @State private var showingDeckJsonFileImporter = false
+    @State private var selectedBushiServer: DeckCodeConverter.BushiServer = .japan
+    @State private var bushiExportTargetDeck: SavedDeckState?
     @State private var exportFileItem: ExportFileItem?
 
     private enum DeckImportMode: String, CaseIterable {
         case holoDuel = "홀로듀얼"
-        case holoDelta = "홀로델타"
         case bushiroad = "부시나비"
     }
     @State private var deckToastMessage: String?
@@ -674,31 +675,8 @@ struct ContentView: View {
         switch deckImportMode {
         case .holoDuel:
             importHoloDuelCode(raw)
-        case .holoDelta:
-            importHoloDeltaCode(raw)
         case .bushiroad:
             importBushiroadCode(raw)
-        }
-    }
-
-    private func importDeckFromJsonFile(_ url: URL) {
-        let canAccess = url.startAccessingSecurityScopedResource()
-        defer {
-            if canAccess {
-                url.stopAccessingSecurityScopedResource()
-            }
-        }
-
-        do {
-            let data = try Data(contentsOf: url)
-            guard let text = String(data: data, encoding: .utf8) else {
-                showDeckToast("JSON 파일 인코딩을 읽을 수 없습니다.")
-                return
-            }
-            deckImportText = text
-            importDeckLibraryFromText()
-        } catch {
-            showDeckToast("JSON 파일을 읽지 못했습니다.")
         }
     }
 
@@ -741,7 +719,7 @@ struct ContentView: View {
         Task {
             await MainActor.run { showDeckToast("부시나비에서 덱 정보를 불러오는 중...") }
             do {
-                let bushiDeck = try await DeckCodeConverter.fetchBushiDeck(codeOrURL: raw)
+                let bushiDeck = try await DeckCodeConverter.fetchBushiDeck(codeOrURL: raw, server: selectedBushiServer)
                 let merged = await mergeBushiDeck(bushiDeck)
                 await MainActor.run {
                     showDeckToast(merged ? "부시나비 덱 가져오기가 완료되었습니다." : "카드 정보를 찾을 수 없습니다.")
@@ -750,23 +728,6 @@ struct ContentView: View {
                 await MainActor.run {
                     showDeckToast("부시나비 불러오기 실패: \(error.localizedDescription)")
                 }
-            }
-        }
-    }
-
-    private func importHoloDeltaCode(_ raw: String) {
-        guard let holoDeltaDeck = DeckCodeConverter.importHoloDelta(raw) else {
-            showDeckToast("홀로델타 코드 형식이 올바르지 않습니다.")
-            return
-        }
-        showingDeckImportSheet = false
-        deckImportText = ""
-        Task {
-            let merged = await mergeHoloDeltaDeck(holoDeltaDeck)
-            if merged {
-                showDeckToast("홀로델타 덱 가져오기가 완료되었습니다.")
-            } else {
-                showDeckToast("카드 정보를 찾을 수 없습니다.")
             }
         }
     }
@@ -781,16 +742,14 @@ struct ContentView: View {
         Task {
             switch deckImportMode {
             case .holoDuel:
-                await convertHoloDuelToHoloDelta(raw)
-            case .holoDelta:
-                await convertHoloDeltaToBushiroad(raw)
+                await convertHoloDuelToBushiroad(raw)
             case .bushiroad:
                 await convertBushiroadToHoloDuel(raw)
             }
         }
     }
 
-    private func convertHoloDuelToHoloDelta(_ raw: String) async {
+    private func convertHoloDuelToBushiroad(_ raw: String) async {
         guard let holoDuelDeck = DeckCodeConverter.importHoloDuel(raw) else {
             await MainActor.run {
                 showDeckToast("홀로듀얼 코드 형식이 올바르지 않습니다.")
@@ -823,65 +782,19 @@ struct ContentView: View {
             return
         }
 
-        await MainActor.run { showDeckToast("홀로델타 코드로 변환 중...") }
-        guard let holoDeltaCode = DeckCodeConverter.exportHoloDelta(entries: entries, title: "변환 덱") else {
-            await MainActor.run {
-                showDeckToast("변환 실패: 오시 카드가 없습니다.")
-            }
-            return
-        }
-
-        await MainActor.run {
-            UIPasteboard.general.string = holoDeltaCode
-            showDeckToast("홀로델타 코드가 클립보드에 복사되었습니다.")
-            showingDeckImportSheet = false
-            deckImportText = ""
-        }
-    }
-
-    private func convertHoloDeltaToBushiroad(_ raw: String) async {
-        guard let holoDeltaDeck = DeckCodeConverter.importHoloDelta(raw) else {
-            await MainActor.run {
-                showDeckToast("홀로델타 코드 형식이 올바르지 않습니다.")
-            }
-            return
-        }
-
-        let allCards = await viewModel.searchDeckCards("", limit: 5000)
-        let byCardNumber = Dictionary(allCards.map { ($0.cardNumber.uppercased(), $0) }, uniquingKeysWith: { first, _ in first })
-        var entries: [(cardNumber: String, qty: Int, card: DeckCardCandidate)] = []
-
-        if let card = byCardNumber[holoDeltaDeck.oshiCardNumber.uppercased()] {
-            entries.append((card.cardNumber, 1, card))
-        }
-        for row in holoDeltaDeck.deckEntries {
-            if let card = byCardNumber[row.cardNumber.uppercased()] {
-                entries.append((card.cardNumber, row.qty, card))
-            }
-        }
-        for row in holoDeltaDeck.cheerEntries {
-            if let card = byCardNumber[row.cardNumber.uppercased()] {
-                entries.append((card.cardNumber, row.qty, card))
-            }
-        }
-
-        guard !entries.isEmpty else {
-            await MainActor.run {
-                showDeckToast("카드 정보를 찾을 수 없습니다.")
-            }
-            return
-        }
-
-        await MainActor.run { showDeckToast("부시나비 코드로 변환 중...") }
+        let targetServer = selectedBushiServer
+        await MainActor.run { showDeckToast("부시나비(\(targetServer.label)) 코드로 변환 중...") }
         do {
             let url = try await DeckCodeConverter.publishBushiDeck(
                 entries: entries,
-                title: holoDeltaDeck.deckName ?? "변환 덱",
-                manageIdLookup: { printId in viewModel.getManageIdJp(printId: printId) }
+                title: "변환 덱",
+                server: targetServer,
+                manageIdLookup: { printId in viewModel.getManageIdJp(printId: printId) },
+                manageIdEnLookup: { cn, rarity in viewModel.getManageIdEn(cardNumber: cn, rarity: rarity) }
             )
             await MainActor.run {
                 UIPasteboard.general.string = url
-                showDeckToast("부시나비 URL이 클립보드에 복사되었습니다.")
+                showDeckToast("부시나비(\(targetServer.label)) URL이 클립보드에 복사되었습니다.")
                 showingDeckImportSheet = false
                 deckImportText = ""
             }
@@ -895,7 +808,7 @@ struct ContentView: View {
     private func convertBushiroadToHoloDuel(_ raw: String) async {
         await MainActor.run { showDeckToast("홀로듀얼 코드로 변환 중...") }
         do {
-            let bushiDeck = try await DeckCodeConverter.fetchBushiDeck(codeOrURL: raw)
+            let bushiDeck = try await DeckCodeConverter.fetchBushiDeck(codeOrURL: raw, server: selectedBushiServer)
             let allCards = await viewModel.searchDeckCards("", limit: 5000)
             let byCardNumber = Dictionary(allCards.map { ($0.cardNumber.uppercased(), $0) }, uniquingKeysWith: { first, _ in first })
             let entries: [(cardNumber: String, qty: Int, card: DeckCardCandidate)] =
@@ -975,66 +888,6 @@ struct ContentView: View {
         return persistSavedDecks(revertingTo: previous)
     }
 
-    private func mergeHoloDeltaDeck(_ holoDeltaDeck: DeckCodeConverter.HoloDeltaDeck) async -> Bool {
-        let allCards = await viewModel.searchDeckCards("", limit: 5000)
-        let byCardNumber = Dictionary(allCards.map { ($0.cardNumber.uppercased(), $0) }, uniquingKeysWith: { first, _ in first })
-
-        func selectedRarity(for card: DeckCardCandidate, artIndex: Int) -> String? {
-            guard artIndex >= 0, artIndex < card.illustrations.count else { return nil }
-            let rarity = card.illustrations[artIndex].rarity
-            return rarity.isEmpty ? nil : rarity
-        }
-
-        var entries: [DeckEntryState] = []
-
-        if let card = byCardNumber[holoDeltaDeck.oshiCardNumber.uppercased()] {
-            entries.append(
-                DeckEntryState(
-                    id: card.printId,
-                    card: card,
-                    qty: 1,
-                    maxPerCard: maxPerCard(card),
-                    selectedRarity: selectedRarity(for: card, artIndex: holoDeltaDeck.oshiArtIndex)
-                )
-            )
-        }
-
-        for row in holoDeltaDeck.deckEntries {
-            if let card = byCardNumber[row.cardNumber.uppercased()] {
-                entries.append(
-                    DeckEntryState(
-                        id: card.printId,
-                        card: card,
-                        qty: row.qty,
-                        maxPerCard: maxPerCard(card),
-                        selectedRarity: selectedRarity(for: card, artIndex: row.artIndex)
-                    )
-                )
-            }
-        }
-
-        for row in holoDeltaDeck.cheerEntries {
-            if let card = byCardNumber[row.cardNumber.uppercased()] {
-                entries.append(
-                    DeckEntryState(
-                        id: card.printId,
-                        card: card,
-                        qty: row.qty,
-                        maxPerCard: maxPerCard(card),
-                        selectedRarity: selectedRarity(for: card, artIndex: row.artIndex)
-                    )
-                )
-            }
-        }
-
-        guard !entries.isEmpty else { return false }
-        let title = (holoDeltaDeck.deckName ?? "홀로델타 덱").trimmingCharacters(in: .whitespacesAndNewlines)
-        let previous = savedDecks
-        let newDeck = SavedDeckState(id: UUID(), title: title.isEmpty ? "홀로델타 덱" : title, entries: entries)
-        savedDecks.append(newDeck)
-        return persistSavedDecks(revertingTo: previous)
-    }
-
     // MARK: - 홀로듀얼 코드 내보내기
     private func exportHoloDuelCodeToClipboard(_ deck: SavedDeckState) {
         let entries = deck.entries.map { (cardNumber: $0.card.cardNumber, qty: $0.qty, card: $0.card) }
@@ -1074,22 +927,26 @@ struct ContentView: View {
         return value.isEmpty ? "deck" : value
     }
 
-    // MARK: - 부시나비 코드 내보내기 (비동기, DeckLog 업로드)
-    private func exportBushiroadCodeToClipboard(_ deck: SavedDeckState) {
+    // MARK: - 부시나비 코드 내보내기 (비동기, DeckLog 업로드 — 일본/글로벌 서버 선택 지원)
+    private func exportBushiroadCodeToClipboard(_ deck: SavedDeckState, server: DeckCodeConverter.BushiServer) {
         Task {
-            await MainActor.run { showDeckToast("부시나비에 업로드 중...") }
+            await MainActor.run { showDeckToast("부시나비(\(server.label))에 업로드 중...") }
             let entries = deck.entries.map { (cardNumber: $0.card.cardNumber, qty: $0.qty, card: $0.card.withRarity($0.selectedRarity)) }
             do {
                 let url = try await DeckCodeConverter.publishBushiDeck(
                     entries: entries,
                     title: deck.title,
+                    server: server,
                     manageIdLookup: { printId in
                         viewModel.getManageIdJp(printId: printId)
+                    },
+                    manageIdEnLookup: { cn, rarity in
+                        viewModel.getManageIdEn(cardNumber: cn, rarity: rarity)
                     }
                 )
                 await MainActor.run {
                     UIPasteboard.general.string = url
-                    showDeckToast("부시나비 URL이 클립보드에 복사되었습니다.")
+                    showDeckToast("부시나비(\(server.label)) URL이 클립보드에 복사되었습니다.")
                 }
             } catch {
                 await MainActor.run {
@@ -1477,11 +1334,13 @@ struct ContentView: View {
 
     var body: some View {
         GeometryReader { geo in
+            let metrics = ResponsiveMetrics(size: geo.size)
             ZStack(alignment: .top) {
                 Group {
                     if activeTab == .menu {
                         MenuTabView(
                             state: viewModel.state,
+                            metrics: metrics,
                             themeMode: selectedThemeModeBinding,
                             preferredLanguage: selectedPreferredLanguageBinding,
                             onBulkImageDownload: {
@@ -1492,33 +1351,42 @@ struct ContentView: View {
                             }
                         )
                     } else if activeTab == .deck && showingDeckList {
-                        deckListLayout
+                        deckListLayout(metrics: metrics)
                     } else if activeTab == .deck {
-                        deckEditorLayout
+                        deckEditorLayout(metrics: metrics)
                     } else {
-                        mobileLayout(screenHeight: geo.size.height)
+                        mobileLayout(metrics: metrics)
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .safeAreaInset(edge: .bottom, spacing: 0) {
                     if !imageExpanded {
-                        liquidGlassBottomBar
+                        liquidGlassBottomBar(metrics: metrics)
+                            .overlay(alignment: .top) {
+                                if let toast = deckToastMessage ?? viewModel.toastMessage {
+                                    Text(toast)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundColor(.white)
+                                        .multilineTextAlignment(.center)
+                                        .padding(.horizontal, 16)
+                                        .padding(.vertical, 10)
+                                        .background(Color.black.opacity(0.88), in: Capsule())
+                                        .overlay(
+                                            Capsule().stroke(Color.white.opacity(0.16), lineWidth: 1)
+                                        )
+                                        .shadow(color: .black.opacity(0.28), radius: 10, x: 0, y: 4)
+                                        .padding(.horizontal, 20)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                        .alignmentGuide(.top) { d in d[.bottom] + 10 }
+                                        .transition(.opacity.combined(with: .move(edge: .bottom)))
+                                        .allowsHitTesting(false)
+                                }
+                            }
                     }
                 }
 
                 if imageExpanded {
                     expandedImageOverlay
-                }
-
-                if let toast = deckToastMessage ?? viewModel.toastMessage {
-                    Text(toast)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 10)
-                        .background(Color.black.opacity(0.88), in: Capsule())
-                        .padding(.top, 14)
-                        .transition(.opacity.combined(with: .move(edge: .top)))
                 }
             }
             .simultaneousGesture(
@@ -1612,9 +1480,7 @@ struct ContentView: View {
                         Text(
                             deckImportMode == .holoDuel
                             ? "홀로듀얼 덱 코드(Base64)를 붙여넣어 주세요."
-                            : deckImportMode == .holoDelta
-                                ? "홀로델타 코드(JSON 또는 Base64 URL-safe)를 붙여넣어 주세요."
-                                : "부시나비 URL 또는 코드를 붙여넣어 주세요.\n예: 6ADJR (URL 전체 입력 불필요)"
+                            : "부시나비 URL 또는 코드를 붙여넣어 주세요.\n예: 6ADJR (URL 전체 입력 불필요)"
                         )
                             .font(.subheadline)
                             .foregroundColor(.secondary)
@@ -1628,19 +1494,22 @@ struct ContentView: View {
                                     .stroke(Color.secondary.opacity(0.35), lineWidth: 1)
                             )
 
-                        if deckImportMode == .holoDelta {
-                            Button("홀로델타 JSON 파일 선택") {
-                                showingDeckJsonFileImporter = true
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(deckImportMode == .holoDuel ? "변환 대상 부시나비 서버" : "부시나비 서버 (URL 입력 시 자동 감지)")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                            Picker("부시나비 서버", selection: $selectedBushiServer) {
+                                Text("일본").tag(DeckCodeConverter.BushiServer.japan)
+                                Text("글로벌(일판)").tag(DeckCodeConverter.BushiServer.globalJp)
+                                Text("글로벌(영판)").tag(DeckCodeConverter.BushiServer.globalEn)
                             }
-                            .buttonStyle(.bordered)
+                            .pickerStyle(.segmented)
                         }
 
                         Button(
                             deckImportMode == .holoDuel
-                            ? "홀로델타 코드로 변환"
-                            : deckImportMode == .holoDelta
-                                ? "부시나비 코드로 변환"
-                                : "홀로듀얼 코드로 변환"
+                            ? "부시나비 코드로 변환"
+                            : "홀로듀얼 코드로 변환"
                         ) {
                             convertDeckCodeFromText()
                         }
@@ -1663,22 +1532,31 @@ struct ContentView: View {
                     }
                 }
             }
+            .confirmationDialog(
+                "부시나비 서버 선택",
+                isPresented: Binding(
+                    get: { bushiExportTargetDeck != nil },
+                    set: { if !$0 { bushiExportTargetDeck = nil } }
+                ),
+                titleVisibility: .visible
+            ) {
+                if let targetDeck = bushiExportTargetDeck {
+                    ForEach(DeckCodeConverter.BushiServer.allCases) { server in
+                        Button("\(server.label) (\(server.subtitle))") {
+                            selectedBushiServer = server
+                            bushiExportTargetDeck = nil
+                            exportBushiroadCodeToClipboard(targetDeck, server: server)
+                        }
+                    }
+                }
+                Button("취소", role: .cancel) {
+                    bushiExportTargetDeck = nil
+                }
+            } message: {
+                Text("내보낼 부시나비(DeckLog) 서버를 선택해 주세요.")
+            }
             .sheet(item: $exportFileItem) { item in
                 ActivityShareSheet(activityItems: [item.url])
-            }
-            .fileImporter(
-                isPresented: $showingDeckJsonFileImporter,
-                allowedContentTypes: [.json],
-                allowsMultipleSelection: false
-            ) { result in
-                switch result {
-                case .success(let urls):
-                    if let url = urls.first {
-                        importDeckFromJsonFile(url)
-                    }
-                case .failure:
-                    showDeckToast("JSON 파일 선택에 실패했습니다.")
-                }
             }
             // 레어리티 선택 시트
             .sheet(item: $pendingCardForRarity) { card in
@@ -1838,7 +1716,7 @@ struct ContentView: View {
         }
     }
 
-    private func mobileLayout(screenHeight: CGFloat) -> some View {
+    private func mobileLayout(metrics: ResponsiveMetrics) -> some View {
         let selectedRow = viewModel.state.results.first(where: { $0.printId == viewModel.state.selectedPrintId })
             ?? recentCards.first(where: { $0.printId == viewModel.state.selectedPrintId })
         let heroName = selectedRow.map(displayName(for:)) ?? viewModel.state.selectedCardNumber
@@ -1885,7 +1763,7 @@ struct ContentView: View {
                     } label: {
                         Image(systemName: "camera.viewfinder")
                             .font(.system(size: 18, weight: .semibold))
-                            .foregroundColor(.accentColor)
+                            .foregroundColor(AndroidPalette.primary)
                             .frame(width: 30, height: 28)
                     }
                     .buttonStyle(.plain)
@@ -1907,11 +1785,12 @@ struct ContentView: View {
                             }
                         } label: {
                             Text(label)
-                                .font(.caption.weight(selected ? .bold : .regular))
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 4)
-                                .background(selected ? Color.accentColor.opacity(0.22) : Color(.secondarySystemBackground), in: Capsule())
-                                .overlay(Capsule().stroke(selected ? Color.accentColor : Color(.separator), lineWidth: 1))
+                                .font(.footnote.weight(selected ? .bold : .medium))
+                                .foregroundColor(selected ? AndroidPalette.onPrimaryContainer : AndroidPalette.onSurfaceVariant)
+                                .padding(.horizontal, metrics.searchModeChipHorizontalPadding)
+                                .padding(.vertical, metrics.searchModeChipVerticalPadding)
+                                .background(selected ? AndroidPalette.primaryContainer : Color(.secondarySystemBackground), in: Capsule())
+                                .overlay(Capsule().stroke(selected ? AndroidPalette.primary : Color(.separator), lineWidth: 1))
                         }
                         .buttonStyle(.plain)
                         .disabled(viewModel.state.updateRunning)
@@ -1929,11 +1808,11 @@ struct ContentView: View {
                                 Image(systemName: searchDropdownOpen ? "chevron.up" : "chevron.down")
                                     .font(.caption2)
                             }
-                            .foregroundColor(.accentColor)
+                            .foregroundColor(AndroidPalette.primary)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 4)
-                            .background(Color.accentColor.opacity(0.14), in: Capsule())
-                            .overlay(Capsule().stroke(Color.accentColor.opacity(0.45), lineWidth: 1))
+                            .background(AndroidPalette.primary.opacity(0.14), in: Capsule())
+                            .overlay(Capsule().stroke(AndroidPalette.primary.opacity(0.40), lineWidth: 1))
                         }
                         .buttonStyle(.plain)
                     }
@@ -1941,10 +1820,8 @@ struct ContentView: View {
 
                 updateStatusBlock
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-
-            Divider()
+            .padding(.horizontal, metrics.screenPadding)
+            .padding(.vertical, metrics.sectionSpacing)
 
             // 본문: 검색 시에는 목록만 노출하고, 목록에서 카드를 선택해야 상세가 표시됩니다.
             VStack(spacing: 0) {
@@ -1963,11 +1840,11 @@ struct ContentView: View {
                                     Image(systemName: searchDropdownOpen ? "chevron.up" : "chevron.down")
                                         .font(.caption2)
                                 }
-                                .foregroundColor(.accentColor)
+                                .foregroundColor(AndroidPalette.primary)
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 4)
-                                .background(Color.accentColor.opacity(0.15), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(Color.accentColor.opacity(0.45), lineWidth: 1))
+                                .background(AndroidPalette.primary.opacity(0.16), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(AndroidPalette.primary.opacity(0.45), lineWidth: 1))
                             }
                             .buttonStyle(.plain)
                         }
@@ -1977,7 +1854,6 @@ struct ContentView: View {
                         }
 
                         if searchDropdownOpen {
-                            Divider()
                             if viewModel.state.results.isEmpty {
                                 Text(viewModel.state.searchMode == .exact ? "정확 일치 검색 결과가 없습니다." : "검색 결과가 없습니다.")
                                     .font(.footnote)
@@ -1985,7 +1861,7 @@ struct ContentView: View {
                                     .padding(.vertical, 8)
                             } else {
                                 resultsList
-                                    .frame(maxWidth: .infinity, maxHeight: showListOnly ? .infinity : 200, alignment: .top)
+                                    .frame(maxWidth: .infinity, maxHeight: showListOnly ? .infinity : metrics.searchDropdownMaxHeight, alignment: .top)
                             }
                         }
                     }
@@ -1994,12 +1870,9 @@ struct ContentView: View {
                     .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color(.separator), lineWidth: 1))
                     .padding(.horizontal, 10)
                     .padding(.top, 6)
-                    .padding(.bottom, showListOnly ? 8 : 0)
+                    .padding(.bottom, showListOnly ? 8 : 4)
 
-                    if !showListOnly {
-                        Divider()
-                            .padding(.top, 6)
-                    } else if searchDropdownOpen && viewModel.state.results.isEmpty {
+                    if showListOnly && searchDropdownOpen && viewModel.state.results.isEmpty {
                         Spacer(minLength: 0)
                     }
                 }
@@ -2022,9 +1895,10 @@ struct ContentView: View {
                                                 if !viewModel.state.selectedCardNumber.isEmpty {
                                                     Text(viewModel.state.selectedCardNumber)
                                                         .font(.caption.weight(.semibold))
+                                                        .foregroundColor(AndroidPalette.onSecondaryContainer)
                                                         .padding(.horizontal, 8)
                                                         .padding(.vertical, 3)
-                                                        .background(Color.blue.opacity(0.18), in: RoundedRectangle(cornerRadius: 8))
+                                                        .background(AndroidPalette.secondaryContainer, in: RoundedRectangle(cornerRadius: 8))
                                                 }
                                                 Text(heroName)
                                                     .font(.subheadline.weight(.bold))
@@ -2040,7 +1914,7 @@ struct ContentView: View {
                                     panel(height: nil) {
                                         HStack(alignment: .top, spacing: 12) {
                                             imagePanel
-                                                .frame(width: 132, height: 185)
+                                                .frame(width: metrics.detailImageWidth, height: metrics.detailImageHeight)
                                                 .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
 
                                             VStack(alignment: .leading, spacing: 10) {
@@ -2048,9 +1922,10 @@ struct ContentView: View {
                                                     if !viewModel.state.selectedCardNumber.isEmpty {
                                                         Text(viewModel.state.selectedCardNumber)
                                                             .font(.caption.weight(.semibold))
+                                                            .foregroundColor(AndroidPalette.onSecondaryContainer)
                                                             .padding(.horizontal, 8)
                                                             .padding(.vertical, 3)
-                                                            .background(Color.blue.opacity(0.18), in: RoundedRectangle(cornerRadius: 8))
+                                                            .background(AndroidPalette.secondaryContainer, in: RoundedRectangle(cornerRadius: 8))
                                                     }
                                                     Spacer()
                                                     ModernActionButton("접기", compact: true) {
@@ -2068,7 +1943,6 @@ struct ContentView: View {
                                     }
                                 }
 
-                                Divider()
                                 Text("카드 효과")
                                     .font(.headline)
                                 panel(height: nil) {
@@ -2104,10 +1978,10 @@ struct ContentView: View {
 
     private var updateStatusBlock: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if !viewModel.state.updateStatus.isEmpty {
-                Text(viewModel.state.updateStatus)
+            if viewModel.state.updateRunning || (viewModel.state.updateStatusError && !viewModel.state.updateStatus.isEmpty) {
+                Text(viewModel.state.updateStatus.isEmpty ? "작업 중..." : viewModel.state.updateStatus)
                     .font(.footnote)
-                    .foregroundColor(viewModel.state.updateStatusError ? .red : .green)
+                    .foregroundColor(viewModel.state.updateStatusError ? .red : AndroidPalette.primary)
             }
 
             if let message = viewModel.state.persistentMessage, !message.isEmpty {
@@ -2144,16 +2018,17 @@ struct ContentView: View {
                             }()
                             HStack(spacing: 0) {
                                 Rectangle()
-                                    .fill(isSelected ? Color.accentColor : Color.clear)
+                                    .fill(isSelected ? AndroidPalette.primary : Color.clear)
                                     .frame(width: 3)
                                     .clipShape(UnevenRoundedRectangle(topLeadingRadius: 8, bottomLeadingRadius: 8))
                                 HStack(spacing: 6) {
                                     if !row.cardNumber.isEmpty {
                                         Text(row.cardNumber)
                                             .font(.caption2)
+                                            .foregroundColor(AndroidPalette.onSecondaryContainer)
                                             .padding(.horizontal, 6)
                                             .padding(.vertical, 2)
-                                            .background(Color.blue.opacity(0.18), in: RoundedRectangle(cornerRadius: 8))
+                                            .background(AndroidPalette.secondaryContainer, in: RoundedRectangle(cornerRadius: 8))
                                     }
                                     Text(displayName)
                                         .font(.body)
@@ -2164,7 +2039,7 @@ struct ContentView: View {
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 9)
                             }
-                            .background(isSelected ? Color.blue.opacity(0.20) : Color.clear, in: RoundedRectangle(cornerRadius: 8))
+                            .background(isSelected ? AndroidPalette.secondaryContainer : Color.clear, in: RoundedRectangle(cornerRadius: 8))
                             .contentShape(Rectangle())
                             .onTapGesture { pickCard(row.printId) }
                         }
@@ -2523,8 +2398,8 @@ struct ContentView: View {
                     expanded.wrappedValue.toggle()
                 }
                 .buttonStyle(.plain)
-                .foregroundColor(.blue)
-                .font(.caption)
+                .foregroundColor(AndroidPalette.primary)
+                .font(.caption.weight(.semibold))
             }
             if expanded.wrappedValue {
                 ForEach(Array(lines.enumerated()), id: \.offset) { item in
@@ -2941,11 +2816,11 @@ struct ContentView: View {
         return displayName
     }
 
-    private var deckListLayout: some View {
-        VStack(spacing: 8) {
+    private func deckListLayout(metrics: ResponsiveMetrics) -> some View {
+        VStack(spacing: metrics.sectionSpacing) {
             ZStack {
                 HStack(spacing: 8) {
-                    ModernActionButton("뒤로", compact: true) {
+                    ModernActionButton("취소", compact: true) {
                         if deckListReturnToEditor {
                             deckListReturnToEditor = false
                             showingDeckList = false
@@ -2973,68 +2848,78 @@ struct ContentView: View {
                     .frame(maxWidth: .infinity, alignment: .center)
                     .allowsHitTesting(false)
             }
-            List {
-                ForEach(savedDecks) { deck in
-                    HStack(spacing: 10) {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text(deck.title).bold()
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 8) {
-                                    ForEach(deck.entries.prefix(8)) { entry in
-                                        deckThumbnail(
-                                            url: entry.effectiveImageUrl,
-                                            qty: entry.qty,
-                                            width: 42,
-                                            height: 58
-                                        )
+            ScrollView {
+                LazyVStack(spacing: 8) {
+                    ForEach(savedDecks) { deck in
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(deck.title).bold()
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 8) {
+                                        ForEach(deck.entries.prefix(8)) { entry in
+                                            deckThumbnail(
+                                                url: entry.effectiveImageUrl,
+                                                qty: entry.qty,
+                                                width: metrics.deckListThumbWidth,
+                                                height: metrics.deckListThumbHeight
+                                            )
+                                        }
                                     }
                                 }
                             }
-                        }
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            editingDeckID = deck.id
-                            deckTitle = deck.title
-                            deckEntries = deck.entries
-                            openDeckBuilder()
-                        }
-                        Spacer()
-                        Menu {
-                            Button("이름 수정") {
-                                startRenameDeck(deck)
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                editingDeckID = deck.id
+                                deckTitle = deck.title
+                                deckEntries = deck.entries
+                                openDeckBuilder()
                             }
-                            Menu("코드로 내보내기") {
-                                Button("홀로듀얼 코드") {
-                                    exportHoloDuelCodeToClipboard(deck)
+                            Spacer()
+                            Menu {
+                                Button("이름 수정") {
+                                    startRenameDeck(deck)
                                 }
-                                Button("홀로델타 .json 파일") {
-                                    exportHoloDeltaCodeToClipboard(deck)
+                                Menu("코드로 내보내기") {
+                                    Button("홀로듀얼 코드") {
+                                        exportHoloDuelCodeToClipboard(deck)
+                                    }
+                                    Button("홀로델타 .json 파일") {
+                                        exportHoloDeltaCodeToClipboard(deck)
+                                    }
+                                    Button("부시나비 코드") {
+                                        bushiExportTargetDeck = deck
+                                    }
                                 }
-                                Button("부시나비 코드") {
-                                    exportBushiroadCodeToClipboard(deck)
+                                Button("이미지로 내보내기") {
+                                    exportDeckImage(deck)
                                 }
+                                Button("삭제", role: .destructive) {
+                                    removeDeck(deck.id)
+                                }
+                            } label: {
+                                Image(systemName: "ellipsis.circle")
+                                    .foregroundColor(AndroidPalette.primary)
+                                    .padding(.vertical, 8)
+                                    .padding(.leading, 8)
                             }
-                            Button("이미지로 내보내기") {
-                                exportDeckImage(deck)
-                            }
-                            Button("삭제", role: .destructive) {
-                                removeDeck(deck.id)
-                            }
-                        } label: {
-                            Image(systemName: "ellipsis.circle")
-                                .padding(.vertical, 8)
-                                .padding(.leading, 8)
                         }
+                        .padding(10)
+                        .background(Color(.secondarySystemBackground).opacity(0.45), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .stroke(Color(.separator).opacity(0.6), lineWidth: 1)
+                        )
                     }
+                    Color.clear.frame(height: 24)
                 }
             }
-            .listStyle(.plain)
         }
-        .padding(10)
+        .padding(metrics.screenPadding)
     }
 
-    private var deckEditorLayout: some View {
-        VStack(spacing: 8) {
+    private func deckEditorLayout(metrics: ResponsiveMetrics) -> some View {
+        VStack(spacing: metrics.sectionSpacing) {
+            // 1행: 취소 + 해상도 반응형 덱 이름 입력창
             HStack(spacing: 8) {
                 ModernActionButton("취소", compact: true) {
                     deckListReturnToEditor = false
@@ -3043,9 +2928,12 @@ struct ContentView: View {
                 }
                 TextField("덱 이름", text: $deckTitle)
                     .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).stroke(Color(.separator), lineWidth: 1))
+                    .frame(height: metrics.inputHeight)
+                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: metrics.inputHeight / 2, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: metrics.inputHeight / 2, style: .continuous).stroke(Color(.separator), lineWidth: 1))
+            }
+            // 2행: 취소 하단에 덱 목록 · 저장 배치 + 슬롯 카운트
+            HStack(spacing: 8) {
                 ModernActionButton("덱 목록", compact: true) {
                     deckListReturnToEditor = true
                     showingDeckEditor = false
@@ -3082,22 +2970,20 @@ struct ContentView: View {
                         showingDeckList = true
                     }
                 }
+                Spacer(minLength: 4)
+                Text("오시 \(deckOshiCount)/1 · 옐 \(deckYellCount)/20 · 덱 \(deckMainCount)/50 · 합계 \(deckTotalCount)")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
             }
-            HStack {
-                Text("오시 \(deckOshiCount)/1")
-                Text("옐 \(deckYellCount)/20")
-                Text("덱 \(deckMainCount)/50")
-                Text("합계 \(deckTotalCount)")
-                Spacer()
-            }
-            .font(.footnote)
 
-            HStack(spacing: 8) {
+            // 카드 검색창 (우측 미동작 키보드 버튼 제거, 전체 폭 활용)
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 14))
+                    .foregroundColor(.secondary)
                 TextField("카드 검색", text: $deckSearchQuery)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).stroke(Color(.separator), lineWidth: 1))
                     .onChange(of: deckSearchQuery) { _ in
                         let targetQuery = deckSearchQuery
                         deckSearchTask?.cancel()
@@ -3108,15 +2994,23 @@ struct ContentView: View {
                             }
                         }
                     }
-                Button(action: dismissKeyboard) {
-                    Image(systemName: "keyboard.chevron.compact.down")
-                        .foregroundColor(.secondary)
-                        .padding(8)
-                        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                if !deckSearchQuery.isEmpty {
+                    Button {
+                        deckSearchQuery = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 14))
+                            .foregroundColor(.secondary)
+                    }
+                    .buttonStyle(.plain)
                 }
             }
+            .padding(.horizontal, 12)
+            .frame(height: metrics.inputHeight)
+            .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: metrics.inputHeight / 2, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: metrics.inputHeight / 2, style: .continuous).stroke(Color(.separator), lineWidth: 1))
 
-            panel(height: 280) {
+            panel(height: metrics.deckCandidatesHeight) {
                 if deckCandidates.isEmpty {
                     Text("검색 결과가 없습니다.")
                         .foregroundColor(.secondary)
@@ -3135,8 +3029,8 @@ struct ContentView: View {
                                         deckThumbnail(
                                             url: card.selectableIllustrations.first?.imageUrl ?? card.imageUrl,
                                             qty: qty,
-                                            width: 36,
-                                            height: 50
+                                            width: metrics.candidateThumbWidth,
+                                            height: metrics.candidateThumbHeight
                                         )
                                         VStack(alignment: .leading, spacing: 2) {
                                             Text("\(card.cardNumber) | \((card.nameKo.isEmpty ? card.nameJa : card.nameKo))")
@@ -3144,14 +3038,13 @@ struct ContentView: View {
                                             // 복수 레어리티 카드에는 선택 가능한 레어리티 칩 표시
                                             if card.hasMultipleRarities {
                                                 HStack(spacing: 4) {
-                                                    ForEach(card.selectableIllustrations) { option in
+                                                    ForEach(card.selectableIllustrations.prefix(5)) { option in
                                                         let isSelected = option.rarity == (deckEntries.first(where: { $0.id == card.printId })?.displayRarity ?? card.selectableIllustrations.first?.rarity ?? "")
                                                         Text(option.rarity)
                                                             .font(.caption2.bold())
-                                                            .padding(.horizontal, 6).padding(.vertical, 2)
-                                                            .background(isSelected ? Color.accentColor : Color.secondary.opacity(0.2))
-                                                            .foregroundColor(isSelected ? .white : .primary)
-                                                            .clipShape(Capsule())
+                                                            .padding(.horizontal, 5).padding(.vertical, 2)
+                                                            .background(AndroidPalette.secondaryContainer, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                                                            .foregroundColor(isSelected ? AndroidPalette.primary : AndroidPalette.onSecondaryContainer)
                                                     }
                                                 }
                                             } else {
@@ -3185,59 +3078,93 @@ struct ContentView: View {
                 .font(.headline)
 
             ScrollView {
-                VStack(spacing: 8) {
+                VStack(spacing: 6) {
                     ForEach(deckEntries.indices, id: \.self) { i in
-                        HStack {
+                        let entry = deckEntries[i]
+                        let blockedReason = blockReason(for: entry.card)
+                        HStack(spacing: 8) {
                             deckThumbnail(
-                                url: deckEntries[i].effectiveImageUrl,
-                                qty: deckEntries[i].qty,
-                                width: 50,
-                                height: 70
+                                url: entry.effectiveImageUrl,
+                                qty: entry.qty,
+                                width: metrics.selectedThumbWidth,
+                                height: metrics.selectedThumbHeight
                             )
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("\(deckEntries[i].card.cardNumber) | \((deckEntries[i].card.nameKo.isEmpty ? deckEntries[i].card.nameJa : deckEntries[i].card.nameKo))")
+                                Text("\(entry.card.cardNumber) | \((entry.card.nameKo.isEmpty ? entry.card.nameJa : entry.card.nameKo))")
                                     .lineLimit(1)
                                 // 복수 레어리티이면 변경 버튼 표시
-                                if deckEntries[i].card.hasMultipleRarities {
+                                if entry.card.hasMultipleRarities {
                                     Button {
-                                        pendingRarityChangeEntryId = deckEntries[i].id
-                                        pendingCardForRarity = deckEntries[i].card
+                                        pendingRarityChangeEntryId = entry.id
+                                        pendingCardForRarity = entry.card
                                     } label: {
                                         HStack(spacing: 4) {
-                                            Text(deckEntries[i].displayRarity)
+                                            Text(entry.displayRarity)
                                                 .font(.caption2.bold())
                                             Image(systemName: "chevron.down")
                                                 .font(.caption2)
                                         }
                                         .padding(.horizontal, 6).padding(.vertical, 2)
-                                        .background(Color.accentColor.opacity(0.15))
-                                        .foregroundColor(.accentColor)
-                                        .clipShape(Capsule())
+                                        .background(AndroidPalette.primaryContainer, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                                        .foregroundColor(AndroidPalette.onPrimaryContainer)
                                     }
                                     .buttonStyle(.plain)
                                 } else {
-                                    let r = deckEntries[i].displayRarity
+                                    let r = entry.displayRarity
                                     if !r.isEmpty {
                                         Text(r).font(.caption2).foregroundColor(.secondary)
                                     }
                                 }
                             }
-                            Spacer()
-                            Button("-") { deckEntries[i].qty -= 1; if deckEntries[i].qty <= 0 { deckEntries.remove(at: i) } }
-                            Button("+") {
-                                let card = deckEntries[i].card
-                                if let reason = blockReason(for: card) {
-                                    showDeckToast(reason)
-                                } else {
-                                    deckEntries[i].qty += 1
+                            Spacer(minLength: 4)
+                            HStack(spacing: 4) {
+                                Button {
+                                    deckEntries[i].qty -= 1
+                                    if deckEntries[i].qty <= 0 {
+                                        deckEntries.remove(at: i)
+                                    }
+                                } label: {
+                                    Image(systemName: "minus")
+                                        .font(.system(size: 18, weight: .semibold))
+                                        .foregroundColor(.primary)
+                                        .frame(width: metrics.deckQtyButtonSize, height: metrics.deckQtyButtonSize)
+                                        .background(AndroidPalette.secondaryContainer.opacity(0.45), in: Circle())
+                                        .contentShape(Rectangle())
                                 }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("감소")
+
+                                Button {
+                                    let card = deckEntries[i].card
+                                    if let reason = blockReason(for: card) {
+                                        showDeckToast(reason)
+                                    } else {
+                                        deckEntries[i].qty += 1
+                                    }
+                                } label: {
+                                    Image(systemName: "plus")
+                                        .font(.system(size: 18, weight: .semibold))
+                                        .foregroundColor(.primary)
+                                        .frame(width: metrics.deckQtyButtonSize, height: metrics.deckQtyButtonSize)
+                                        .background(AndroidPalette.secondaryContainer.opacity(0.45), in: Circle())
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .opacity(blockedReason == nil ? 1.0 : 0.45)
+                                .accessibilityLabel("증가")
                             }
                         }
+                        .padding(8)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .stroke(Color(.separator).opacity(0.6), lineWidth: 1)
+                        )
                     }
+                    Color.clear.frame(height: 24)
                 }
             }
         }
-        .padding(10)
+        .padding(metrics.screenPadding)
         .task(id: showingDeckEditor) {
             guard showingDeckEditor else { return }
             deckCandidates = await viewModel.searchDeckCards(deckSearchQuery)
@@ -3298,8 +3225,9 @@ struct ContentView: View {
 
     // MARK: - iOS 26/27 리퀴드 글라스 하단 통합 바
 
-    private var liquidGlassBottomBar: some View {
-        HStack(spacing: 6) {
+    private func liquidGlassBottomBar(metrics: ResponsiveMetrics) -> some View {
+        let isDark = colorScheme == .dark
+        return HStack(spacing: 4) {
             ForEach(AppBottomTab.allCases) { tab in
                 let selected = activeTab == tab
                 Button {
@@ -3325,22 +3253,23 @@ struct ContentView: View {
                         }
                     }
                 } label: {
-                    VStack(spacing: 3) {
+                    VStack(spacing: 2) {
                         Image(systemName: tab.systemImage)
-                            .font(.system(size: 17, weight: selected ? .semibold : .regular))
+                            .font(.system(size: 19, weight: selected ? .semibold : .regular))
                         Text(tab.label)
                             .font(.caption2.weight(selected ? .bold : .medium))
                             .lineLimit(1)
                     }
-                    .foregroundColor(selected ? .accentColor : .secondary)
+                    .foregroundColor(selected ? AndroidPalette.primary : AndroidPalette.onSurfaceVariant)
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 8)
+                    .padding(.horizontal, 6)
                     .background {
                         if selected {
                             Capsule()
-                                .fill(Color.accentColor.opacity(0.18))
+                                .fill(AndroidPalette.primary.opacity(isDark ? 0.34 : 0.18))
                                 .overlay(
-                                    Capsule().stroke(Color.accentColor.opacity(0.42), lineWidth: 1)
+                                    Capsule().stroke(AndroidPalette.primary.opacity(isDark ? 0.55 : 0.38), lineWidth: 1)
                                 )
                                 .matchedGeometryEffect(id: "liquidGlassActiveTab", in: glassDockNamespace)
                         }
@@ -3350,10 +3279,10 @@ struct ContentView: View {
                 .disabled(viewModel.state.updateRunning)
             }
         }
-        .padding(.horizontal, 8)
+        .padding(.horizontal, 6)
         .padding(.vertical, 6)
         .modifier(LiquidGlassDockContainerModifier())
-        .padding(.horizontal, 16)
+        .padding(.horizontal, metrics.bottomBarHorizontalPadding)
         .padding(.bottom, 6)
         .padding(.top, 4)
     }
@@ -3439,8 +3368,88 @@ private struct LiquidGlassCapsuleModifier: ViewModifier {
     }
 }
 
+private struct LiquidGlassMenuCard<Content: View>: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let content: Content
+
+    init(@ViewBuilder content: () -> Content) {
+        self.content = content()
+    }
+
+    var body: some View {
+        let isDark = colorScheme == .dark
+        VStack(alignment: .leading, spacing: 10) {
+            content
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14)
+        .background(
+            isDark
+                ? Color(.secondarySystemBackground).opacity(0.55)
+                : Color(.systemBackground).opacity(0.92),
+            in: RoundedRectangle(cornerRadius: 22, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 22, style: .continuous)
+                .stroke(
+                    isDark ? Color.white.opacity(0.14) : Color(.separator).opacity(0.45),
+                    lineWidth: 1
+                )
+        )
+    }
+}
+
+private struct ResponsiveMetrics {
+    let screenPadding: CGFloat
+    let sectionSpacing: CGFloat
+    let inputHeight: CGFloat
+    let searchDropdownMaxHeight: CGFloat
+    let deckCandidatesHeight: CGFloat
+    let detailImageWidth: CGFloat
+    let detailImageHeight: CGFloat
+    let candidateThumbWidth: CGFloat
+    let candidateThumbHeight: CGFloat
+    let selectedThumbWidth: CGFloat
+    let selectedThumbHeight: CGFloat
+    let deckListThumbWidth: CGFloat
+    let deckListThumbHeight: CGFloat
+    let bottomBarHorizontalPadding: CGFloat
+    let searchModeChipHorizontalPadding: CGFloat
+    let searchModeChipVerticalPadding: CGFloat
+    let deckQtyButtonSize: CGFloat
+    let menuBottomClearance: CGFloat
+
+    init(size: CGSize) {
+        let w = max(size.width, 320)
+        let h = max(size.height, 560)
+        let detailW = min(max(w * 0.33, 108), 164)
+        let candW = min(max(w * 0.095, 32), 46)
+        let selW = min(max(w * 0.125, 42), 58)
+        let listW = min(max(w * 0.105, 36), 50)
+        self.screenPadding = min(max(w * 0.028, 8), 16)
+        self.sectionSpacing = min(max(h * 0.009, 6), 12)
+        self.inputHeight = min(max(h * 0.052, 38), 48)
+        self.searchDropdownMaxHeight = min(max(h * 0.24, 150), 260)
+        self.deckCandidatesHeight = min(max(h * 0.26, 165), 290)
+        self.detailImageWidth = detailW
+        self.detailImageHeight = detailW * 88.0 / 63.0
+        self.candidateThumbWidth = candW
+        self.candidateThumbHeight = candW * 88.0 / 63.0
+        self.selectedThumbWidth = selW
+        self.selectedThumbHeight = selW * 88.0 / 63.0
+        self.deckListThumbWidth = listW
+        self.deckListThumbHeight = listW * 88.0 / 63.0
+        self.bottomBarHorizontalPadding = min(max(w * 0.04, 12), 22)
+        self.searchModeChipHorizontalPadding = min(max(w * 0.036, 12), 18)
+        self.searchModeChipVerticalPadding = min(max(h * 0.010, 7), 11)
+        self.deckQtyButtonSize = min(max(w * 0.11, 40), 48)
+        self.menuBottomClearance = max(84, h * 0.12)
+    }
+}
+
 private struct MenuTabView: View {
     let state: HocgUiState
+    let metrics: ResponsiveMetrics
     @Binding var themeMode: AppThemeMode
     @Binding var preferredLanguage: PreferredLanguage
     let onBulkImageDownload: () -> Void
@@ -3448,66 +3457,105 @@ private struct MenuTabView: View {
 
     var body: some View {
         NavigationStack {
-            Form {
-                if state.updateRunning || !state.updateStatus.isEmpty {
-                    Section("작업 상태") {
-                        HStack(spacing: 10) {
-                            if state.updateRunning {
-                                ProgressView()
+            ScrollView {
+                VStack(alignment: .leading, spacing: metrics.sectionSpacing) {
+                    if state.updateRunning || (state.updateStatusError && !state.updateStatus.isEmpty) {
+                        LiquidGlassMenuCard {
+                            HStack(spacing: 10) {
+                                if state.updateRunning {
+                                    ProgressView()
+                                }
+                                Text(state.updateStatus.isEmpty ? "작업 중..." : state.updateStatus)
+                                    .font(.footnote)
+                                    .foregroundColor(state.updateStatusError ? .red : .primary)
                             }
-                            Text(state.updateStatus.isEmpty ? "작업 중..." : state.updateStatus)
-                                .font(.footnote)
-                                .foregroundColor(state.updateStatusError ? .red : .primary)
                         }
                     }
-                }
 
-                Section("데이터 관리") {
-                    ModernActionButton("이미지 일괄 다운로드 (오프라인)", maxWidth: true) {
-                        onBulkImageDownload()
-                    }
-                    .disabled(state.updateRunning)
-                    .listRowBackground(Color.clear)
-
-                    ModernActionButton("DB 수동갱신", maxWidth: true, action: onManualUpdate)
+                    LiquidGlassMenuCard {
+                        Text("데이터 관리")
+                            .font(.subheadline.weight(.bold))
+                        ModernActionButton("이미지 일괄 다운로드 (오프라인)", maxWidth: true) {
+                            onBulkImageDownload()
+                        }
                         .disabled(state.updateRunning)
-                        .listRowBackground(Color.clear)
-                }
 
-                Section("테마") {
-                    Picker(selection: $themeMode) {
+                        ModernActionButton("DB 수동갱신", maxWidth: true, action: onManualUpdate)
+                            .disabled(state.updateRunning)
+                    }
+
+                    LiquidGlassMenuCard {
+                        Text("테마")
+                            .font(.subheadline.weight(.bold))
                         ForEach(AppThemeMode.allCases) { mode in
-                            Text(mode.label).tag(mode)
+                            let selected = themeMode == mode
+                            Button {
+                                themeMode = mode
+                            } label: {
+                                HStack(spacing: 10) {
+                                    Image(systemName: selected ? "largecircle.fill.circle" : "circle")
+                                        .font(.system(size: 18))
+                                        .foregroundColor(selected ? AndroidPalette.primary : .secondary)
+                                    Text(mode.label)
+                                        .font(.body)
+                                        .foregroundColor(.primary)
+                                    Spacer()
+                                }
+                                .padding(.vertical, 6)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
                         }
-                    } label: {
-                        EmptyView()
                     }
-                    .labelsHidden()
-                    .pickerStyle(.inline)
-                }
 
-                Section("선호 언어") {
-                    Picker(selection: $preferredLanguage) {
+                    LiquidGlassMenuCard {
+                        Text("선호 언어")
+                            .font(.subheadline.weight(.bold))
                         ForEach(PreferredLanguage.allCases) { language in
-                            Text(language.label).tag(language)
+                            let selected = preferredLanguage == language
+                            Button {
+                                preferredLanguage = language
+                            } label: {
+                                HStack(spacing: 10) {
+                                    Image(systemName: selected ? "largecircle.fill.circle" : "circle")
+                                        .font(.system(size: 18))
+                                        .foregroundColor(selected ? AndroidPalette.primary : .secondary)
+                                    Text(language.label)
+                                        .font(.body)
+                                        .foregroundColor(.primary)
+                                    Spacer()
+                                }
+                                .padding(.vertical, 6)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
                         }
-                    } label: {
-                        EmptyView()
                     }
-                    .labelsHidden()
-                    .pickerStyle(.inline)
-                }
 
-                Section("About") {
-                    Text("Deck conversion uses hocg-deck-convert.")
-                        .font(.footnote)
-                    Text("Licensed under MIT.")
-                        .font(.footnote)
-                        .foregroundColor(.secondary)
-                    Link("hocg-deck-convert GitHub", destination: AppConfig.External.deckConvertGitHubURL)
-                    Link("MIT License", destination: AppConfig.External.deckConvertLicenseURL)
+                    LiquidGlassMenuCard {
+                        Text("About")
+                            .font(.subheadline.weight(.bold))
+                        Text("Deck conversion uses hocg-deck-convert. Licensed under MIT.")
+                            .font(.footnote)
+                            .foregroundColor(.secondary)
+                        HStack(spacing: 16) {
+                            Link("hocg-deck-convert GitHub", destination: AppConfig.External.deckConvertGitHubURL)
+                                .font(.footnote.weight(.semibold))
+                                .foregroundColor(AndroidPalette.primary)
+                            Link("MIT License", destination: AppConfig.External.deckConvertLicenseURL)
+                                .font(.footnote.weight(.semibold))
+                                .foregroundColor(AndroidPalette.primary)
+                        }
+                        .padding(.top, 2)
+                    }
+
+                    // 저해상도 단말기(iPhone XR 등)에서도 About 링크가 하단 리퀴드 글라스 바에 가리지 않도록 해상도 기준 여백 확보
+                    Color.clear.frame(height: metrics.menuBottomClearance)
                 }
+                .padding(.horizontal, metrics.screenPadding)
+                .padding(.vertical, metrics.sectionSpacing)
             }
+            .background(Color(.systemGroupedBackground))
             .navigationTitle("메뉴 및 설정")
             .navigationBarTitleDisplayMode(.inline)
         }
@@ -3640,6 +3688,26 @@ private struct RarityOptionCell: View {
 }
 
 
+/// Android Material 3 기본 팔레트와 1:1 일치하는 동적 라이트/다크 색상 정의
+private enum AndroidPalette {
+    private static func dynamic(light: UInt32, dark: UInt32) -> Color {
+        Color(uiColor: UIColor { trait in
+            let hex = trait.userInterfaceStyle == .dark ? dark : light
+            let r = CGFloat((hex >> 16) & 0xFF) / 255.0
+            let g = CGFloat((hex >> 8) & 0xFF) / 255.0
+            let b = CGFloat(hex & 0xFF) / 255.0
+            return UIColor(red: r, green: g, blue: b, alpha: 1.0)
+        })
+    }
+
+    static let primary = dynamic(light: 0x6750A4, dark: 0xD0BCFF)
+    static let primaryContainer = dynamic(light: 0xEADDFF, dark: 0x4F378B)
+    static let onPrimaryContainer = dynamic(light: 0x21005D, dark: 0xEADDFF)
+    static let secondaryContainer = dynamic(light: 0xE8DEF8, dark: 0x4A4458)
+    static let onSecondaryContainer = dynamic(light: 0x1D192B, dark: 0xE8DEF8)
+    static let onSurfaceVariant = dynamic(light: 0x49454F, dark: 0xCAC4D0)
+}
+
 private struct ModernActionButton: View {
     let title: String
     var compact: Bool = false
@@ -3659,14 +3727,14 @@ private struct ModernActionButton: View {
                 .font((compact ? Font.caption : Font.subheadline).weight(.semibold))
                 .lineLimit(1)
                 .minimumScaleFactor(0.82)
-                .foregroundColor(.white)
+                .foregroundColor(AndroidPalette.onPrimaryContainer)
                 .padding(.horizontal, compact ? 10 : 14)
                 .padding(.vertical, compact ? 7 : 10)
                 .frame(maxWidth: maxWidth ? .infinity : nil)
-                .background(Color.blue.opacity(0.22), in: RoundedRectangle(cornerRadius: compact ? 9 : 12, style: .continuous))
+                .background(AndroidPalette.primary.opacity(0.18), in: RoundedRectangle(cornerRadius: compact ? 9 : 12, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: compact ? 9 : 12, style: .continuous)
-                        .stroke(Color.blue.opacity(0.20), lineWidth: 1)
+                        .stroke(AndroidPalette.primary.opacity(0.18), lineWidth: 1)
                 )
         }
         .buttonStyle(.plain)
@@ -3682,12 +3750,12 @@ private struct ModernIconButton: View {
         Button(action: action) {
             Image(systemName: systemName)
                 .font(.headline.weight(.semibold))
-                .foregroundColor(.white)
-                .frame(width: 34, height: 34)
-                .background(Color.blue.opacity(0.22), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .foregroundColor(AndroidPalette.onPrimaryContainer)
+                .frame(width: 36, height: 36)
+                .background(AndroidPalette.primary.opacity(0.18), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .stroke(Color.blue.opacity(0.20), lineWidth: 1)
+                        .stroke(AndroidPalette.primary.opacity(0.18), lineWidth: 1)
                 )
         }
         .buttonStyle(.plain)

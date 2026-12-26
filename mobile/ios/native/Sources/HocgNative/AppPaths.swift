@@ -32,12 +32,17 @@ enum AppConfig {
         static let officialSiteBaseURL = URL(string: "https://hololive-official-cardgame.com")!
         static let deckConvertProxyBaseURL = "https://hocg-deck-convert-api.onrender.com"
         static let deckLogBaseURL = "https://decklog.bushiroad.com"
+        static let deckLogJpViewBaseURL = "https://decklog.bushiroad.com/view"
+        static let deckLogGlobalJpViewBaseURL = "https://decklog-en.bushiroad.com/ja/view"
+        static let deckLogGlobalEnViewBaseURL = "https://decklog-en.bushiroad.com/view"
         static let deckLogViewPrefixes = [
-            "https://decklog-en.bushiroad.com/ja/view/",
-            "https://decklog-en.bushiroad.com/view/",
-            "https://decklog.bushiroad.com/view/",
+            "\(deckLogGlobalJpViewBaseURL)/",
+            "\(deckLogGlobalEnViewBaseURL)/",
+            "\(deckLogJpViewBaseURL)/",
         ]
-        static let deckLogGameTitleId = 9
+        static let deckLogGameTitleIdJp = 9
+        static let deckLogGameTitleIdGlobalJp = 108
+        static let deckLogGameTitleIdGlobalEn = 8
         static let deckLogMaxTitleLength = 25
         static let deckLogUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15"
 

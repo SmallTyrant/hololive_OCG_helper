@@ -208,7 +208,52 @@ enum DeckCodeConverter {
         )
     }
 
-    // MARK: - Bushiroad (DeckLog) 구조체
+    // MARK: - Bushiroad (DeckLog) 서버 및 구조체
+
+    /// 부시나비 DeckLog 서버 구분 (일본 / 글로벌 일본어판 / 글로벌 영문판)
+    enum BushiServer: String, CaseIterable, Identifiable {
+        case japan
+        case globalJp
+        case globalEn
+
+        var id: String { rawValue }
+
+        var label: String {
+            switch self {
+            case .japan: return "일본 (JP)"
+            case .globalJp: return "글로벌 (일본어 카드)"
+            case .globalEn: return "글로벌 (영문 카드)"
+            }
+        }
+
+        var subtitle: String {
+            switch self {
+            case .japan: return "decklog.bushiroad.com"
+            case .globalJp: return "decklog-en.bushiroad.com/ja"
+            case .globalEn: return "decklog-en.bushiroad.com"
+            }
+        }
+
+        var gameTitleId: Int {
+            switch self {
+            case .japan: return AppConfig.External.deckLogGameTitleIdJp
+            case .globalJp: return AppConfig.External.deckLogGameTitleIdGlobalJp
+            case .globalEn: return AppConfig.External.deckLogGameTitleIdGlobalEn
+            }
+        }
+
+        var viewBaseURL: String {
+            switch self {
+            case .japan: return AppConfig.External.deckLogJpViewBaseURL
+            case .globalJp: return AppConfig.External.deckLogGlobalJpViewBaseURL
+            case .globalEn: return AppConfig.External.deckLogGlobalEnViewBaseURL
+            }
+        }
+
+        var usesEnglishManageId: Bool {
+            self == .globalEn
+        }
+    }
 
     struct BushiDeckCard {
         let cardNumber: String
@@ -224,14 +269,29 @@ enum DeckCodeConverter {
         let subList: [BushiDeckCard]
     }
 
+    static func detectBushiServer(from rawInput: String) -> BushiServer? {
+        let lower = rawInput.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower.hasPrefix("\(AppConfig.External.deckLogGlobalJpViewBaseURL)/") {
+            return .globalJp
+        }
+        if lower.hasPrefix("\(AppConfig.External.deckLogGlobalEnViewBaseURL)/") {
+            return .globalEn
+        }
+        if lower.hasPrefix("\(AppConfig.External.deckLogJpViewBaseURL)/") {
+            return .japan
+        }
+        return nil
+    }
+
     // MARK: - DeckLog Fetch (import)
 
-    static func fetchBushiDeck(codeOrURL: String) async throws -> BushiDeck {
+    static func fetchBushiDeck(codeOrURL: String, server: BushiServer? = nil) async throws -> BushiDeck {
         let normalizedCode = normalizeBushiCode(codeOrURL)
         guard !normalizedCode.isEmpty,
               normalizedCode.allSatisfy({ $0.isLetter || $0.isNumber }) else {
             throw DeckCodeError.parseError("올바르지 않은 부시나비 코드입니다.")
         }
+        let detectedServer = detectBushiServer(from: codeOrURL) ?? server
 
         let apiURL = URL(string: "\(AppConfig.External.deckConvertProxyBaseURL)/view-deck")!
         var req = URLRequest(url: apiURL)
@@ -239,10 +299,14 @@ enum DeckCodeConverter {
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue(AppConfig.External.deckLogUserAgent, forHTTPHeaderField: "User-Agent")
-        let requestBody: [String: Any] = [
-            "game_title_id": AppConfig.External.deckLogGameTitleId,
+        var requestBody: [String: Any] = [
             "code": normalizedCode,
         ]
+        if let detectedServer {
+            requestBody["game_title_id"] = detectedServer.gameTitleId
+        } else {
+            requestBody["game_title_id"] = NSNull()
+        }
         req.httpBody = try JSONSerialization.data(withJSONObject: requestBody)
 
         let (data, resp) = try await URLSession.shared.data(for: req)
@@ -260,17 +324,30 @@ enum DeckCodeConverter {
     static func publishBushiDeck(
         entries: [(cardNumber: String, qty: Int, card: DeckCardCandidate)],
         title: String,
-        manageIdLookup: (Int64) -> Int?
+        server: BushiServer = .japan,
+        manageIdLookup: (Int64) -> Int?,
+        manageIdEnLookup: (String, String) -> Int? = { _, _ in nil }
     ) async throws -> String {
         var oshiList: [[String: Any]] = []
         var mainList: [[String: Any]] = []
         var cheerList: [[String: Any]] = []
+        var missingEnCards: [String] = []
 
         for (cardNumber, qty, card) in entries {
-            let illustrationMid = card.illustrations
-                .first(where: { $0.rarity.caseInsensitiveCompare(card.rarity) == .orderedSame })?
-                .manageIdJp
-            let mid = (illustrationMid ?? manageIdLookup(card.printId)).map { "\($0)" } ?? ""
+            let midInt: Int?
+            if server.usesEnglishManageId {
+                let enId = manageIdEnLookup(cardNumber, card.rarity)
+                if enId == nil {
+                    missingEnCards.append(cardNumber)
+                }
+                midInt = enId
+            } else {
+                let illustrationMid = card.illustrations
+                    .first(where: { $0.rarity.caseInsensitiveCompare(card.rarity) == .orderedSame })?
+                    .manageIdJp
+                midInt = illustrationMid ?? manageIdLookup(card.printId)
+            }
+            let mid = midInt.map { "\($0)" } ?? ""
             let item: [String: Any] = ["card_number": cardNumber, "num": qty, "manage_id": mid]
             if isOshiCard(card) {
                 oshiList.append(item)
@@ -281,9 +358,14 @@ enum DeckCodeConverter {
             }
         }
 
+        if server.usesEnglishManageId && !missingEnCards.isEmpty {
+            let unique = Array(NSOrderedSet(array: missingEnCards)).compactMap { $0 as? String }.prefix(3).joined(separator: ", ")
+            throw DeckCodeError.publishFailed("글로벌 영문판 미출시 카드가 포함되어 있습니다 (\(unique)). '글로벌 (일본어 카드)' 서버를 선택해 주세요.")
+        }
+
         let clampedTitle = String(title.prefix(AppConfig.External.deckLogMaxTitleLength))
         let body: [String: Any] = [
-            "game_title_id": AppConfig.External.deckLogGameTitleId,
+            "game_title_id": server.gameTitleId,
             "deck_id": "",
             "title": clampedTitle.isEmpty ? "덱" : clampedTitle,
             "p_list": oshiList,
@@ -311,7 +393,7 @@ enum DeckCodeConverter {
             throw DeckCodeError.publishFailed(raw.prefix(120).description)
         }
 
-        return "\(AppConfig.External.deckLogBaseURL)/view/\(deckId)"
+        return "\(server.viewBaseURL)/\(deckId)"
     }
 
     // MARK: - Private helpers

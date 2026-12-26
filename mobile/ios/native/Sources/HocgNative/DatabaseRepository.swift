@@ -743,6 +743,50 @@ final class DatabaseRepository {
         }
     }
 
+    /// card_illustrations 테이블에서 글로벌 영문판 manage_id_en 조회
+    func getManageIdEn(cardNumber: String, rarity: String = "") -> Int? {
+        let cn = cardNumber.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cn.isEmpty else { return nil }
+        let targetRarity = rarity.trimmingCharacters(in: .whitespacesAndNewlines)
+        do {
+            return try withSQLite(path: paths.dbURL.path, readOnly: true) { db in
+                let cols = try tableColumns(db: db, table: "card_illustrations", fingerprint: nil)
+                guard cols.contains("manage_id_en") else { return nil }
+                if !targetRarity.isEmpty {
+                    let stmt = try sqlitePrepare(
+                        db: db,
+                        sql: """
+                        SELECT manage_id_en FROM card_illustrations
+                        WHERE UPPER(card_number)=UPPER(?) AND UPPER(rarity)=UPPER(?) AND manage_id_en IS NOT NULL
+                        LIMIT 1
+                        """
+                    )
+                    defer { sqlite3_finalize(stmt) }
+                    try sqliteBind([.text(cn), .text(targetRarity)], to: stmt)
+                    if sqlite3_step(stmt) == SQLITE_ROW, sqlite3_column_type(stmt, 0) != SQLITE_NULL {
+                        return Int(sqliteColumnInt64(stmt, index: 0))
+                    }
+                }
+                let fallbackStmt = try sqlitePrepare(
+                    db: db,
+                    sql: """
+                    SELECT manage_id_en FROM card_illustrations
+                    WHERE UPPER(card_number)=UPPER(?) AND manage_id_en IS NOT NULL
+                    ORDER BY is_default DESC, illustration_id ASC
+                    LIMIT 1
+                    """
+                )
+                defer { sqlite3_finalize(fallbackStmt) }
+                try sqliteBind([.text(cn)], to: fallbackStmt)
+                guard sqlite3_step(fallbackStmt) == SQLITE_ROW else { return nil }
+                if sqlite3_column_type(fallbackStmt, 0) == SQLITE_NULL { return nil }
+                return Int(sqliteColumnInt64(fallbackStmt, index: 0))
+            }
+        } catch {
+            return nil
+        }
+    }
+
     func loadMultiWordTags() -> [String] {
         do {
             return try withSQLite(path: paths.dbURL.path, readOnly: true) { db in

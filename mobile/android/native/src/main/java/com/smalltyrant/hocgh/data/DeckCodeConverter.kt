@@ -191,6 +191,37 @@ object DeckCodeConverter {
 
     // ─── Bushiroad (DeckLog) ───
 
+    /** 부시나비 DeckLog 서버 구분 (일본 / 글로벌 일본어판 / 글로벌 영문판) */
+    enum class BushiServer(
+        val label: String,
+        val subtitle: String,
+        val gameTitleId: Int,
+        val viewBaseUrl: String,
+        val usesEnglishManageId: Boolean,
+    ) {
+        JAPAN(
+            label = "일본 (JP)",
+            subtitle = "decklog.bushiroad.com",
+            gameTitleId = AppConfig.External.DECK_LOG_GAME_TITLE_ID_JP,
+            viewBaseUrl = AppConfig.External.DECK_LOG_JP_VIEW_BASE_URL,
+            usesEnglishManageId = false,
+        ),
+        GLOBAL_JP(
+            label = "글로벌 (일본어 카드)",
+            subtitle = "decklog-en.bushiroad.com/ja",
+            gameTitleId = AppConfig.External.DECK_LOG_GAME_TITLE_ID_GLOBAL_JP,
+            viewBaseUrl = AppConfig.External.DECK_LOG_GLOBAL_JP_VIEW_BASE_URL,
+            usesEnglishManageId = false,
+        ),
+        GLOBAL_EN(
+            label = "글로벌 (영문 카드)",
+            subtitle = "decklog-en.bushiroad.com",
+            gameTitleId = AppConfig.External.DECK_LOG_GAME_TITLE_ID_GLOBAL_EN,
+            viewBaseUrl = AppConfig.External.DECK_LOG_GLOBAL_EN_VIEW_BASE_URL,
+            usesEnglishManageId = true,
+        ),
+    }
+
     data class BushiCard(val cardNumber: String, val num: Int, val manageId: String)
     data class BushiDeck(
         val deckId: String,
@@ -200,12 +231,26 @@ object DeckCodeConverter {
         val subList: List<BushiCard>,
     )
 
+    fun detectBushiServerFromInput(rawInput: String): BushiServer? {
+        val lower = rawInput.trim().lowercase()
+        return when {
+            lower.startsWith("${AppConfig.External.DECK_LOG_GLOBAL_JP_VIEW_BASE_URL}/") -> BushiServer.GLOBAL_JP
+            lower.startsWith("${AppConfig.External.DECK_LOG_GLOBAL_EN_VIEW_BASE_URL}/") -> BushiServer.GLOBAL_EN
+            lower.startsWith("${AppConfig.External.DECK_LOG_JP_VIEW_BASE_URL}/") -> BushiServer.JAPAN
+            else -> null
+        }
+    }
+
     /** DeckLog 코드 또는 URL → BushiDeck  (IO 디스패처에서 실행) */
-    suspend fun fetchBushiDeck(codeOrURL: String): BushiDeck = withContext(Dispatchers.IO) {
+    suspend fun fetchBushiDeck(
+        codeOrURL: String,
+        server: BushiServer? = null,
+    ): BushiDeck = withContext(Dispatchers.IO) {
         val normalizedCode = normalizeBushiCode(codeOrURL)
         require(normalizedCode.isNotEmpty() && normalizedCode.all { it.isLetterOrDigit() }) {
             "올바르지 않은 부시나비 코드입니다."
         }
+        val detectedServer = detectBushiServerFromInput(codeOrURL) ?: server
 
         val apiUrl = URL("${AppConfig.External.DECK_CONVERT_PROXY_BASE_URL}/view-deck")
         val conn = apiUrl.openConnection() as HttpURLConnection
@@ -218,7 +263,11 @@ object DeckCodeConverter {
 
         try {
             val body = JSONObject().apply {
-                put("game_title_id", AppConfig.External.DECK_LOG_GAME_TITLE_ID)
+                if (detectedServer != null) {
+                    put("game_title_id", detectedServer.gameTitleId)
+                } else {
+                    put("game_title_id", JSONObject.NULL)
+                }
                 put("code", normalizedCode)
             }.toString()
             OutputStreamWriter(conn.outputStream).use { it.write(body) }
@@ -240,18 +289,30 @@ object DeckCodeConverter {
     suspend fun publishBushiDeck(
         entries: List<Triple<String, Int, DeckCardCandidate>>,
         title: String,
+        server: BushiServer = BushiServer.JAPAN,
         manageIdLookup: (Long) -> Int?,
+        manageIdEnLookup: (String, String) -> Int? = { _, _ -> null },
     ): String = withContext(Dispatchers.IO) {
 
         val pList   = JSONArray()
         val mainList = JSONArray()
         val subList = JSONArray()
+        val missingEnCards = mutableListOf<String>()
 
         for ((cn, qty, card) in entries) {
-            val illustrationMid = card.illustrations
-                .firstOrNull { it.rarity.equals(card.rarity, ignoreCase = true) }
-                ?.manageIdJp
-            val mid = (illustrationMid ?: manageIdLookup(card.printId))?.toString() ?: ""
+            val midInt = if (server.usesEnglishManageId) {
+                val enId = manageIdEnLookup(cn, card.rarity)
+                if (enId == null) {
+                    missingEnCards += cn
+                }
+                enId
+            } else {
+                val illustrationMid = card.illustrations
+                    .firstOrNull { it.rarity.equals(card.rarity, ignoreCase = true) }
+                    ?.manageIdJp
+                illustrationMid ?: manageIdLookup(card.printId)
+            }
+            val mid = midInt?.toString() ?: ""
             val item = JSONObject().apply {
                 put("card_number", cn)
                 put("num", qty)
@@ -264,9 +325,14 @@ object DeckCodeConverter {
             }
         }
 
+        if (server.usesEnglishManageId && missingEnCards.isNotEmpty()) {
+            val sample = missingEnCards.distinct().take(3).joinToString(", ")
+            error("글로벌 영문판 미출시 카드가 포함되어 있습니다 ($sample). '글로벌 (일본어 카드)' 서버를 선택해 주세요.")
+        }
+
         val safeTitle = title.take(AppConfig.External.DECK_LOG_MAX_TITLE_LENGTH).ifBlank { "덱" }
         val body = JSONObject().apply {
-            put("game_title_id", AppConfig.External.DECK_LOG_GAME_TITLE_ID)
+            put("game_title_id", server.gameTitleId)
             put("deck_id", "")
             put("title", safeTitle)
             put("p_list", pList)
@@ -300,7 +366,7 @@ object DeckCodeConverter {
         val deckId = json.optString("deck_id", "").takeIf { it.isNotEmpty() }
             ?: error("부시나비 업로드 실패: ${respText.take(200)}")
 
-        "${AppConfig.External.DECK_LOG_BASE_URL}/view/$deckId"
+        "${server.viewBaseUrl}/$deckId"
     }
 
     // ─── private helpers ───

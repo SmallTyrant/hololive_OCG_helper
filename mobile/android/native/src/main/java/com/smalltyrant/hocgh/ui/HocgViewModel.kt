@@ -321,7 +321,7 @@ class HocgViewModel(application: Application) : AndroidViewModel(application) {
                     appUpdateDownloading = false,
                     appUpdateProgressPercent = 100,
                     appUpdateProgressText = "",
-                    updateStatus = "최신 APK 다운로드 완료 (v${dialog.remoteVersionName})",
+                    updateStatus = "",
                     updateStatusError = false,
                 )
                 triggerApkInstallOrRequestPermission(apkFile)
@@ -388,7 +388,7 @@ class HocgViewModel(application: Application) : AndroidViewModel(application) {
                     updateRepository.downloadLatestDb(paths.dbFile)
                 }
                 state = state.copy(
-                    updateStatus = "DB 갱신 완료",
+                    updateStatus = "",
                     updateStatusError = false,
                     persistentMessage = null,
                 )

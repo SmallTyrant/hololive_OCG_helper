@@ -47,12 +47,17 @@ object AppConfig {
         const val OFFICIAL_SITE_BASE_URL = "https://hololive-official-cardgame.com"
         const val DECK_CONVERT_PROXY_BASE_URL = "https://hocg-deck-convert-api.onrender.com"
         const val DECK_LOG_BASE_URL = "https://decklog.bushiroad.com"
+        const val DECK_LOG_JP_VIEW_BASE_URL = "https://decklog.bushiroad.com/view"
+        const val DECK_LOG_GLOBAL_JP_VIEW_BASE_URL = "https://decklog-en.bushiroad.com/ja/view"
+        const val DECK_LOG_GLOBAL_EN_VIEW_BASE_URL = "https://decklog-en.bushiroad.com/view"
         val DECK_LOG_VIEW_PREFIXES = listOf(
-            "https://decklog-en.bushiroad.com/ja/view/",
-            "https://decklog-en.bushiroad.com/view/",
-            "https://decklog.bushiroad.com/view/",
+            "$DECK_LOG_GLOBAL_JP_VIEW_BASE_URL/",
+            "$DECK_LOG_GLOBAL_EN_VIEW_BASE_URL/",
+            "$DECK_LOG_JP_VIEW_BASE_URL/",
         )
-        const val DECK_LOG_GAME_TITLE_ID = 9
+        const val DECK_LOG_GAME_TITLE_ID_JP = 9
+        const val DECK_LOG_GAME_TITLE_ID_GLOBAL_JP = 108
+        const val DECK_LOG_GAME_TITLE_ID_GLOBAL_EN = 8
         const val DECK_LOG_MAX_TITLE_LENGTH = 25
         const val DECK_LOG_USER_AGENT = "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36"
 

@@ -764,7 +764,7 @@ class DbRepository(private val paths: AppPaths) {
         }.sortedWith(compareBy({ rarityOrderIndex[it.rarity.trim().uppercase()] ?: Int.MAX_VALUE }, { it.rarity.trim().uppercase() }))
     }
 
-    /** prints 테이블의 manage_id_jp 컬럼 값 반환 (부시나비 내보내기용) */
+    /** prints 테이블의 manage_id_jp 컬럼 값 반환 (부시나비 일본/글로벌 일판 내보내기용) */
     fun getManageIdJp(printId: Long): Int? {
         return try {
             withReadOnlyDb { db ->
@@ -773,6 +773,48 @@ class DbRepository(private val paths: AppPaths) {
                 db.rawQuery(
                     "SELECT manage_id_jp FROM prints WHERE print_id=?",
                     arrayOf(printId.toString()),
+                ).useCursor { cursor ->
+                    if (!cursor.moveToFirst()) return@useCursor null
+                    if (cursor.isNull(0)) return@useCursor null
+                    cursor.getInt(0)
+                }
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /** card_illustrations 테이블의 manage_id_en 컬럼 값 반환 (부시나비 글로벌 영문판 내보내기용) */
+    fun getManageIdEn(cardNumber: String, rarity: String = ""): Int? {
+        val cn = cardNumber.trim()
+        if (cn.isEmpty()) return null
+        val targetRarity = rarity.trim()
+        return try {
+            withReadOnlyDb { db ->
+                val cols = tableColumns(db, "card_illustrations", dbFingerprint())
+                if (!cols.contains("manage_id_en")) return@withReadOnlyDb null
+                if (targetRarity.isNotEmpty()) {
+                    db.rawQuery(
+                        """
+                        SELECT manage_id_en FROM card_illustrations
+                        WHERE UPPER(card_number)=UPPER(?) AND UPPER(rarity)=UPPER(?) AND manage_id_en IS NOT NULL
+                        LIMIT 1
+                        """.trimIndent(),
+                        arrayOf(cn, targetRarity),
+                    ).useCursor { cursor ->
+                        if (cursor.moveToFirst() && !cursor.isNull(0)) {
+                            return@withReadOnlyDb cursor.getInt(0)
+                        }
+                    }
+                }
+                db.rawQuery(
+                    """
+                    SELECT manage_id_en FROM card_illustrations
+                    WHERE UPPER(card_number)=UPPER(?) AND manage_id_en IS NOT NULL
+                    ORDER BY is_default DESC, illustration_id ASC
+                    LIMIT 1
+                    """.trimIndent(),
+                    arrayOf(cn),
                 ).useCursor { cursor ->
                     if (!cursor.moveToFirst()) return@useCursor null
                     if (cursor.isNull(0)) return@useCursor null
