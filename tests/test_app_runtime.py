@@ -90,6 +90,17 @@ class AppRuntimeTests(unittest.TestCase):
             with self.subTest(width=width, platform=platform), self.app_page(width, platform) as page:
                 self.assert_screen(page)
 
+    def test_mobile_layout_has_liquid_glass_bottom_tabs_and_ocr_button(self):
+        with self.app_page(390, "ios") as page:
+            self.assert_screen(page)
+            texts = {str(getattr(control, "value", "")) for control in walk(page.controls)}
+            for tab_label in ("카드 검색", "덱 빌딩", "메뉴"):
+                self.assertIn(tab_label, texts)
+            search_fields = [c for c in walk(page.controls) if isinstance(c, ui.ft.TextField) and "카드번호" in str(c.label)]
+            self.assertTrue(search_fields)
+            self.assertIsNotNone(search_fields[0].suffix)
+            self.assertEqual(getattr(search_fields[0].suffix, "tooltip", ""), "카드 OCR 스캔")
+
     def test_incomplete_database_shows_recovery_message_instead_of_blank_screen(self):
         with self.app_page(1280, "windows", incomplete_db=True) as page:
             self.assert_screen(page)

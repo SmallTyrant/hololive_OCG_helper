@@ -1,0 +1,189 @@
+name: iOS 빌드 및 TestFlight 업로드
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'mobile/ios/native-app/**'
+      - 'mobile/ios/native/**'
+      - '.github/workflows/build-ios.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-testflight-release
+  cancel-in-progress: false
+
+jobs:
+  build-and-upload:
+    name: iOS IPA 빌드 및 TestFlight 업로드
+    runs-on: macos-latest
+    timeout-minutes: 35
+
+    steps:
+      - name: 코드 체크아웃
+        uses: actions/checkout@v7
+
+      - name: Secrets 확인
+        env:
+          IOS_TEAM_ID: ${{ secrets.IOS_TEAM_ID }}
+          APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          APP_STORE_CONNECT_API_KEY: ${{ secrets.APP_STORE_CONNECT_API_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$IOS_TEAM_ID" ] || [ -z "$APP_STORE_CONNECT_KEY_ID" ] || [ -z "$APP_STORE_CONNECT_ISSUER_ID" ] || [ -z "$APP_STORE_CONNECT_API_KEY" ]; then
+            echo "❌ iOS TestFlight 업로드용 Secrets가 누락되었습니다."
+            echo "IOS_TEAM_ID / APP_STORE_CONNECT_KEY_ID / APP_STORE_CONNECT_ISSUER_ID / APP_STORE_CONNECT_API_KEY를 확인하세요."
+            exit 1
+          fi
+
+      - name: 최신 Xcode 선택 및 SDK 확인
+        run: |
+          set -euo pipefail
+          echo "설치된 Xcode 목록:"
+          ls -d /Applications/Xcode*.app || true
+          LATEST_XCODE="$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -n "$LATEST_XCODE" ]; then
+            sudo xcode-select -s "$LATEST_XCODE/Contents/Developer"
+          fi
+          xcodebuild -version
+          xcodebuild -showsdks | grep -E "iphoneos" || true
+
+      - name: 버전 및 빌드 번호 로드
+        id: version
+        run: |
+          set -euo pipefail
+          MARKETING_VERSION="$(awk -F': ' '/MARKETING_VERSION:/{print $2; exit}' mobile/ios/native-app/project.yml | tr -d '[:space:]')"
+          BUILD_NUMBER="$(awk -F': ' '/CURRENT_PROJECT_VERSION:/{print $2; exit}' mobile/ios/native-app/project.yml | tr -d '[:space:]')"
+          if [ -z "$MARKETING_VERSION" ] || [ -z "$BUILD_NUMBER" ]; then
+            echo "❌ project.yml에서 MARKETING_VERSION / CURRENT_PROJECT_VERSION을 읽지 못했습니다."
+            exit 1
+          fi
+          echo "marketing_version=$MARKETING_VERSION" >> "$GITHUB_OUTPUT"
+          echo "build_number=$BUILD_NUMBER" >> "$GITHUB_OUTPUT"
+          echo "✅ iOS v${MARKETING_VERSION} (build ${BUILD_NUMBER})"
+
+      - name: App Store Connect API 키 설정
+        env:
+          APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          APP_STORE_CONNECT_API_KEY: ${{ secrets.APP_STORE_CONNECT_API_KEY }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/private_keys"
+          KEY_PATH="$HOME/private_keys/AuthKey_${APP_STORE_CONNECT_KEY_ID}.p8"
+          printf '%s\n' "$APP_STORE_CONNECT_API_KEY" > "$KEY_PATH"
+          chmod 600 "$KEY_PATH"
+          echo "asc_key_path=$KEY_PATH" >> "$GITHUB_ENV"
+
+      - name: Archive 빌드
+        working-directory: mobile/ios/native-app
+        env:
+          DEVELOPMENT_TEAM: ${{ secrets.IOS_TEAM_ID }}
+          APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          MARKETING_VERSION: ${{ steps.version.outputs.marketing_version }}
+          BUILD_NUMBER: ${{ steps.version.outputs.build_number }}
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project HocgNative.xcodeproj \
+            -scheme HocgNative \
+            -configuration Release \
+            -archivePath build/HocgNative.xcarchive \
+            -destination "generic/platform=iOS" \
+            DEVELOPMENT_TEAM="$DEVELOPMENT_TEAM" \
+            CODE_SIGN_STYLE=Automatic \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            MARKETING_VERSION="$MARKETING_VERSION" \
+            CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$asc_key_path" \
+            -authenticationKeyID "$APP_STORE_CONNECT_KEY_ID" \
+            -authenticationKeyIssuerID "$APP_STORE_CONNECT_ISSUER_ID" \
+            archive
+
+      - name: ExportOptions.plist 생성 및 IPA Export
+        working-directory: mobile/ios/native-app
+        env:
+          DEVELOPMENT_TEAM: ${{ secrets.IOS_TEAM_ID }}
+          APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          cat > build/ExportOptions.plist <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+              <key>destination</key>
+              <string>export</string>
+              <key>method</key>
+              <string>app-store-connect</string>
+              <key>teamID</key>
+              <string>${DEVELOPMENT_TEAM}</string>
+              <key>signingStyle</key>
+              <string>automatic</string>
+              <key>manageAppVersionAndBuildNumber</key>
+              <false/>
+              <key>stripSwiftSymbols</key>
+              <true/>
+              <key>uploadSymbols</key>
+              <true/>
+          </dict>
+          </plist>
+          EOF
+
+          xcodebuild -exportArchive \
+            -archivePath build/HocgNative.xcarchive \
+            -exportOptionsPlist build/ExportOptions.plist \
+            -exportPath build/ipa \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$asc_key_path" \
+            -authenticationKeyID "$APP_STORE_CONNECT_KEY_ID" \
+            -authenticationKeyIssuerID "$APP_STORE_CONNECT_ISSUER_ID"
+
+      - name: IPA SQLite 번들링 금지 검증
+        working-directory: mobile/ios/native-app
+        run: |
+          set -euo pipefail
+          IPA_PATH="$(find build/ipa -maxdepth 1 -name '*.ipa' -print -quit)"
+          if [ -z "$IPA_PATH" ] || [ ! -s "$IPA_PATH" ]; then
+            echo "❌ Export된 IPA 파일을 찾을 수 없습니다."
+            exit 1
+          fi
+          if unzip -Z1 "$IPA_PATH" | grep -iE '\.sqlite([0-9]*|\.db)?$'; then
+            echo "❌ 모바일 IPA에 SQLite DB 파일이 포함되어 있습니다."
+            exit 1
+          fi
+          echo "✅ IPA 내 SQLite DB 번들링 없음 확인 완료: $IPA_PATH"
+          echo "ipa_path=$IPA_PATH" >> "$GITHUB_ENV"
+
+      - name: TestFlight 업로드
+        working-directory: mobile/ios/native-app
+        env:
+          APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          xcrun altool --upload-app \
+            --type ios \
+            --file "$ipa_path" \
+            --apiKey "$APP_STORE_CONNECT_KEY_ID" \
+            --apiIssuer "$APP_STORE_CONNECT_ISSUER_ID"
+
+          {
+            echo "## iOS TestFlight 업로드 완료"
+            echo ""
+            echo "- version: ${{ steps.version.outputs.marketing_version }} (build ${{ steps.version.outputs.build_number }})"
+            echo "- IPA: $(basename "$ipa_path")"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 임시 인증 키 정리
+        if: always()
+        run: |
+          rm -rf "$HOME/private_keys"

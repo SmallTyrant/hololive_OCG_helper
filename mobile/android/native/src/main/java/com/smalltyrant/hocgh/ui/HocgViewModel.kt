@@ -10,6 +10,7 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.smalltyrant.hocgh.data.AppPaths
+import com.smalltyrant.hocgh.data.CardOcrMatcher
 import com.smalltyrant.hocgh.data.DbRepository
 import com.smalltyrant.hocgh.data.formatIsoDateOrNull
 import com.smalltyrant.hocgh.data.ImageRepository
@@ -19,6 +20,7 @@ import com.smalltyrant.hocgh.model.AppUpdateDialogState
 import com.smalltyrant.hocgh.model.DeckCardCandidate
 import com.smalltyrant.hocgh.model.HocgUiState
 import com.smalltyrant.hocgh.model.ImageState
+import com.smalltyrant.hocgh.model.PrintRow
 import com.smalltyrant.hocgh.model.SearchMode
 import com.smalltyrant.hocgh.model.UpdateDialogState
 import kotlinx.coroutines.Dispatchers
@@ -103,6 +105,33 @@ class HocgViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         showDetail(printId)
+    }
+
+    suspend fun resolveOcrText(rawText: String, allowNameFallback: Boolean): PrintRow? {
+        return withContext(Dispatchers.IO) {
+            if (dbRepository.needsDbUpdate()) return@withContext null
+            CardOcrMatcher.resolveCard(
+                rawText = rawText,
+                allowNameFallback = allowNameFallback,
+                exactLookup = { q -> dbRepository.queryExact(q, limit = 10) },
+                suggestLookup = { q -> dbRepository.querySuggest(q, limit = 10) },
+            )
+        }
+    }
+
+    fun onOcrCardMatched(row: PrintRow) {
+        searchJob?.cancel()
+        prefetchJob?.cancel()
+        state = state.copy(
+            searchQuery = row.cardNumber,
+            searchMode = SearchMode.EXACT,
+            results = listOf(row),
+            persistentMessage = null,
+            imageCollapsed = false,
+        )
+        showDetail(row.printId)
+        val label = row.nameKo.ifBlank { row.nameJa }.ifBlank { row.cardNumber }
+        pushToast("카드 인식: ${row.cardNumber} ($label)")
     }
 
     fun onToggleImagePanel() {

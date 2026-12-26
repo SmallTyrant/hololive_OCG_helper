@@ -223,8 +223,32 @@ private enum DetailTextLanguage {
 }
 
 struct ContentView: View {
+    private enum AppBottomTab: String, CaseIterable, Identifiable {
+        case search
+        case deck
+        case menu
+
+        var id: String { rawValue }
+        var label: String {
+            switch self {
+            case .search: return "카드 검색"
+            case .deck: return "덱 빌딩"
+            case .menu: return "메뉴"
+            }
+        }
+        var systemImage: String {
+            switch self {
+            case .search: return "magnifyingglass"
+            case .deck: return "square.stack.3d.up.fill"
+            case .menu: return "slider.horizontal.3"
+            }
+        }
+    }
+
     @StateObject private var viewModel = HocgViewModel()
-    @State private var showingMenu = false
+    @State private var activeTab: AppBottomTab = .search
+    @State private var showingOcrScanner = false
+    @Namespace private var glassDockNamespace
     @State private var imageExpanded = false
     @State private var searchDropdownOpen = false
     @State private var recentCards: [PrintRow] = []
@@ -411,10 +435,18 @@ struct ContentView: View {
     }
 
     private func openDeckBuilder() {
+        activeTab = .deck
         deckListReturnToEditor = false
         showingDeckList = false
         showingDeckEditor = true
-        Task { deckCandidates = await viewModel.searchDeckCards(deckSearchQuery) }
+        let targetQuery = deckSearchQuery
+        deckSearchTask?.cancel()
+        deckSearchTask = Task {
+            let rows = await viewModel.searchDeckCards(targetQuery)
+            if !Task.isCancelled && deckSearchQuery == targetQuery {
+                deckCandidates = rows
+            }
+        }
     }
 
     private func deckQuantity(for card: DeckCardCandidate) -> Int {
@@ -1450,12 +1482,32 @@ struct ContentView: View {
     var body: some View {
         GeometryReader { geo in
             ZStack(alignment: .top) {
-                if showingDeckList {
-                    deckListLayout
-                } else if showingDeckEditor {
-                    deckEditorLayout
-                } else {
-                    mobileLayout(screenHeight: geo.size.height)
+                Group {
+                    if activeTab == .menu {
+                        MenuTabView(
+                            state: viewModel.state,
+                            themeMode: selectedThemeModeBinding,
+                            preferredLanguage: selectedPreferredLanguageBinding,
+                            onBulkImageDownload: {
+                                viewModel.onBulkImageDownload()
+                            },
+                            onManualUpdate: {
+                                viewModel.onManualUpdate()
+                            }
+                        )
+                    } else if activeTab == .deck && showingDeckList {
+                        deckListLayout
+                    } else if activeTab == .deck {
+                        deckEditorLayout
+                    } else {
+                        mobileLayout(screenHeight: geo.size.height)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    if !imageExpanded {
+                        liquidGlassBottomBar
+                    }
                 }
 
                 if imageExpanded {
@@ -1479,26 +1531,22 @@ struct ContentView: View {
                 },
                 including: .all
             )
-            .sheet(isPresented: Binding(
-                get: { showingMenu },
-                set: { showingMenu = $0 }
-            )) {
-                MenuSheet(
-                    state: viewModel.state,
-                    themeMode: selectedThemeModeBinding,
-                    preferredLanguage: selectedPreferredLanguageBinding,
-                    onOpenDeckBuilder: {
+            .fullScreenCover(isPresented: $showingOcrScanner) {
+                CardOcrScannerSheet(
+                    onResolveOcrText: { rawText, allowNameFallback in
+                        await viewModel.resolveOcrText(rawText, allowNameFallback: allowNameFallback)
+                    },
+                    onCardRecognized: { matched in
+                        showingOcrScanner = false
+                        activeTab = .search
+                        showingDeckList = false
+                        showingDeckEditor = false
+                        searchDropdownOpen = false
                         dismissKeyboard()
-                        showingMenu = false
-                        openDeckBuilder()
+                        viewModel.onOcrCardMatched(matched)
                     },
-                    onBulkImageDownload: {
-                        showingMenu = false
-                        viewModel.onBulkImageDownload()
-                    },
-                    onManualUpdate: {
-                        showingMenu = false
-                        viewModel.onManualUpdate()
+                    onDismiss: {
+                        showingOcrScanner = false
                     }
                 )
             }
@@ -1783,56 +1831,55 @@ struct ContentView: View {
         let heroName = selectedRow.map(displayName(for:)) ?? viewModel.state.selectedCardNumber
 
         return VStack(spacing: 0) {
-            // 항시 상단 고정 검색 헤더
+            // 항시 상단 고정 검색 헤더 (우측 끝 카드 OCR 스캔 버튼 통합)
             VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 8) {
-                    HStack(spacing: 6) {
-                        Image(systemName: "magnifyingglass")
-                            .foregroundColor(.secondary)
-                        TextField(
-                            "카드번호 / 이름 / 태그 검색",
-                            text: Binding(
-                                get: { viewModel.state.searchQuery },
-                                set: { next in
-                                    viewModel.onSearchQueryChanged(next)
-                                    searchDropdownOpen = !next.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                }
-                            )
-                        )
-                        .textFieldStyle(.plain)
-                        .disabled(viewModel.state.updateRunning)
-
-                        if !viewModel.state.searchQuery.isEmpty {
-                            Button {
-                                searchDropdownOpen = false
-                                viewModel.onSearchQueryChanged("")
-                            } label: {
-                                Image(systemName: "xmark.circle.fill")
-                                    .foregroundColor(.secondary)
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .foregroundColor(.secondary)
+                    TextField(
+                        "카드번호 / 이름 / 태그 검색",
+                        text: Binding(
+                            get: { viewModel.state.searchQuery },
+                            set: { next in
+                                viewModel.onSearchQueryChanged(next)
+                                searchDropdownOpen = !next.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                             }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).stroke(Color(.separator), lineWidth: 1))
-
-                    ModernActionButton("덱 빌딩", compact: true) {
-                        dismissKeyboard()
-                        openDeckBuilder()
-                    }
+                        )
+                    )
+                    .textFieldStyle(.plain)
                     .disabled(viewModel.state.updateRunning)
+
+                    if !viewModel.state.searchQuery.isEmpty {
+                        Button {
+                            searchDropdownOpen = false
+                            viewModel.onSearchQueryChanged("")
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundColor(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    Divider()
+                        .frame(height: 18)
+                        .padding(.horizontal, 2)
 
                     Button {
                         dismissKeyboard()
-                        showingMenu = true
+                        showingOcrScanner = true
                     } label: {
-                        Image(systemName: "line.3.horizontal")
-                            .font(.title3)
+                        Image(systemName: "camera.viewfinder")
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundColor(.accentColor)
+                            .frame(width: 30, height: 28)
                     }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("카드 OCR 스캔")
                     .disabled(viewModel.state.updateRunning)
                 }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .modifier(LiquidGlassCapsuleModifier(tint: nil, interactive: false))
 
                 // 검색 모드 + 목록 드롭다운 토글
                 HStack(spacing: 6) {
@@ -2877,6 +2924,8 @@ struct ContentView: View {
                             showingDeckEditor = true
                         } else {
                             showingDeckList = false
+                            showingDeckEditor = false
+                            activeTab = .search
                         }
                     }
                     ModernActionButton("가져오기", compact: true) {
@@ -2962,6 +3011,7 @@ struct ContentView: View {
                 ModernActionButton("취소", compact: true) {
                     deckListReturnToEditor = false
                     showingDeckEditor = false
+                    activeTab = .search
                 }
                 TextField("덱 이름", text: $deckTitle)
                     .padding(.horizontal, 12)
@@ -3217,26 +3267,174 @@ struct ContentView: View {
     private func restoreMultiWordTags(_ text: String) -> String {
         text.replacingOccurrences(of: Self.mwPlaceholder, with: " ")
     }
+
+    // MARK: - iOS 26/27 리퀴드 글라스 하단 통합 바
+
+    private var liquidGlassBottomBar: some View {
+        HStack(spacing: 6) {
+            ForEach(AppBottomTab.allCases) { tab in
+                let selected = activeTab == tab
+                Button {
+                    dismissKeyboard()
+                    withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
+                        switch tab {
+                        case .search:
+                            activeTab = .search
+                            showingDeckList = false
+                            showingDeckEditor = false
+                        case .deck:
+                            if activeTab != .deck {
+                                openDeckBuilder()
+                            } else if showingDeckList {
+                                deckListReturnToEditor = false
+                                showingDeckList = false
+                                showingDeckEditor = true
+                            }
+                        case .menu:
+                            activeTab = .menu
+                            showingDeckList = false
+                            showingDeckEditor = false
+                        }
+                    }
+                } label: {
+                    VStack(spacing: 3) {
+                        Image(systemName: tab.systemImage)
+                            .font(.system(size: 17, weight: selected ? .semibold : .regular))
+                        Text(tab.label)
+                            .font(.caption2.weight(selected ? .bold : .medium))
+                            .lineLimit(1)
+                    }
+                    .foregroundColor(selected ? .accentColor : .secondary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+                    .background {
+                        if selected {
+                            Capsule()
+                                .fill(Color.accentColor.opacity(0.18))
+                                .overlay(
+                                    Capsule().stroke(Color.accentColor.opacity(0.42), lineWidth: 1)
+                                )
+                                .matchedGeometryEffect(id: "liquidGlassActiveTab", in: glassDockNamespace)
+                        }
+                    }
+                }
+                .buttonStyle(.plain)
+                .disabled(viewModel.state.updateRunning)
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .modifier(LiquidGlassDockContainerModifier())
+        .padding(.horizontal, 16)
+        .padding(.bottom, 6)
+        .padding(.top, 4)
+    }
 }
 
-private struct MenuSheet: View {
+private struct LiquidGlassDockContainerModifier: ViewModifier {
+    func body(content: Content) -> some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            GlassEffectContainer(spacing: 10) {
+                content
+                    .glassEffect(.regular.interactive(), in: .capsule)
+            }
+        } else {
+            content.modifier(LiquidGlassCapsuleModifier(tint: nil, interactive: true))
+        }
+        #else
+        content.modifier(LiquidGlassCapsuleModifier(tint: nil, interactive: true))
+        #endif
+    }
+}
+
+private struct LiquidGlassCapsuleModifier: ViewModifier {
+    var tint: Color? = nil
+    var interactive: Bool = false
+
+    func body(content: Content) -> some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            if let tint {
+                content.glassEffect(
+                    interactive ? .regular.tint(tint).interactive() : .regular.tint(tint),
+                    in: .capsule
+                )
+            } else {
+                content.glassEffect(
+                    interactive ? .regular.interactive() : .regular,
+                    in: .capsule
+                )
+            }
+        } else {
+            fallbackGlass(content)
+        }
+        #else
+        fallbackGlass(content)
+        #endif
+    }
+
+    @ViewBuilder
+    private func fallbackGlass(_ content: Content) -> some View {
+        content
+            .background {
+                Capsule()
+                    .fill(.ultraThinMaterial)
+                    .overlay {
+                        if let tint {
+                            Capsule().fill(tint)
+                        }
+                    }
+                    .overlay {
+                        Capsule()
+                            .fill(
+                                LinearGradient(
+                                    colors: [.white.opacity(0.28), .clear, .white.opacity(0.06)],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                )
+                            )
+                    }
+                    .overlay {
+                        Capsule()
+                            .strokeBorder(
+                                LinearGradient(
+                                    colors: [.white.opacity(0.62), .white.opacity(0.16), Color.accentColor.opacity(0.26)],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                ),
+                                lineWidth: 1
+                            )
+                    }
+            }
+            .shadow(color: .black.opacity(0.15), radius: 14, x: 0, y: 6)
+    }
+}
+
+private struct MenuTabView: View {
     let state: HocgUiState
     @Binding var themeMode: AppThemeMode
     @Binding var preferredLanguage: PreferredLanguage
-    let onOpenDeckBuilder: () -> Void
     let onBulkImageDownload: () -> Void
     let onManualUpdate: () -> Void
 
     var body: some View {
         NavigationStack {
             Form {
-                Section {
-                    ModernActionButton("덱빌딩", maxWidth: true, action: onOpenDeckBuilder)
-                        .disabled(state.updateRunning)
-                        .listRowBackground(Color.clear)
+                if state.updateRunning || !state.updateStatus.isEmpty {
+                    Section("작업 상태") {
+                        HStack(spacing: 10) {
+                            if state.updateRunning {
+                                ProgressView()
+                            }
+                            Text(state.updateStatus.isEmpty ? "작업 중..." : state.updateStatus)
+                                .font(.footnote)
+                                .foregroundColor(state.updateStatusError ? .red : .primary)
+                        }
+                    }
                 }
 
-                Section {
+                Section("데이터 관리") {
                     ModernActionButton("이미지 일괄 다운로드 (오프라인)", maxWidth: true) {
                         onBulkImageDownload()
                     }
@@ -3282,7 +3480,7 @@ private struct MenuSheet: View {
                     Link("MIT License", destination: URL(string: "https://github.com/Qrimpuff/hocg-deck-convert/blob/main/LICENSE")!)
                 }
             }
-            .navigationTitle("메뉴")
+            .navigationTitle("메뉴 및 설정")
             .navigationBarTitleDisplayMode(.inline)
         }
     }

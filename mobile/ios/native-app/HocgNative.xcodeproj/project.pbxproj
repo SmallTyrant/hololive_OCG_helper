@@ -9,6 +9,7 @@
 /* Begin PBXBuildFile section */
 		2483441F92B73AB47E5C9FC1 /* Models.swift in Sources */ = {isa = PBXBuildFile; fileRef = F120BAF9FA9219B23FB0DB24 /* Models.swift */; };
 		49B9EFA341BFDE4DE4FB73B7 /* DatabaseRepository.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6E5FD97D93472DF615F79C98 /* DatabaseRepository.swift */; };
+		4A1B2C3D4E5F60718293A4B5 /* CardOcrScanner.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5B2C3D4E5F60718293A4B5C6 /* CardOcrScanner.swift */; };
 		4C50D373A3C9ECC240A1C784 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D305EF7964069DF9EF0FD66E /* ContentView.swift */; };
 		520976337D597931C41652CC /* AppPaths.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0523452861739FF5D06F3527 /* AppPaths.swift */; };
 		5A16BC42B9FD509785C01A0F /* ImageRepository.swift in Sources */ = {isa = PBXBuildFile; fileRef = 69F0C227FF764F76D70C93DA /* ImageRepository.swift */; };
@@ -26,6 +27,7 @@
 		291FF72E3F7A01E2500DC8BA /* UpdateRepository.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpdateRepository.swift; sourceTree = "<group>"; };
 		29C4641F9604D02DB2CFF94C /* HocgNativeApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HocgNativeApp.swift; sourceTree = "<group>"; };
 		5835C037323480C083E658CD /* HocgNative.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = HocgNative.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		5B2C3D4E5F60718293A4B5C6 /* CardOcrScanner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CardOcrScanner.swift; sourceTree = "<group>"; };
 		69F0C227FF764F76D70C93DA /* ImageRepository.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImageRepository.swift; sourceTree = "<group>"; };
 		6E5FD97D93472DF615F79C98 /* DatabaseRepository.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DatabaseRepository.swift; sourceTree = "<group>"; };
 		9603D1D04CD297198102AD25 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
@@ -59,6 +61,7 @@
 			isa = PBXGroup;
 			children = (
 				0523452861739FF5D06F3527 /* AppPaths.swift */,
+				5B2C3D4E5F60718293A4B5C6 /* CardOcrScanner.swift */,
 				D305EF7964069DF9EF0FD66E /* ContentView.swift */,
 				6E5FD97D93472DF615F79C98 /* DatabaseRepository.swift */,
 				E493BBCC1ADAB6DE6855C75C /* DateParsers.swift */,
@@ -176,6 +179,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				520976337D597931C41652CC /* AppPaths.swift in Sources */,
+				4A1B2C3D4E5F60718293A4B5 /* CardOcrScanner.swift in Sources */,
 				4C50D373A3C9ECC240A1C784 /* ContentView.swift in Sources */,
 				49B9EFA341BFDE4DE4FB73B7 /* DatabaseRepository.swift in Sources */,
 				873B97528ABEEC7AC7D983FE /* DateParsers.swift in Sources */,
@@ -245,7 +249,7 @@
 				CLANG_WARN_UNREACHABLE_CODE = YES;
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 174;
+				CURRENT_PROJECT_VERSION = 175;
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				ENABLE_TESTABILITY = YES;
@@ -266,14 +270,16 @@
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_CFBundleDisplayName = hOCG_H;
 				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
+				INFOPLIST_KEY_NSCameraUsageDescription = "카드 OCR 인식을 위해 카메라 접근 권한이 필요합니다.";
 				INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription = "덱 이미지를 갤러리에 저장하기 위해 사진 보관함 추가 권한이 필요합니다.";
+				INFOPLIST_KEY_NSPhotoLibraryUsageDescription = "앨범의 카드 사진에서 카드를 인식하기 위해 사진 보관함 접근 권한이 필요합니다.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = UIInterfaceOrientationPortrait;
 				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
-				MARKETING_VERSION = 1.7.0;
+				MARKETING_VERSION = 1.7.1;
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
 				ONLY_ACTIVE_ARCH = YES;
@@ -344,7 +350,7 @@
 				CLANG_WARN_UNREACHABLE_CODE = YES;
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 174;
+				CURRENT_PROJECT_VERSION = 175;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				ENABLE_NS_ASSERTIONS = NO;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
@@ -359,14 +365,16 @@
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_CFBundleDisplayName = hOCG_H;
 				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
+				INFOPLIST_KEY_NSCameraUsageDescription = "카드 OCR 인식을 위해 카메라 접근 권한이 필요합니다.";
 				INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription = "덱 이미지를 갤러리에 저장하기 위해 사진 보관함 추가 권한이 필요합니다.";
+				INFOPLIST_KEY_NSPhotoLibraryUsageDescription = "앨범의 카드 사진에서 카드를 인식하기 위해 사진 보관함 접근 권한이 필요합니다.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = UIInterfaceOrientationPortrait;
 				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
-				MARKETING_VERSION = 1.7.0;
+				MARKETING_VERSION = 1.7.1;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
 				OTHER_LDFLAGS = (

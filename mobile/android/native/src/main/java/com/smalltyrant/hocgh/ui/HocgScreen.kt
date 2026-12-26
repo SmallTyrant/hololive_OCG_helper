@@ -18,6 +18,7 @@ import android.provider.Settings
 import androidx.core.content.FileProvider
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -38,6 +39,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.size
@@ -57,19 +59,22 @@ import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.KeyboardArrowUp
-import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.CloudDownload
+import androidx.compose.material.icons.filled.DocumentScanner
 import androidx.compose.material.icons.filled.Remove
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Style
+import androidx.compose.material.icons.filled.Sync
+import androidx.compose.material.icons.filled.SystemUpdate
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ElevatedButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalDrawerSheet
-import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
@@ -80,7 +85,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.TextFieldDefaults
-import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -94,6 +98,8 @@ import androidx.compose.ui.focus.FocusManager
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -317,6 +323,12 @@ private enum class DeckImportMode(val label: String) {
     HOLODUEL("홀로듀얼"),
     HOLODELTA("홀로델타"),
     BUSHIROAD("부시나비"),
+}
+
+private enum class AppBottomTab(val label: String) {
+    SEARCH("카드 검색"),
+    DECK("덱 빌딩"),
+    MENU("메뉴"),
 }
 
 private data class DeckEntryUi(
@@ -1032,11 +1044,13 @@ fun HocgScreen(
     val focusManager = LocalFocusManager.current
     val context = LocalContext.current
 
-    val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = androidx.compose.runtime.rememberCoroutineScope()
     val deckStorage = remember(context) { DeckStorage(AppPaths(context)) }
 
+    var activeTab by rememberSaveable { mutableStateOf(AppBottomTab.SEARCH) }
+    var showingOcrScanner by rememberSaveable { mutableStateOf(false) }
+    var ocrCloseDropdownSignal by rememberSaveable { mutableStateOf(0) }
     var showDeckList by remember { mutableStateOf(false) }
     var showDeckEditor by remember { mutableStateOf(false) }
     var deckListReturnToEditor by remember { mutableStateOf(false) }
@@ -1154,6 +1168,7 @@ fun HocgScreen(
     }
 
     val openDeckBuilder: () -> Unit = {
+        activeTab = AppBottomTab.DECK
         deckListReturnToEditor = false
         showDeckList = false
         showDeckEditor = true
@@ -1751,128 +1766,87 @@ fun HocgScreen(
         )
     }
 
-    ModalNavigationDrawer(
-        modifier = Modifier.fillMaxSize(),
-        drawerState = drawerState,
-        gesturesEnabled = true,
-        drawerContent = {
-            ModalDrawerSheet {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 12.dp)
-                        .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Text("메뉴", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                    ElevatedButton(
-                        modifier = Modifier.fillMaxWidth(),
-                        onClick = {
-                            focusManager.clearFocus()
-                            scope.launch {
-                                drawerState.close()
-                                openDeckBuilder()
-                            }
-                        },
-                        enabled = !state.updateRunning,
-                    ) {
-                        Text("덱빌딩")
-                    }
-                    HorizontalDivider()
-                    ElevatedButton(
-                        modifier = Modifier.fillMaxWidth(),
-                        onClick = {
-                            scope.launch {
-                                drawerState.close()
-                            }
-                            viewModel.onBulkImageDownload()
-                        },
-                        enabled = !state.updateRunning,
-                    ) {
-                        Text("이미지 일괄 다운로드 (오프라인)")
-                    }
-                    ElevatedButton(
-                        modifier = Modifier.fillMaxWidth(),
-                        onClick = {
-                            scope.launch {
-                                drawerState.close()
-                            }
-                            viewModel.onManualUpdate()
-                        },
-                        enabled = !state.updateRunning,
-                    ) {
-                        Text("DB 수동갱신")
-                    }
-                    ElevatedButton(
-                        modifier = Modifier.fillMaxWidth(),
-                        onClick = {
-                            scope.launch {
-                                drawerState.close()
-                            }
-                            viewModel.onCheckAppUpdateManual()
-                        },
-                        enabled = !state.appUpdateDownloading,
-                    ) {
-                        Text("앱 업데이트 확인")
-                    }
-                    HorizontalDivider()
-                    Text("테마", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-                    AppThemeMode.entries.forEach { mode ->
-                        ThemeModeItem(
-                            mode = mode,
-                            selectedMode = themeMode,
-                            onSelected = onThemeModeChange,
-                        )
-                    }
-                    HorizontalDivider()
-                    Text("선호 언어", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-                    PreferredLanguage.entries.forEach { language ->
-                        PreferredLanguageItem(
-                            language = language,
-                            selectedLanguage = preferredLanguage,
-                            onSelected = onPreferredLanguageChange,
-                        )
-                    }
-                    HorizontalDivider()
-                    Text("About", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-                    Text(
-                        text = "Deck conversion uses hocg-deck-convert. Licensed under MIT.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.outline,
-                    )
-                    TextButton(onClick = {
-                        openExternalUrl(context, "https://github.com/Qrimpuff/hocg-deck-convert")
-                    }) {
-                        Text("hocg-deck-convert GitHub")
-                    }
-                    TextButton(onClick = {
-                        openExternalUrl(context, "https://github.com/Qrimpuff/hocg-deck-convert/blob/main/LICENSE")
-                    }) {
-                        Text("MIT License")
-                    }
-                }
-            }
-        },
-    ) {
-        Scaffold(
-            modifier = Modifier
-                .fillMaxSize()
-                .clearFocusOnTap(focusManager),
-            snackbarHost = { SnackbarHost(snackbarHostState) },
-        ) { innerPadding ->
-            if (showDeckList) {
-                DeckListScreen(
-                    innerPadding = innerPadding,
-                    decks = savedDecks,
-                    onBack = {
-                        if (deckListReturnToEditor) {
-                            deckListReturnToEditor = false
+    if (showingOcrScanner) {
+        CardOcrScannerDialog(
+            onResolveOcrText = { rawText, allowNameFallback ->
+                viewModel.resolveOcrText(rawText, allowNameFallback)
+            },
+            onCardRecognized = { matched ->
+                showingOcrScanner = false
+                activeTab = AppBottomTab.SEARCH
+                showDeckList = false
+                showDeckEditor = false
+                ocrCloseDropdownSignal += 1
+                viewModel.onOcrCardMatched(matched)
+            },
+            onDismiss = { showingOcrScanner = false },
+        )
+    }
+
+    Scaffold(
+        modifier = Modifier
+            .fillMaxSize()
+            .clearFocusOnTap(focusManager),
+        snackbarHost = { SnackbarHost(snackbarHostState) },
+        bottomBar = {
+            LiquidGlassBottomBar(
+                activeTab = activeTab,
+                enabled = !state.updateRunning,
+                onSelectTab = { nextTab ->
+                    focusManager.clearFocus()
+                    when (nextTab) {
+                        AppBottomTab.SEARCH -> {
+                            activeTab = AppBottomTab.SEARCH
                             showDeckList = false
-                            showDeckEditor = true
-                        } else {
-                            showDeckList = false
+                            showDeckEditor = false
                         }
-                    },
+                        AppBottomTab.DECK -> {
+                            if (activeTab != AppBottomTab.DECK) {
+                                openDeckBuilder()
+                            } else if (showDeckList) {
+                                deckListReturnToEditor = false
+                                showDeckList = false
+                                showDeckEditor = true
+                            }
+                        }
+                        AppBottomTab.MENU -> {
+                            activeTab = AppBottomTab.MENU
+                            showDeckList = false
+                            showDeckEditor = false
+                        }
+                    }
+                },
+            )
+        },
+    ) { innerPadding ->
+        if (activeTab == AppBottomTab.MENU) {
+            MenuTabScreen(
+                innerPadding = innerPadding,
+                state = state,
+                themeMode = themeMode,
+                onThemeModeChange = onThemeModeChange,
+                preferredLanguage = preferredLanguage,
+                onPreferredLanguageChange = onPreferredLanguageChange,
+                onBulkImageDownload = viewModel::onBulkImageDownload,
+                onManualUpdate = viewModel::onManualUpdate,
+                onCheckAppUpdate = viewModel::onCheckAppUpdateManual,
+                onOpenUrl = { url -> openExternalUrl(context, url) },
+            )
+        } else if (activeTab == AppBottomTab.DECK && showDeckList) {
+            DeckListScreen(
+                innerPadding = innerPadding,
+                decks = savedDecks,
+                onBack = {
+                    if (deckListReturnToEditor) {
+                        deckListReturnToEditor = false
+                        showDeckList = false
+                        showDeckEditor = true
+                    } else {
+                        showDeckList = false
+                        showDeckEditor = false
+                        activeTab = AppBottomTab.SEARCH
+                    }
+                },
                     onImport = {
                         deckImportText = ""
                         showingDeckImportDialog = true
@@ -1999,18 +1973,19 @@ fun HocgScreen(
                         scope.launch { persistSavedDecks(previous) }
                     },
                 )
-            } else if (showDeckEditor) {
-                DeckEditorScreen(
-                    innerPadding = innerPadding,
-                    title = deckTitle,
-                    entries = deckDraft,
-                    searchQuery = deckSearchQuery,
-                    candidates = deckCandidates,
-                    onTitleChange = { deckTitle = it },
-                    onCancel = {
-                        deckListReturnToEditor = false
-                        showDeckEditor = false
-                    },
+        } else if (activeTab == AppBottomTab.DECK) {
+            DeckEditorScreen(
+                innerPadding = innerPadding,
+                title = deckTitle,
+                entries = deckDraft,
+                searchQuery = deckSearchQuery,
+                candidates = deckCandidates,
+                onTitleChange = { deckTitle = it },
+                onCancel = {
+                    deckListReturnToEditor = false
+                    showDeckEditor = false
+                    activeTab = AppBottomTab.SEARCH
+                },
                     onOpenDeckList = {
                         deckListReturnToEditor = true
                         showDeckEditor = false
@@ -2080,24 +2055,298 @@ fun HocgScreen(
                         decreaseDeckEntryByPrintId(deckDraft, printId)
                     },
                 )
-            } else {
-                MobileLayout(
-                    state = state,
-                    innerPadding = innerPadding,
-                    onSearchQueryChanged = viewModel::onSearchQueryChanged,
-                    onSearchModeChanged = viewModel::onSearchModeChanged,
-                    onOpenDeckBuilder = {
-                        focusManager.clearFocus()
-                        openDeckBuilder()
-                    },
-                    onOpenMenu = { scope.launch { drawerState.open() } },
-                    onDismissKeyboard = { focusManager.clearFocus() },
-                    onSelectPrint = viewModel::onSelectPrint,
-                    onSelectIllustration = viewModel::onSelectIllustration,
-                    onToggleImagePanel = viewModel::onToggleImagePanel,
-                    preferredLanguage = preferredLanguage,
-                    multiWordTags = viewModel.multiWordTags,
+        } else {
+            MobileLayout(
+                state = state,
+                innerPadding = innerPadding,
+                onSearchQueryChanged = viewModel::onSearchQueryChanged,
+                onSearchModeChanged = viewModel::onSearchModeChanged,
+                onOpenOcrScanner = {
+                    focusManager.clearFocus()
+                    showingOcrScanner = true
+                },
+                ocrCloseDropdownSignal = ocrCloseDropdownSignal,
+                onDismissKeyboard = { focusManager.clearFocus() },
+                onSelectPrint = viewModel::onSelectPrint,
+                onSelectIllustration = viewModel::onSelectIllustration,
+                onToggleImagePanel = viewModel::onToggleImagePanel,
+                preferredLanguage = preferredLanguage,
+                multiWordTags = viewModel.multiWordTags,
+            )
+        }
+    }
+}
+
+@Composable
+private fun LiquidGlassBottomBar(
+    activeTab: AppBottomTab,
+    enabled: Boolean,
+    onSelectTab: (AppBottomTab) -> Unit,
+) {
+    val colorScheme = MaterialTheme.colorScheme
+    val isDark = colorScheme.background.red < 0.5f
+    val glassBg = if (isDark) {
+        androidx.compose.ui.graphics.Color(0xD21A1F2C)
+    } else {
+        androidx.compose.ui.graphics.Color(0xDCF7FAFF)
+    }
+    val topSheen = if (isDark) {
+        androidx.compose.ui.graphics.Color.White.copy(alpha = 0.16f)
+    } else {
+        androidx.compose.ui.graphics.Color.White.copy(alpha = 0.72f)
+    }
+    val bottomSheen = if (isDark) {
+        androidx.compose.ui.graphics.Color.White.copy(alpha = 0.03f)
+    } else {
+        androidx.compose.ui.graphics.Color(0x18BBD7FF)
+    }
+    val borderBrush = Brush.linearGradient(
+        colors = if (isDark) {
+            listOf(
+                androidx.compose.ui.graphics.Color.White.copy(alpha = 0.34f),
+                androidx.compose.ui.graphics.Color.White.copy(alpha = 0.10f),
+                androidx.compose.ui.graphics.Color(0x558CC8FF),
+            )
+        } else {
+            listOf(
+                androidx.compose.ui.graphics.Color.White.copy(alpha = 0.95f),
+                androidx.compose.ui.graphics.Color(0x448AB4F8),
+                androidx.compose.ui.graphics.Color.White.copy(alpha = 0.70f),
+            )
+        },
+    )
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .shadow(
+                    elevation = 16.dp,
+                    shape = RoundedCornerShape(32.dp),
+                    ambientColor = androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.25f),
+                    spotColor = androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.28f),
                 )
+                .clip(RoundedCornerShape(32.dp))
+                .background(glassBg)
+                .background(Brush.verticalGradient(listOf(topSheen, bottomSheen)))
+                .border(BorderStroke(1.dp, borderBrush), RoundedCornerShape(32.dp))
+                .padding(horizontal = 6.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            AppBottomTab.entries.forEach { tab ->
+                val selected = tab == activeTab
+                val pillColor by animateColorAsState(
+                    targetValue = if (selected) {
+                        colorScheme.primary.copy(alpha = if (isDark) 0.34f else 0.18f)
+                    } else {
+                        androidx.compose.ui.graphics.Color.Transparent
+                    },
+                    label = "liquid_glass_pill",
+                )
+                val contentTint by animateColorAsState(
+                    targetValue = if (selected) colorScheme.primary else colorScheme.onSurfaceVariant,
+                    label = "liquid_glass_tint",
+                )
+                val icon = when (tab) {
+                    AppBottomTab.SEARCH -> Icons.Default.Search
+                    AppBottomTab.DECK -> Icons.Default.Style
+                    AppBottomTab.MENU -> Icons.Default.Tune
+                }
+
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(26.dp))
+                        .background(pillColor)
+                        .then(
+                            if (selected) {
+                                Modifier.border(
+                                    BorderStroke(
+                                        1.dp,
+                                        colorScheme.primary.copy(alpha = if (isDark) 0.55f else 0.38f),
+                                    ),
+                                    RoundedCornerShape(26.dp),
+                                )
+                            } else {
+                                Modifier
+                            },
+                        )
+                        .clickable(enabled = enabled) { onSelectTab(tab) }
+                        .padding(vertical = 8.dp, horizontal = 6.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Icon(
+                            imageVector = icon,
+                            contentDescription = tab.label,
+                            tint = contentTint,
+                            modifier = Modifier.size(20.dp),
+                        )
+                        Text(
+                            text = tab.label,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                            color = contentTint,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LiquidGlassCard(
+    modifier: Modifier = Modifier,
+    content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit,
+) {
+    val colorScheme = MaterialTheme.colorScheme
+    val isDark = colorScheme.background.red < 0.5f
+    val cardBg = if (isDark) {
+        colorScheme.surfaceVariant.copy(alpha = 0.42f)
+    } else {
+        colorScheme.surface.copy(alpha = 0.84f)
+    }
+    val stroke = if (isDark) {
+        androidx.compose.ui.graphics.Color.White.copy(alpha = 0.16f)
+    } else {
+        colorScheme.outlineVariant.copy(alpha = 0.65f)
+    }
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(22.dp))
+            .background(cardBg)
+            .border(BorderStroke(1.dp, stroke), RoundedCornerShape(22.dp))
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+        content = content,
+    )
+}
+
+@Composable
+private fun MenuTabScreen(
+    innerPadding: androidx.compose.foundation.layout.PaddingValues,
+    state: HocgUiState,
+    themeMode: AppThemeMode,
+    onThemeModeChange: (AppThemeMode) -> Unit,
+    preferredLanguage: PreferredLanguage,
+    onPreferredLanguageChange: (PreferredLanguage) -> Unit,
+    onBulkImageDownload: () -> Unit,
+    onManualUpdate: () -> Unit,
+    onCheckAppUpdate: () -> Unit,
+    onOpenUrl: (String) -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(innerPadding)
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Text(
+            text = "메뉴 및 설정",
+            style = MaterialTheme.typography.titleLarge,
+            fontWeight = FontWeight.Bold,
+        )
+
+        if (state.updateRunning || state.updateStatus.isNotBlank()) {
+            LiquidGlassCard {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    if (state.updateRunning) {
+                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                    }
+                    Text(
+                        text = state.updateStatus.ifBlank { "작업 중..." },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (state.updateStatusError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
+                    )
+                }
+            }
+        }
+
+        LiquidGlassCard {
+            Text("데이터 및 앱 관리", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+            ElevatedButton(
+                modifier = Modifier.fillMaxWidth(),
+                onClick = onBulkImageDownload,
+                enabled = !state.updateRunning,
+            ) {
+                Icon(Icons.Default.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("이미지 일괄 다운로드 (오프라인)")
+            }
+            ElevatedButton(
+                modifier = Modifier.fillMaxWidth(),
+                onClick = onManualUpdate,
+                enabled = !state.updateRunning,
+            ) {
+                Icon(Icons.Default.Sync, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("DB 수동갱신")
+            }
+            ElevatedButton(
+                modifier = Modifier.fillMaxWidth(),
+                onClick = onCheckAppUpdate,
+                enabled = !state.appUpdateDownloading,
+            ) {
+                Icon(Icons.Default.SystemUpdate, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("앱 업데이트 확인")
+            }
+        }
+
+        LiquidGlassCard {
+            Text("테마", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+            AppThemeMode.entries.forEach { mode ->
+                ThemeModeItem(
+                    mode = mode,
+                    selectedMode = themeMode,
+                    onSelected = onThemeModeChange,
+                )
+            }
+        }
+
+        LiquidGlassCard {
+            Text("선호 언어", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+            PreferredLanguage.entries.forEach { language ->
+                PreferredLanguageItem(
+                    language = language,
+                    selectedLanguage = preferredLanguage,
+                    onSelected = onPreferredLanguageChange,
+                )
+            }
+        }
+
+        LiquidGlassCard {
+            Text("About", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+            Text(
+                text = "Deck conversion uses hocg-deck-convert. Licensed under MIT.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.outline,
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TextButton(onClick = { onOpenUrl("https://github.com/Qrimpuff/hocg-deck-convert") }) {
+                    Text("hocg-deck-convert GitHub")
+                }
+                TextButton(onClick = { onOpenUrl("https://github.com/Qrimpuff/hocg-deck-convert/blob/main/LICENSE") }) {
+                    Text("MIT License")
+                }
             }
         }
     }
@@ -2499,8 +2748,8 @@ private fun MobileLayout(
     innerPadding: androidx.compose.foundation.layout.PaddingValues,
     onSearchQueryChanged: (String) -> Unit,
     onSearchModeChanged: (SearchMode) -> Unit,
-    onOpenDeckBuilder: () -> Unit,
-    onOpenMenu: () -> Unit,
+    onOpenOcrScanner: () -> Unit,
+    ocrCloseDropdownSignal: Int,
     onDismissKeyboard: () -> Unit,
     onSelectPrint: (Long) -> Unit,
     onSelectIllustration: (String, String) -> Unit,
@@ -2512,9 +2761,9 @@ private fun MobileLayout(
     var dropdownExpanded by rememberSaveable { mutableStateOf(false) }
     val recentCards = remember { mutableStateListOf<PrintRow>() }
 
-    LaunchedEffect(state.searchQuery, state.searchMode) {
-        if (state.searchQuery.isNotBlank()) {
-            dropdownExpanded = true
+    LaunchedEffect(ocrCloseDropdownSignal) {
+        if (ocrCloseDropdownSignal > 0) {
+            dropdownExpanded = false
         }
     }
 
@@ -2562,24 +2811,30 @@ private fun MobileLayout(
             .padding(horizontal = 10.dp, vertical = 6.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        // 항시 상단 고정 검색 헤더
-        Row(
+        // 항시 상단 고정 검색 헤더 (우측 끝 카드 OCR 스캔 버튼 통합)
+        OutlinedTextField(
             modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            OutlinedTextField(
-                modifier = Modifier.weight(1f),
-                value = state.searchQuery,
-                onValueChange = { next ->
-                    onSearchQueryChanged(next)
-                    if (next.isNotBlank()) dropdownExpanded = true
-                },
-                label = { Text("카드번호 / 이름 / 태그 검색") },
-                enabled = !state.updateRunning,
-                singleLine = true,
-                shape = RoundedCornerShape(28.dp),
-                trailingIcon = {
+            value = state.searchQuery,
+            onValueChange = { next ->
+                onSearchQueryChanged(next)
+                if (next.isNotBlank()) dropdownExpanded = true
+            },
+            label = { Text("카드번호 / 이름 / 태그 검색") },
+            enabled = !state.updateRunning,
+            singleLine = true,
+            shape = RoundedCornerShape(28.dp),
+            leadingIcon = {
+                Icon(
+                    imageVector = Icons.Default.Search,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            },
+            trailingIcon = {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(end = 4.dp),
+                ) {
                     if (state.searchQuery.isNotEmpty()) {
                         IconButton(onClick = {
                             dropdownExpanded = false
@@ -2588,24 +2843,21 @@ private fun MobileLayout(
                             Icon(Icons.Default.Close, contentDescription = "검색어 지우기")
                         }
                     }
-                },
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                keyboardActions = KeyboardActions(onDone = { onDismissKeyboard() }),
-            )
-            ModernActionButton(
-                text = "덱 빌딩",
-                onClick = onOpenDeckBuilder,
-            )
-            IconButton(
-                onClick = {
-                    onDismissKeyboard()
-                    onOpenMenu()
-                },
-                enabled = !state.updateRunning,
-            ) {
-                Icon(Icons.Default.Menu, contentDescription = "메뉴")
-            }
-        }
+                    IconButton(
+                        onClick = onOpenOcrScanner,
+                        enabled = !state.updateRunning,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.DocumentScanner,
+                            contentDescription = "카드 OCR 스캔",
+                            tint = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                }
+            },
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+            keyboardActions = KeyboardActions(onDone = { onDismissKeyboard() }),
+        )
 
         // 콤팩트 검색 모드 + 결과 드롭다운 토글
         Row(

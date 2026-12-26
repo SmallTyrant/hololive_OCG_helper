@@ -67,6 +67,31 @@ final class HocgViewModel: ObservableObject {
         state.imageCollapsed.toggle()
     }
 
+    func resolveOcrText(_ rawText: String, allowNameFallback: Bool) async -> PrintRow? {
+        await runIO {
+            guard !self.dbRepository.needsDbUpdate() else { return nil }
+            return CardOcrMatcher.resolveCard(
+                rawText: rawText,
+                allowNameFallback: allowNameFallback,
+                exactLookup: { q in self.dbRepository.queryExact(q, limit: 10) },
+                suggestLookup: { q in self.dbRepository.querySuggest(q, limit: 10) }
+            )
+        }
+    }
+
+    func onOcrCardMatched(_ row: PrintRow) {
+        searchTask?.cancel()
+        prefetchTask?.cancel()
+        state.searchQuery = row.cardNumber
+        state.searchMode = .exact
+        state.results = [row]
+        state.persistentMessage = nil
+        state.imageCollapsed = false
+        showDetail(row.printId)
+        let label = !row.nameKo.isEmpty ? row.nameKo : (!row.nameJa.isEmpty ? row.nameJa : row.cardNumber)
+        pushToast("카드 인식: \(row.cardNumber) (\(label))")
+    }
+
     private func downloadImageWithFallback(
         cardNumber: String,
         primaryImageURL: String,

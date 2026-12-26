@@ -26,9 +26,9 @@
 
 > Android 릴리즈 워크플로우(`.github/workflows/build-android.yml`)는 위 4개 시크릿이 없으면 실패합니다. Debug APK fallback은 사용하지 않으며, 서명 인증서 SHA-256 지문이 시크릿 키스토어와 일치하는지 및 APK 내 `*.sqlite` DB 파일이 포함되지 않았는지 자동 검증합니다.
 
-### iOS (보존 중 — 향후 macOS/TestFlight 자동 업로드 복구용)
+### iOS (TestFlight 자동 업로드 — `build-ios.yml`)
 
-현재 iOS 자동 배포 워크플로우(`build-ios.yml`)는 삭제된 상태이며, 추후 macOS 환경에서 TestFlight 자동 업로드를 재구성할 때 사용하기 위해 아래 4개 Secrets를 보존합니다.
+GitHub Actions macOS 러너(`.github/workflows/build-ios.yml`)에서 Archive · Cloud Signing · TestFlight 업로드에 아래 4개 Secrets를 사용합니다.
 
 #### 5. `IOS_TEAM_ID`
 - **설명**: Apple Developer Team ID (10자리 영숫자)

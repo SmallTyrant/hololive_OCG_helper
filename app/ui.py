@@ -31,6 +31,7 @@ from app.services.pipeline import (
 )
 from app.paths import get_default_data_root, get_project_root
 from app.services.images import local_image_path, download_image, resolve_url
+from app.services.ocr import recognize_text_from_image, resolve_card_from_ocr_text
 from app.services.verify import run_startup_checks
 from app.services.schema import validate_app_schema
 from app.services.decks import (
@@ -492,9 +493,26 @@ def launch_app(db_path: str) -> None:
             set_desktop_window_size(1280, 820)
 
         # --- Controls ---
+        OCR_ICON = getattr(ICONS, "DOCUMENT_SCANNER", getattr(ICONS, "CAMERA_ALT", ICONS.SEARCH))
+        SEARCH_TAB_ICON = getattr(ICONS, "SEARCH", MENU_ICON)
+        DECK_TAB_ICON = getattr(ICONS, "STYLE", getattr(ICONS, "LAYERS", MENU_ICON))
+        MENU_TAB_ICON = getattr(ICONS, "TUNE", MENU_ICON)
+
         tf_db = ft.TextField(label="DB", value=db_path, expand=True)
-        tf_search = ft.TextField(label="카드번호 / 이름 / 태그 검색", expand=True)
+        btn_ocr = ft.IconButton(
+            icon=OCR_ICON,
+            tooltip="카드 OCR 스캔",
+            icon_color=COLORS.BLUE_300,
+        )
+        tf_search = ft.TextField(
+            label="카드번호 / 이름 / 태그 검색",
+            expand=True,
+            suffix=btn_ocr,
+        )
         btn_menu = ft.IconButton(icon=MENU_ICON, tooltip="메뉴")
+        ocr_file_picker = ft.FilePicker()
+        if hasattr(page, "services") and isinstance(getattr(page, "services", None), list):
+            page.services.append(ocr_file_picker)
         update_progress = ft.ProgressRing(width=18, height=18, stroke_width=2, visible=False)
         update_status = ft.Text("", size=12, color=COLORS.RED_300, visible=False)
 
@@ -1804,11 +1822,100 @@ def launch_app(db_path: str) -> None:
                 await asyncio.sleep(REMOTE_DB_CHECK_INTERVAL_SECONDS)
 
         def on_menu_click(e=None) -> None:
-            if not (is_mobile_layout() or sys.platform == "darwin"):
+            if is_mobile_layout():
+                deck_screen_state["name"] = "menu"
+                build_layout(force=True)
+                page.update()
+                return
+            if sys.platform != "darwin":
                 return
             page.run_task(open_menu_panel_async)
 
         btn_menu.on_click = on_menu_click
+
+        async def run_ocr_scan_async() -> None:
+            if update_state["running"]:
+                return
+            if needs_db_update():
+                show_toast(DB_MISSING_TOAST, persist=True)
+                return
+
+            picked_path: str | None = None
+            try:
+                files = await ocr_file_picker.pick_files(
+                    dialog_title="카드 이미지 선택 (OCR)",
+                    allowed_extensions=["png", "jpg", "jpeg", "webp", "bmp"],
+                    allow_multiple=False,
+                )
+                if files and getattr(files[0], "path", None):
+                    picked_path = str(files[0].path)
+            except Exception:
+                picked_path = None
+
+            if not picked_path:
+                def _tk_pick() -> str:
+                    try:
+                        import tkinter as tk
+                        from tkinter import filedialog
+
+                        root = tk.Tk()
+                        root.withdraw()
+                        try:
+                            return filedialog.askopenfilename(
+                                title="카드 이미지 선택 (OCR)",
+                                filetypes=[("Image files", "*.png *.jpg *.jpeg *.webp *.bmp"), ("All files", "*.*")],
+                            ) or ""
+                        finally:
+                            root.destroy()
+                    except Exception:
+                        return ""
+
+                picked_path = await asyncio.to_thread(_tk_pick)
+
+            if not picked_path:
+                return
+
+            show_toast("카드 이미지 OCR 인식 중...", duration_ms=1500)
+            dbp = (tf_db.value or "").strip()
+
+            def _scan_and_match(img_path: str, db_file_path: str) -> tuple[str, dict | None]:
+                raw_ocr = recognize_text_from_image(img_path)
+                if not raw_ocr:
+                    return "", None
+                conn = open_db(db_file_path)
+                try:
+                    matched_row = resolve_card_from_ocr_text(conn, raw_ocr, allow_name_fallback=True)
+                    return raw_ocr, matched_row
+                finally:
+                    conn.close()
+
+            raw_text, matched = await asyncio.to_thread(_scan_and_match, picked_path, dbp)
+            if not matched:
+                msg = (
+                    "이미지의 카드를 인식하지 못했습니다. 카드번호가 선명한 이미지를 선택해 주세요."
+                    if raw_text
+                    else "이미지에서 텍스트를 읽지 못했습니다. (로컬 OCR 엔진 또는 카드번호 파일명 확인)"
+                )
+                show_toast(msg, duration_ms=3000)
+                return
+
+            card_no = str(matched.get("card_number") or "").strip()
+            pid = int(matched.get("print_id") or 0)
+            display_name = str(matched.get("name_ko") or matched.get("name_ja") or card_no).strip()
+            tf_search.value = card_no
+            search_mode_state["value"] = SEARCH_MODE_EXACT
+            deck_screen_state["name"] = "main"
+            tablet_tab_state["tab"] = 0
+            mobile_dropdown_state["open"] = False
+            image_panel_state["collapsed"] = False
+            results_state["rows"] = [matched]
+            render_results_list([matched])
+            show_detail(pid, close_mobile_dropdown=True)
+            build_layout(force=True)
+            page.update()
+            show_toast(f"카드 인식: {card_no} ({display_name})", duration_ms=2400)
+
+        btn_ocr.on_click = lambda e: page.run_task(run_ocr_scan_async)
 
         # --- first-run: 초기 렌더 속도를 위해 DB open/init은 지연 ---
         if not db_exists(tf_db.value):
@@ -2733,11 +2840,146 @@ def launch_app(db_path: str) -> None:
 
             page.controls.clear()
 
+            def build_liquid_glass_bottom_bar() -> ft.Control:
+                current_screen = deck_screen_state["name"]
+                active_key = (
+                    "menu"
+                    if current_screen == "menu"
+                    else ("deck" if current_screen in ("deck_editor", "deck_list") else "search")
+                )
+
+                def _go_tab(tab_key: str) -> None:
+                    if tab_key == "search":
+                        deck_screen_state["name"] = "main"
+                        build_layout(force=True)
+                        page.update()
+                    elif tab_key == "deck":
+                        if current_screen not in ("deck_editor", "deck_list"):
+                            open_deck_editor_screen()
+                        elif current_screen == "deck_list":
+                            deck_screen_state["name"] = "deck_editor"
+                            build_layout(force=True)
+                            page.update()
+                    elif tab_key == "menu":
+                        deck_screen_state["name"] = "menu"
+                        build_layout(force=True)
+                        page.update()
+
+                tabs = (
+                    ("search", "카드 검색", SEARCH_TAB_ICON),
+                    ("deck", "덱 빌딩", DECK_TAB_ICON),
+                    ("menu", "메뉴", MENU_TAB_ICON),
+                )
+                tab_controls: list[ft.Control] = []
+                for key, label, icon_name in tabs:
+                    is_selected = active_key == key
+                    tab_controls.append(
+                        ft.Container(
+                            expand=True,
+                            border_radius=24,
+                            padding=ft.padding.symmetric(horizontal=6, vertical=7),
+                            bgcolor=with_opacity(0.24, COLORS.BLUE_400) if is_selected else COLORS.TRANSPARENT,
+                            border=ft.border.all(1, with_opacity(0.48, COLORS.BLUE_300)) if is_selected else None,
+                            on_click=lambda e, _k=key: _go_tab(_k),
+                            content=ft.Column(
+                                [
+                                    ft.Icon(
+                                        icon_name,
+                                        size=18,
+                                        color=COLORS.BLUE_200 if is_selected else COLORS.GREY_400,
+                                    ),
+                                    ft.Text(
+                                        label,
+                                        size=11,
+                                        weight=ft.FontWeight.BOLD if is_selected else ft.FontWeight.NORMAL,
+                                        color=COLORS.BLUE_200 if is_selected else COLORS.GREY_400,
+                                    ),
+                                ],
+                                spacing=2,
+                                tight=True,
+                                horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                            ),
+                        )
+                    )
+                return ft.Container(
+                    margin=ft.margin.only(left=6, right=6, top=6, bottom=2),
+                    padding=ft.padding.symmetric(horizontal=6, vertical=5),
+                    border_radius=30,
+                    bgcolor=with_opacity(0.84, "#1A2130"),
+                    border=ft.border.all(1, with_opacity(0.28, COLORS.WHITE)),
+                    content=ft.Row(tab_controls, spacing=4, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                )
+
+            def render_mobile_menu_screen() -> ft.Control:
+                glass_card_style = dict(
+                    padding=14,
+                    border_radius=20,
+                    bgcolor=with_opacity(0.08, COLORS.WHITE),
+                    border=ft.border.all(1, with_opacity(0.20, COLORS.WHITE)),
+                )
+                return ft.Column(
+                    [
+                        ft.Text("메뉴 및 설정", size=18, weight=ft.FontWeight.BOLD),
+                        ft.Container(
+                            content=ft.Column(
+                                [
+                                    ft.Text("데이터 관리", size=13, weight=ft.FontWeight.BOLD),
+                                    btn_manual_update,
+                                    update_status,
+                                ],
+                                spacing=8,
+                                tight=True,
+                            ),
+                            **glass_card_style,
+                        ),
+                        ft.Container(
+                            content=ft.Column(
+                                [
+                                    ft.Text("DB 검색 옵션", size=13, weight=ft.FontWeight.BOLD),
+                                    search_mode_group,
+                                ],
+                                spacing=8,
+                                tight=True,
+                            ),
+                            **glass_card_style,
+                        ),
+                    ],
+                    spacing=12,
+                    expand=True,
+                    scroll=ft.ScrollMode.AUTO,
+                )
+
+            def wrap_mobile_with_glass_dock(content_control: ft.Control) -> ft.Control:
+                return ft.SafeArea(
+                    content=ft.Container(
+                        content=ft.Column(
+                            [
+                                ft.Container(content=content_control, expand=True),
+                                build_liquid_glass_bottom_bar(),
+                            ],
+                            expand=True,
+                            spacing=4,
+                        ),
+                        padding=ft.padding.only(
+                            left=10,
+                            right=10,
+                            top=6,
+                            bottom=max(8, MOBILE_SAFE_BOTTOM_PADDING // 2),
+                        ),
+                    ),
+                    expand=True,
+                )
+
+            if deck_screen_state["name"] == "menu":
+                page.add(wrap_mobile_with_glass_dock(render_mobile_menu_screen()))
+                return
             if deck_screen_state["name"] == "deck_list":
-                page.add(render_deck_list_screen())
+                screen = render_deck_list_screen()
+                page.add(wrap_mobile_with_glass_dock(screen) if mobile else screen)
                 return
             if deck_screen_state["name"] == "deck_editor":
-                page.add(render_deck_editor_screen())
+                screen = render_deck_editor_screen()
+                page.add(wrap_mobile_with_glass_dock(screen) if mobile else screen)
                 return
 
             if tablet:
@@ -2760,7 +3002,7 @@ def launch_app(db_path: str) -> None:
                     search_mode_state["value"] = mode
                     refresh_list()
 
-                btn_menu.visible = True
+                btn_menu.visible = False
                 lv.expand = True
                 lv.scroll = ft.ScrollMode.AUTO
                 detail_lv.expand = True
@@ -2768,14 +3010,10 @@ def launch_app(db_path: str) -> None:
 
                 tf_search.border_radius = 28
                 tf_search.border = ft.InputBorder.OUTLINE
-                tf_search.content_padding = ft.padding.symmetric(horizontal=20, vertical=10)
+                tf_search.content_padding = ft.padding.symmetric(horizontal=18, vertical=10)
 
                 top_row = ft.Row(
-                    [
-                        tf_search,
-                        ft.TextButton("덱 빌딩", on_click=lambda e: open_deck_list_screen()),
-                        btn_menu,
-                    ],
+                    [tf_search],
                     spacing=4,
                     vertical_alignment=ft.CrossAxisAlignment.CENTER,
                 )
@@ -2966,21 +3204,7 @@ def launch_app(db_path: str) -> None:
 
 
                 mobile_root = ft.Column(mobile_controls, expand=True, spacing=6)
-
-                page.add(
-                    ft.SafeArea(
-                        content=ft.Container(
-                            content=mobile_root,
-                            padding=ft.padding.only(
-                                left=10,
-                                right=10,
-                                top=6,
-                                bottom=MOBILE_SAFE_BOTTOM_PADDING,
-                            ),
-                        ),
-                        expand=True,
-                    )
-                )
+                page.add(wrap_mobile_with_glass_dock(mobile_root))
                 return
 
             lv.expand = True
