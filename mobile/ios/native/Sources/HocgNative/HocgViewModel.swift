@@ -29,6 +29,9 @@ final class HocgViewModel: ObservableObject {
     private var detailTask: Task<Void, Never>?
     private var prefetchTask: Task<Void, Never>?
     private var remotePromptMarker: String?
+    private var bootstrapCompleted = false
+    private var dbUpdateCheckInFlight = false
+    private var lastAutoDbCheckUptime: TimeInterval = 0
 
     init(
         paths: AppPaths = AppPaths(),
@@ -67,15 +70,51 @@ final class HocgViewModel: ObservableObject {
         state.imageCollapsed.toggle()
     }
 
+    /// 백그라운드에서 포그라운드 복귀 시 DB 업데이트만 확인합니다.
+    /// (iOS 앱 버전 업데이트는 TestFlight로 진행되므로 GitHub 앱 신버전 팝업은 절대 띄우지 않습니다.)
+    func onAppForegrounded() {
+        guard bootstrapCompleted, !state.updateRunning, state.updateDialog == nil else {
+            return
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastAutoDbCheckUptime >= 15.0 else {
+            return
+        }
+        lastAutoDbCheckUptime = now
+        Task {
+            await checkRemoteUpdateOnce()
+        }
+    }
+
     func resolveOcrText(_ rawText: String, allowNameFallback: Bool) async -> PrintRow? {
+        let result = await matchOcrText(rawText, isPhotoPick: allowNameFallback)
+        return result.autoMatched
+    }
+
+    func matchOcrText(_ rawText: String, isPhotoPick: Bool) async -> OcrMatchResult {
         await runIO {
-            guard !self.dbRepository.needsDbUpdate() else { return nil }
-            return CardOcrMatcher.resolveCard(
+            guard !self.dbRepository.needsDbUpdate() else {
+                return OcrMatchResult(autoMatched: nil, candidates: [])
+            }
+            if let index = self.dbRepository.loadOcrIndex() {
+                let indexed = index.match(rawText: rawText, isPhotoPick: isPhotoPick)
+                if indexed.autoMatched != nil || !indexed.candidates.isEmpty {
+                    return indexed
+                }
+            }
+            let fallback = CardOcrMatcher.resolveCard(
                 rawText: rawText,
-                allowNameFallback: allowNameFallback,
+                allowNameFallback: isPhotoPick,
                 exactLookup: { q in self.dbRepository.queryExact(q, limit: 10) },
                 suggestLookup: { q in self.dbRepository.querySuggest(q, limit: 10) }
             )
+            if let fallback {
+                return OcrMatchResult(
+                    autoMatched: fallback,
+                    candidates: [OcrScoredCandidate(row: fallback, score: 100)]
+                )
+            }
+            return OcrMatchResult(autoMatched: nil, candidates: [])
         }
     }
 
@@ -90,6 +129,16 @@ final class HocgViewModel: ObservableObject {
         showDetail(row.printId)
         let label = !row.nameKo.isEmpty ? row.nameKo : (!row.nameJa.isEmpty ? row.nameJa : row.cardNumber)
         pushToast("카드 인식: \(row.cardNumber) (\(label))")
+    }
+
+    func onOcrQueryMatched(_ query: String) {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        state.searchQuery = trimmed
+        state.searchMode = .partial
+        state.persistentMessage = nil
+        refreshList()
+        pushToast("카드 검색: \(trimmed)")
     }
 
     private func downloadImageWithFallback(
@@ -181,6 +230,9 @@ final class HocgViewModel: ObservableObject {
                 state.updateStatusError = false
                 state.persistentMessage = nil
                 pushToast(dbUpdatedToast)
+                Task {
+                    _ = await self.runIO { self.dbRepository.loadOcrIndex() }
+                }
                 refreshList()
             } catch {
                 var message = "DB 갱신 실패: \(error.localizedDescription)"
@@ -217,6 +269,8 @@ final class HocgViewModel: ObservableObject {
             }
 
             state.updateRunning = false
+            bootstrapCompleted = true
+            lastAutoDbCheckUptime = ProcessInfo.processInfo.systemUptime
         }
     }
 
@@ -315,7 +369,12 @@ final class HocgViewModel: ObservableObject {
             return
         }
 
+        Task {
+            _ = await self.runIO { self.dbRepository.loadOcrIndex() }
+        }
         refreshList()
+        bootstrapCompleted = true
+        lastAutoDbCheckUptime = ProcessInfo.processInfo.systemUptime
         await checkRemoteUpdateOnce()
     }
 
@@ -377,32 +436,25 @@ final class HocgViewModel: ObservableObject {
                 return
             }
 
-            let selectedBefore = state.selectedPrintId
+            // 검색 시에는 목록만 노출하고, 상세는 사용자가 목록에서 직접 카드를 선택할 때 표시합니다.
+            detailTask?.cancel()
             state.results = rows
             state.persistentMessage = nil
+            state.selectedPrintId = nil
+            state.selectedCardNumber = ""
+            state.selectedImageUrl = ""
+            state.selectedFallbackImageUrl = ""
+            state.selectedRarity = ""
+            state.selectedIllustrations = []
+            state.detailKoText = ""
+            state.detailJaText = ""
+            state.detailLoading = false
+            state.imageState = .placeholder("카드를 검색 후 선택하면 이미지가 표시됩니다.")
 
-            if let selectedBefore,
-               rows.contains(where: { $0.printId == selectedBefore }) {
-                showDetail(selectedBefore)
-                prefetchCardDetails(rows: rows, excludingPrintId: selectedBefore)
-                return
-            }
-
-            if let first = rows.first {
-                showDetail(first.printId)
-                prefetchCardDetails(rows: rows, excludingPrintId: first.printId)
-            } else {
+            if rows.isEmpty {
                 prefetchTask?.cancel()
-                state.selectedPrintId = nil
-                state.selectedCardNumber = ""
-                state.selectedImageUrl = ""
-                state.selectedFallbackImageUrl = ""
-                state.selectedRarity = ""
-                state.selectedIllustrations = []
-                state.detailKoText = ""
-                state.detailJaText = ""
-                state.detailLoading = false
-                state.imageState = .placeholder("카드를 검색 후 선택하면 이미지가 표시됩니다.")
+            } else {
+                prefetchCardDetails(rows: rows, excludingPrintId: nil)
             }
         }
     }
@@ -519,8 +571,15 @@ final class HocgViewModel: ObservableObject {
     }
 
     private func checkRemoteUpdateOnce() async {
+        guard !dbUpdateCheckInFlight else {
+            return
+        }
         guard !state.dbPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return
+        }
+        dbUpdateCheckInFlight = true
+        defer {
+            dbUpdateCheckInFlight = false
         }
 
         async let localDateTask: String? = runIO { self.dbRepository.localDbDate() }

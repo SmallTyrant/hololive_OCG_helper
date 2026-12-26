@@ -1,9 +1,13 @@
 package com.smalltyrant.hocgh.ui
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.SystemClock
+import android.util.Size
+import android.view.MotionEvent
+import android.view.ViewConfiguration
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -11,29 +15,36 @@ import androidx.annotation.OptIn
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ExperimentalGetImage
+import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CenterFocusStrong
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DocumentScanner
 import androidx.compose.material.icons.filled.FlashOff
@@ -49,6 +60,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -57,12 +69,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
@@ -72,22 +87,32 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.japanese.JapaneseTextRecognizerOptions
+import com.smalltyrant.hocgh.data.CardOcrMatcher
+import com.smalltyrant.hocgh.data.OcrMatchResult
+import com.smalltyrant.hocgh.data.OcrScoredCandidate
 import com.smalltyrant.hocgh.model.PrintRow
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.hypot
+import kotlin.math.roundToInt
 
+@SuppressLint("ClickableViewAccessibility")
 @OptIn(ExperimentalGetImage::class)
 @Composable
 fun CardOcrScannerDialog(
-    onResolveOcrText: suspend (rawText: String, allowNameFallback: Boolean) -> PrintRow?,
+    onMatchOcrText: suspend (rawText: String, isPhotoPick: Boolean) -> OcrMatchResult,
     onCardRecognized: (PrintRow) -> Unit,
+    onSearchQueryRecognized: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val density = LocalDensity.current
     val scope = rememberCoroutineScope()
 
     var hasCameraPermission by remember {
@@ -97,8 +122,20 @@ fun CardOcrScannerDialog(
     }
     var torchEnabled by remember { mutableStateOf(false) }
     var boundCamera by remember { mutableStateOf<Camera?>(null) }
-    var statusText by remember { mutableStateOf("카드를 프레임 안에 맞추면 카드 번호를 자동 인식합니다") }
-    var lastRecognizedRawText by remember { mutableStateOf("") }
+    var previewViewRef by remember { mutableStateOf<PreviewView?>(null) }
+
+    var focusRingPoint by remember { mutableStateOf<Offset?>(null) }
+    var focusTriggerToken by remember { mutableIntStateOf(0) }
+
+    var statusText by remember {
+        mutableStateOf("일본어 카드명·스킬명 또는 영문 카드번호를 비추면 바로 검색으로 이동합니다")
+    }
+    var liveCandidates by remember { mutableStateOf<List<OcrScoredCandidate>>(emptyList()) }
+    var streakPrintId by remember { mutableLongStateOf(-1L) }
+    var streakCount by remember { mutableIntStateOf(0) }
+    var sharedNameStreakKey by remember { mutableStateOf("") }
+    var sharedNameStreakCount by remember { mutableIntStateOf(0) }
+
     var busyProcessing by remember { mutableStateOf(false) }
     var lastAnalyzeTimeMs by remember { mutableLongStateOf(0L) }
     val matchedOnce = remember { AtomicBoolean(false) }
@@ -115,12 +152,46 @@ fun CardOcrScannerDialog(
         }
     }
 
+    LaunchedEffect(focusTriggerToken) {
+        if (focusTriggerToken > 0) {
+            delay(850L)
+            focusRingPoint = null
+        }
+    }
+
+    fun triggerFocusAt(x: Float, y: Float, showRingInView: Boolean = true) {
+        val cam = boundCamera ?: return
+        val pv = previewViewRef ?: return
+        if (pv.width <= 0 || pv.height <= 0) return
+        val clampedX = x.coerceIn(0f, pv.width.toFloat())
+        val clampedY = y.coerceIn(0f, pv.height.toFloat())
+        val point = pv.meteringPointFactory.createPoint(clampedX, clampedY)
+        val action = FocusMeteringAction.Builder(
+            point,
+            FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE,
+        )
+            .setAutoCancelDuration(3, TimeUnit.SECONDS)
+            .build()
+        cam.cameraControl.startFocusAndMetering(action)
+        if (showRingInView) {
+            focusRingPoint = Offset(clampedX, clampedY)
+            focusTriggerToken += 1
+        }
+    }
+
+    fun triggerCenterFocus() {
+        val pv = previewViewRef ?: return
+        if (pv.width <= 0 || pv.height <= 0) return
+        triggerFocusAt(pv.width / 2f, pv.height / 2f, showRingInView = true)
+        statusText = "초점을 맞췄습니다 · 카드를 프레임에 맞춰주세요"
+    }
+
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
     ) { granted ->
         hasCameraPermission = granted
         if (!granted) {
-            statusText = "카메라 권한이 거부되었습니다. 아래 '사진 선택'으로 인식할 수 있습니다."
+            statusText = "카메라 권한이 거부되었습니다. 좌측 '사진 불러오기'로 인식할 수 있습니다."
         }
     }
 
@@ -130,35 +201,53 @@ fun CardOcrScannerDialog(
         }
     }
 
+    fun sharedJapaneseNameOrNull(candidates: List<OcrScoredCandidate>): String? {
+        if (candidates.isEmpty()) return null
+        val firstName = candidates[0].row.nameJa.trim()
+        val firstNorm = CardOcrMatcher.normalizeOcrKey(firstName)
+        if (firstNorm.length < 3) return null
+        val allSame = candidates.all { CardOcrMatcher.normalizeOcrKey(it.row.nameJa) == firstNorm }
+        return if (allSame) firstName else null
+    }
+
     fun recognizeGalleryUri(uri: Uri) {
         if (busyProcessing || matchedOnce.get()) return
         busyProcessing = true
-        statusText = "선택한 이미지에서 카드 인식 중..."
+        statusText = "선택한 사진에서 카드 인식 중..."
         runCatching {
             val image = InputImage.fromFilePath(context, uri)
             recognizer.process(image)
                 .addOnSuccessListener { visionText ->
                     val raw = visionText.text.orEmpty()
-                    lastRecognizedRawText = raw
                     scope.launch {
-                        val matched = withContext(Dispatchers.IO) {
-                            onResolveOcrText(raw, true)
+                        val result = withContext(Dispatchers.IO) {
+                            onMatchOcrText(raw, true)
                         }
                         busyProcessing = false
-                        if (matched != null && matchedOnce.compareAndSet(false, true)) {
-                            onCardRecognized(matched)
+                        val direct = result.autoMatched
+                        if (direct != null && matchedOnce.compareAndSet(false, true)) {
+                            onCardRecognized(direct)
+                            return@launch
+                        }
+                        if (result.candidates.isNotEmpty()) {
+                            val sharedName = sharedJapaneseNameOrNull(result.candidates)
+                            if (sharedName != null && result.candidates.size > 1 && matchedOnce.compareAndSet(false, true)) {
+                                onSearchQueryRecognized(sharedName)
+                            } else if (matchedOnce.compareAndSet(false, true)) {
+                                onCardRecognized(result.candidates[0].row)
+                            }
                         } else {
-                            statusText = "카드를 인식하지 못했습니다. 카드 번호가 선명한 사진을 선택해 주세요."
+                            statusText = "카드를 인식하지 못했습니다. 일본어 카드명이나 카드번호가 선명한 사진을 선택해 주세요."
                         }
                     }
                 }
                 .addOnFailureListener {
                     busyProcessing = false
-                    statusText = "이미지 OCR 분석에 실패했습니다."
+                    statusText = "사진 OCR 분석에 실패했습니다."
                 }
         }.onFailure {
             busyProcessing = false
-            statusText = "이미지를 불러오지 못했습니다."
+            statusText = "사진을 불러오지 못했습니다."
         }
     }
 
@@ -186,9 +275,32 @@ fun CardOcrScannerDialog(
                 AndroidView(
                     modifier = Modifier.fillMaxSize(),
                     factory = { ctx ->
+                        val touchSlop = ViewConfiguration.get(ctx).scaledTouchSlop
+                        var downX = 0f
+                        var downY = 0f
+
                         val previewView = PreviewView(ctx).apply {
                             scaleType = PreviewView.ScaleType.FILL_CENTER
                         }
+                        previewViewRef = previewView
+
+                        previewView.setOnTouchListener { view, event ->
+                            when (event.actionMasked) {
+                                MotionEvent.ACTION_DOWN -> {
+                                    downX = event.x
+                                    downY = event.y
+                                }
+                                MotionEvent.ACTION_UP -> {
+                                    val moved = hypot((event.x - downX).toDouble(), (event.y - downY).toDouble())
+                                    if (moved <= touchSlop) {
+                                        triggerFocusAt(event.x, event.y, showRingInView = true)
+                                        view.performClick()
+                                    }
+                                }
+                            }
+                            true
+                        }
+
                         val cameraProviderFuture = ProcessCameraProvider.getInstance(ctx)
                         cameraProviderFuture.addListener(
                             {
@@ -197,13 +309,22 @@ fun CardOcrScannerDialog(
                                     val preview = Preview.Builder().build().also {
                                         it.surfaceProvider = previewView.surfaceProvider
                                     }
+                                    val resolutionSelector = ResolutionSelector.Builder()
+                                        .setResolutionStrategy(
+                                            ResolutionStrategy(
+                                                Size(1920, 1080),
+                                                ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER,
+                                            ),
+                                        )
+                                        .build()
                                     val analyzer = ImageAnalysis.Builder()
+                                        .setResolutionSelector(resolutionSelector)
                                         .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                                         .build()
                                         .also { analysis ->
                                             analysis.setAnalyzer(analysisExecutor) { imageProxy ->
                                                 val now = SystemClock.elapsedRealtime()
-                                                if (matchedOnce.get() || busyProcessing || now - lastAnalyzeTimeMs < 450L) {
+                                                if (matchedOnce.get() || busyProcessing || now - lastAnalyzeTimeMs < 220L) {
                                                     imageProxy.close()
                                                     return@setAnalyzer
                                                 }
@@ -221,13 +342,61 @@ fun CardOcrScannerDialog(
                                                     .addOnSuccessListener { visionText ->
                                                         val raw = visionText.text.orEmpty()
                                                         if (raw.isNotBlank() && !matchedOnce.get()) {
-                                                            lastRecognizedRawText = raw
                                                             scope.launch {
-                                                                val matched = withContext(Dispatchers.IO) {
-                                                                    onResolveOcrText(raw, false)
+                                                                val matchResult = withContext(Dispatchers.IO) {
+                                                                    onMatchOcrText(raw, false)
                                                                 }
-                                                                if (matched != null && matchedOnce.compareAndSet(false, true)) {
-                                                                    onCardRecognized(matched)
+                                                                if (matchedOnce.get()) return@launch
+
+                                                                val auto = matchResult.autoMatched
+                                                                if (auto != null) {
+                                                                    if (matchedOnce.compareAndSet(false, true)) {
+                                                                        onCardRecognized(auto)
+                                                                    }
+                                                                    return@launch
+                                                                }
+
+                                                                if (matchResult.candidates.isNotEmpty()) {
+                                                                    liveCandidates = matchResult.candidates
+                                                                    val top = matchResult.candidates[0]
+                                                                    val second = matchResult.candidates.getOrNull(1)?.score ?: 0
+                                                                    val margin = top.score - second
+                                                                    if (top.score >= 70 && margin >= 16) {
+                                                                        sharedNameStreakKey = ""
+                                                                        sharedNameStreakCount = 0
+                                                                        if (streakPrintId == top.row.printId) {
+                                                                            streakCount += 1
+                                                                        } else {
+                                                                            streakPrintId = top.row.printId
+                                                                            streakCount = 1
+                                                                        }
+                                                                        if (streakCount >= 2 && matchedOnce.compareAndSet(false, true)) {
+                                                                            onCardRecognized(top.row)
+                                                                            return@launch
+                                                                        }
+                                                                    } else {
+                                                                        streakPrintId = -1L
+                                                                        streakCount = 0
+                                                                        val sharedName = sharedJapaneseNameOrNull(matchResult.candidates)
+                                                                        if (sharedName != null && top.score >= 56) {
+                                                                            val normKey = CardOcrMatcher.normalizeOcrKey(sharedName)
+                                                                            if (sharedNameStreakKey == normKey) {
+                                                                                sharedNameStreakCount += 1
+                                                                            } else {
+                                                                                sharedNameStreakKey = normKey
+                                                                                sharedNameStreakCount = 1
+                                                                            }
+                                                                            if (sharedNameStreakCount >= 2 && matchedOnce.compareAndSet(false, true)) {
+                                                                                onSearchQueryRecognized(sharedName)
+                                                                                return@launch
+                                                                            }
+                                                                        } else {
+                                                                            sharedNameStreakKey = ""
+                                                                            sharedNameStreakCount = 0
+                                                                        }
+                                                                    }
+                                                                    val topLabel = top.row.nameKo.ifBlank { top.row.nameJa }
+                                                                    statusText = "인식 중: ${top.row.cardNumber} $topLabel"
                                                                 }
                                                             }
                                                         }
@@ -245,7 +414,7 @@ fun CardOcrScannerDialog(
                                         analyzer,
                                     )
                                 }.onFailure {
-                                    statusText = "카메라를 시작하지 못했습니다. 아래 '사진 선택'을 이용해 주세요."
+                                    statusText = "카메라를 시작하지 못했습니다. 좌측 '사진 불러오기'를 이용해 주세요."
                                 }
                             },
                             ContextCompat.getMainExecutor(ctx),
@@ -253,181 +422,238 @@ fun CardOcrScannerDialog(
                         previewView
                     },
                 )
-            } else {
-                Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(24.dp),
-                    verticalArrangement = Arrangement.Center,
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.DocumentScanner,
-                        contentDescription = null,
-                        tint = Color.White.copy(alpha = 0.85f),
-                        modifier = Modifier.size(56.dp),
+
+                // 탭 초점 인디케이터 링
+                focusRingPoint?.let { pt ->
+                    val ringHalfPx = with(density) { 28.dp.roundToPx() }
+                    Box(
+                        modifier = Modifier
+                            .offset {
+                                IntOffset(
+                                    x = pt.x.roundToInt() - ringHalfPx,
+                                    y = pt.y.roundToInt() - ringHalfPx,
+                                )
+                            }
+                            .size(56.dp)
+                            .border(2.dp, Color(0xFF7DD3FC), RoundedCornerShape(14.dp)),
                     )
-                    Spacer(modifier = Modifier.height(14.dp))
-                    Text(
-                        text = "카메라 권한이 필요합니다",
-                        color = Color.White,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    Spacer(modifier = Modifier.height(6.dp))
-                    Text(
-                        text = "카메라 권한 없이도 아래 '사진 선택' 버튼으로 앨범의 카드 이미지를 인식할 수 있습니다.",
-                        color = Color.White.copy(alpha = 0.78f),
-                        style = MaterialTheme.typography.bodySmall,
-                        textAlign = TextAlign.Center,
-                    )
-                    Spacer(modifier = Modifier.height(16.dp))
-                    Surface(
-                        onClick = { permissionLauncher.launch(Manifest.permission.CAMERA) },
-                        shape = RoundedCornerShape(22.dp),
-                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.88f),
-                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)),
-                    ) {
-                        Text(
-                            text = "카메라 권한 요청",
-                            color = Color.White,
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
-                        )
-                    }
                 }
             }
 
-            // 상단 리퀴드 글라스 컨트롤 바
-            Row(
+            // 전체 오버레이: 상단 바 -> 가변 높이 카드 프레임 -> 후보/상태 -> 하단 2버튼(좌: 사진 불러오기 / 우: 초점) + 넉넉한 하단 마진
+            Column(
                 modifier = Modifier
-                    .fillMaxWidth()
+                    .fillMaxSize()
                     .statusBarsPadding()
-                    .padding(horizontal = 16.dp, vertical = 12.dp)
-                    .align(Alignment.TopCenter),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
+                    .navigationBarsPadding()
+                    .padding(horizontal = 16.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                Surface(
-                    shape = RoundedCornerShape(24.dp),
-                    color = Color.Black.copy(alpha = 0.45f),
-                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.28f)),
+                // 1. 상단 리퀴드 글라스 컨트롤 바
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 12.dp, bottom = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    Surface(
+                        shape = RoundedCornerShape(24.dp),
+                        color = Color.Black.copy(alpha = 0.50f),
+                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.28f)),
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.DocumentScanner,
-                            contentDescription = null,
-                            tint = Color.White,
-                            modifier = Modifier.size(18.dp),
-                        )
-                        Text(
-                            text = "카드 OCR 스캔",
-                            color = Color.White,
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.Bold,
-                        )
-                    }
-                }
-
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (hasCameraPermission) {
-                        IconButton(
-                            onClick = {
-                                val next = !torchEnabled
-                                torchEnabled = next
-                                boundCamera?.cameraControl?.enableTorch(next)
-                            },
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .background(Color.Black.copy(alpha = 0.45f))
-                                .border(1.dp, Color.White.copy(alpha = 0.28f), CircleShape),
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             Icon(
-                                imageVector = if (torchEnabled) Icons.Default.FlashOn else Icons.Default.FlashOff,
-                                contentDescription = "플래시 전환",
-                                tint = if (torchEnabled) Color(0xFFFFE082) else Color.White,
+                                imageVector = Icons.Default.DocumentScanner,
+                                contentDescription = null,
+                                tint = Color.White,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Text(
+                                text = "카드 OCR 스캔",
+                                color = Color.White,
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Bold,
                             )
                         }
                     }
-                    IconButton(
-                        onClick = onDismiss,
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .background(Color.Black.copy(alpha = 0.45f))
-                            .border(1.dp, Color.White.copy(alpha = 0.28f), CircleShape),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Close,
-                            contentDescription = "닫기",
-                            tint = Color.White,
-                        )
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (hasCameraPermission) {
+                            IconButton(
+                                onClick = {
+                                    val next = !torchEnabled
+                                    torchEnabled = next
+                                    boundCamera?.cameraControl?.enableTorch(next)
+                                },
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(Color.Black.copy(alpha = 0.50f))
+                                    .border(1.dp, Color.White.copy(alpha = 0.28f), CircleShape),
+                            ) {
+                                Icon(
+                                    imageVector = if (torchEnabled) Icons.Default.FlashOn else Icons.Default.FlashOff,
+                                    contentDescription = "플래시 전환",
+                                    tint = if (torchEnabled) Color(0xFFFFE082) else Color.White,
+                                )
+                            }
+                        }
+                        IconButton(
+                            onClick = onDismiss,
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(Color.Black.copy(alpha = 0.50f))
+                                .border(1.dp, Color.White.copy(alpha = 0.28f), CircleShape),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = "닫기",
+                                tint = Color.White,
+                            )
+                        }
                     }
                 }
-            }
 
-            // 중앙 카드 가이드 프레임
-            if (hasCameraPermission) {
-                Box(
+                // 2. 가변 높이 카드 가이드 프레임 영역
+                BoxWithConstraints(
                     modifier = Modifier
-                        .align(Alignment.Center)
-                        .fillMaxWidth(0.76f)
-                        .aspectRatio(63f / 88f)
-                        .clip(RoundedCornerShape(22.dp))
-                        .border(
-                            width = 2.dp,
-                            brush = Brush.linearGradient(
-                                colors = listOf(
-                                    Color.White.copy(alpha = 0.90f),
-                                    Color(0xFF7DD3FC).copy(alpha = 0.78f),
-                                    Color.White.copy(alpha = 0.55f),
-                                ),
-                            ),
-                            shape = RoundedCornerShape(22.dp),
-                        ),
+                        .weight(1f)
+                        .fillMaxWidth(),
+                    contentAlignment = Alignment.Center,
                 ) {
-                    Text(
-                        text = "하단 카드번호(hBP01-001 등)가 잘 보이게 맞춰주세요",
-                        color = Color.White.copy(alpha = 0.92f),
-                        style = MaterialTheme.typography.labelSmall,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .padding(10.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(Color.Black.copy(alpha = 0.52f))
-                            .padding(horizontal = 10.dp, vertical = 5.dp),
-                    )
-                }
-            }
+                    if (hasCameraPermission) {
+                        val maxCardWidth = maxWidth * 0.78f
+                        val maxCardHeight = maxHeight * 0.94f
+                        val fittedWidth = minOf(maxCardWidth, maxCardHeight * (63f / 88f))
+                        val fittedHeight = fittedWidth * (88f / 63f)
 
-            // 하단 리퀴드 글라스 액션 바
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .align(Alignment.BottomCenter)
-                    .navigationBarsPadding()
-                    .padding(horizontal = 16.dp, vertical = 14.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
+                        Box(
+                            modifier = Modifier
+                                .size(width = fittedWidth, height = fittedHeight)
+                                .clip(RoundedCornerShape(22.dp))
+                                .border(
+                                    width = 2.dp,
+                                    brush = Brush.linearGradient(
+                                        colors = listOf(
+                                            Color.White.copy(alpha = 0.90f),
+                                            Color(0xFF7DD3FC).copy(alpha = 0.78f),
+                                            Color.White.copy(alpha = 0.55f),
+                                        ),
+                                    ),
+                                    shape = RoundedCornerShape(22.dp),
+                                ),
+                        ) {
+                            Text(
+                                text = "일본어 카드명·스킬명·카드번호 자동 인식 (화면 탭 초점)",
+                                color = Color.White.copy(alpha = 0.92f),
+                                style = MaterialTheme.typography.labelSmall,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .padding(10.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(Color.Black.copy(alpha = 0.55f))
+                                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                            )
+                        }
+                    } else {
+                        Column(
+                            modifier = Modifier.padding(20.dp),
+                            verticalArrangement = Arrangement.Center,
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.DocumentScanner,
+                                contentDescription = null,
+                                tint = Color.White.copy(alpha = 0.85f),
+                                modifier = Modifier.size(52.dp),
+                            )
+                            Spacer(modifier = Modifier.height(12.dp))
+                            Text(
+                                text = "카메라 권한이 필요합니다",
+                                color = Color.White,
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                text = "카메라 권한 없이도 아래 '사진 불러오기' 버튼으로 앨범의 카드 이미지를 인식할 수 있습니다.",
+                                color = Color.White.copy(alpha = 0.78f),
+                                style = MaterialTheme.typography.bodySmall,
+                                textAlign = TextAlign.Center,
+                            )
+                            Spacer(modifier = Modifier.height(14.dp))
+                            Surface(
+                                onClick = { permissionLauncher.launch(Manifest.permission.CAMERA) },
+                                shape = RoundedCornerShape(22.dp),
+                                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.88f),
+                                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)),
+                            ) {
+                                Text(
+                                    text = "카메라 권한 요청",
+                                    color = Color.White,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // 3. 실시간 인식 후보 빠른 선택 칩
+                if (liveCandidates.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .padding(top = 8.dp)
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        liveCandidates.forEach { cand ->
+                            val displayName = cand.row.nameKo.ifBlank { cand.row.nameJa }
+                            Surface(
+                                onClick = {
+                                    if (matchedOnce.compareAndSet(false, true)) {
+                                        onCardRecognized(cand.row)
+                                    }
+                                },
+                                shape = RoundedCornerShape(18.dp),
+                                color = Color(0xFF0F172A).copy(alpha = 0.82f),
+                                border = BorderStroke(1.dp, Color(0xFF7DD3FC).copy(alpha = 0.65f)),
+                            ) {
+                                Text(
+                                    text = "${cand.row.cardNumber} · $displayName",
+                                    color = Color.White,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // 4. 상태 표시 필
                 Surface(
+                    modifier = Modifier.padding(top = 8.dp),
                     shape = RoundedCornerShape(18.dp),
                     color = Color.Black.copy(alpha = 0.54f),
                     border = BorderStroke(1.dp, Color.White.copy(alpha = 0.22f)),
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         if (busyProcessing) {
                             CircularProgressIndicator(
-                                modifier = Modifier.size(16.dp),
+                                modifier = Modifier.size(15.dp),
                                 strokeWidth = 2.dp,
                                 color = Color.White,
                             )
@@ -438,102 +664,101 @@ fun CardOcrScannerDialog(
                             style = MaterialTheme.typography.bodySmall,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
+                            textAlign = TextAlign.Center,
                         )
                     }
                 }
 
-                Surface(
-                    shape = RoundedCornerShape(32.dp),
-                    color = Color.Black.copy(alpha = 0.56f),
-                    border = BorderStroke(
-                        1.dp,
-                        Brush.linearGradient(
-                            colors = listOf(
-                                Color.White.copy(alpha = 0.48f),
-                                Color.White.copy(alpha = 0.14f),
+                // 5. 하단 컨트롤 바: 좌측 '사진 불러오기', 우측 '초점 조절' + 넉넉한 하단 마진
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 12.dp, bottom = 38.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Surface(
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            photoPickerLauncher.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                            )
+                        },
+                        shape = RoundedCornerShape(28.dp),
+                        color = Color.Black.copy(alpha = 0.62f),
+                        border = BorderStroke(
+                            1.dp,
+                            Brush.linearGradient(
+                                colors = listOf(
+                                    Color.White.copy(alpha = 0.52f),
+                                    Color.White.copy(alpha = 0.18f),
+                                ),
                             ),
                         ),
-                    ),
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
                     ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.PhotoLibrary,
+                                contentDescription = null,
+                                tint = Color.White,
+                                modifier = Modifier.size(19.dp),
+                            )
+                            Spacer(modifier = Modifier.size(7.dp))
+                            Text(
+                                text = "사진 불러오기",
+                                color = Color.White,
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+
+                    if (hasCameraPermission) {
                         Surface(
-                            onClick = {
-                                photoPickerLauncher.launch(
-                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
-                                )
-                            },
-                            shape = RoundedCornerShape(22.dp),
-                            color = Color.White.copy(alpha = 0.18f),
-                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.26f)),
+                            modifier = Modifier.weight(1f),
+                            onClick = { triggerCenterFocus() },
+                            shape = RoundedCornerShape(28.dp),
+                            color = Color.Black.copy(alpha = 0.62f),
+                            border = BorderStroke(
+                                1.dp,
+                                Brush.linearGradient(
+                                    colors = listOf(
+                                        Color(0xFF7DD3FC).copy(alpha = 0.72f),
+                                        Color.White.copy(alpha = 0.20f),
+                                    ),
+                                ),
+                            ),
                         ) {
                             Row(
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 12.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                horizontalArrangement = Arrangement.Center,
                             ) {
                                 Icon(
-                                    imageVector = Icons.Default.PhotoLibrary,
-                                    contentDescription = null,
-                                    tint = Color.White,
-                                    modifier = Modifier.size(18.dp),
+                                    imageVector = Icons.Default.CenterFocusStrong,
+                                    contentDescription = "초점 조절",
+                                    tint = Color(0xFF7DD3FC),
+                                    modifier = Modifier.size(19.dp),
                                 )
+                                Spacer(modifier = Modifier.size(7.dp))
                                 Text(
-                                    text = "사진 선택",
+                                    text = "초점 조절",
                                     color = Color.White,
                                     style = MaterialTheme.typography.labelLarge,
-                                    fontWeight = FontWeight.SemiBold,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
-                            }
-                        }
-
-                        if (hasCameraPermission) {
-                            Surface(
-                                onClick = {
-                                    val raw = lastRecognizedRawText
-                                    if (raw.isBlank()) {
-                                        statusText = "아직 읽힌 텍스트가 없습니다. 카드를 조금 더 가까이 대어 주세요."
-                                        return@Surface
-                                    }
-                                    busyProcessing = true
-                                    statusText = "카드 이름/번호로 매칭 중..."
-                                    scope.launch {
-                                        val matched = withContext(Dispatchers.IO) {
-                                            onResolveOcrText(raw, true)
-                                        }
-                                        busyProcessing = false
-                                        if (matched != null && matchedOnce.compareAndSet(false, true)) {
-                                            onCardRecognized(matched)
-                                        } else {
-                                            statusText = "일치하는 카드를 찾지 못했습니다. 각도를 조정해 다시 시도해 주세요."
-                                        }
-                                    }
-                                },
-                                shape = RoundedCornerShape(22.dp),
-                                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.88f),
-                                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)),
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.DocumentScanner,
-                                        contentDescription = null,
-                                        tint = Color.White,
-                                        modifier = Modifier.size(18.dp),
-                                    )
-                                    Text(
-                                        text = "지금 인식",
-                                        color = Color.White,
-                                        style = MaterialTheme.typography.labelLarge,
-                                        fontWeight = FontWeight.Bold,
-                                    )
-                                }
                             }
                         }
                     }

@@ -1,4 +1,6 @@
 import SwiftUI
+import UIKit
+import Combine
 import Foundation
 import Photos
 import UniformTypeIdentifiers
@@ -245,6 +247,7 @@ struct ContentView: View {
         }
     }
 
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var viewModel = HocgViewModel()
     @State private var activeTab: AppBottomTab = .search
     @State private var showingOcrScanner = false
@@ -1533,8 +1536,8 @@ struct ContentView: View {
             )
             .fullScreenCover(isPresented: $showingOcrScanner) {
                 CardOcrScannerSheet(
-                    onResolveOcrText: { rawText, allowNameFallback in
-                        await viewModel.resolveOcrText(rawText, allowNameFallback: allowNameFallback)
+                    onMatchOcrText: { rawText, isPhotoPick in
+                        await viewModel.matchOcrText(rawText, isPhotoPick: isPhotoPick)
                     },
                     onCardRecognized: { matched in
                         showingOcrScanner = false
@@ -1544,6 +1547,15 @@ struct ContentView: View {
                         searchDropdownOpen = false
                         dismissKeyboard()
                         viewModel.onOcrCardMatched(matched)
+                    },
+                    onSearchQueryRecognized: { recognizedQuery in
+                        showingOcrScanner = false
+                        activeTab = .search
+                        showingDeckList = false
+                        showingDeckEditor = false
+                        searchDropdownOpen = true
+                        dismissKeyboard()
+                        viewModel.onOcrQueryMatched(recognizedQuery)
                     },
                     onDismiss: {
                         showingOcrScanner = false
@@ -1572,6 +1584,14 @@ struct ContentView: View {
                 Text(
                     "DB 업데이트가 있습니다. 업데이트 하시겠습니까?\n로컬 DB 날짜: \(dialog.localDate ?? "없음")\nGitHub DB 날짜: \(dialog.remoteDate)\(dialog.remoteDigest.map { "\nGitHub DB 식별자: \($0.prefix(8))" } ?? "")"
                 )
+            }
+            .onChange(of: scenePhase) { newPhase in
+                if newPhase == .active {
+                    viewModel.onAppForegrounded()
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
+                viewModel.onAppForegrounded()
             }
             .onChange(of: viewModel.state.detailKoText) { _ in
                 refreshDetailLines()
@@ -1829,6 +1849,8 @@ struct ContentView: View {
         let selectedRow = viewModel.state.results.first(where: { $0.printId == viewModel.state.selectedPrintId })
             ?? recentCards.first(where: { $0.printId == viewModel.state.selectedPrintId })
         let heroName = selectedRow.map(displayName(for:)) ?? viewModel.state.selectedCardNumber
+        let hasSearchArea = !viewModel.state.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !viewModel.state.results.isEmpty
+        let showListOnly = viewModel.state.selectedPrintId == nil && hasSearchArea
 
         return VStack(spacing: 0) {
             // 항시 상단 고정 검색 헤더 (우측 끝 카드 OCR 스캔 버튼 통합)
@@ -1931,9 +1953,9 @@ struct ContentView: View {
 
             Divider()
 
-            // 본문: 독립 검색 목록 섹션 + 분리된 히어로/효과 상세 영역
+            // 본문: 검색 시에는 목록만 노출하고, 목록에서 카드를 선택해야 상세가 표시됩니다.
             VStack(spacing: 0) {
-                if !viewModel.state.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !viewModel.state.results.isEmpty {
+                if hasSearchArea {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
                             Text("검색 목록 (\(viewModel.state.results.count)건)")
@@ -1970,7 +1992,7 @@ struct ContentView: View {
                                     .padding(.vertical, 8)
                             } else {
                                 resultsList
-                                    .frame(maxWidth: .infinity, maxHeight: 200, alignment: .top)
+                                    .frame(maxWidth: .infinity, maxHeight: showListOnly ? .infinity : 200, alignment: .top)
                             }
                         }
                     }
@@ -1979,55 +2001,31 @@ struct ContentView: View {
                     .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color(.separator), lineWidth: 1))
                     .padding(.horizontal, 10)
                     .padding(.top, 6)
+                    .padding(.bottom, showListOnly ? 8 : 0)
 
-                    Divider()
-                        .padding(.top, 6)
+                    if !showListOnly {
+                        Divider()
+                            .padding(.top, 6)
+                    } else if searchDropdownOpen && viewModel.state.results.isEmpty {
+                        Spacer(minLength: 0)
+                    }
                 }
 
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 10) {
-                        if viewModel.state.selectedPrintId == nil {
-                            panel(height: nil) {
-                                Text(
-                                    !viewModel.state.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && viewModel.state.results.isEmpty
-                                        ? "검색 조건에 맞는 카드가 없습니다."
-                                        : "상단 검색창에서 카드번호·이름·태그를 검색하세요."
-                                )
-                                    .font(.subheadline)
-                                    .foregroundColor(.secondary)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                        } else {
-                            if viewModel.state.imageCollapsed {
+                if !showListOnly {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 10) {
+                            if viewModel.state.selectedPrintId == nil {
                                 panel(height: nil) {
-                                    HStack(alignment: .top, spacing: 8) {
-                                        VStack(alignment: .leading, spacing: 4) {
-                                            if !viewModel.state.selectedCardNumber.isEmpty {
-                                                Text(viewModel.state.selectedCardNumber)
-                                                    .font(.caption.weight(.semibold))
-                                                    .padding(.horizontal, 8)
-                                                    .padding(.vertical, 3)
-                                                    .background(Color.blue.opacity(0.18), in: RoundedRectangle(cornerRadius: 8))
-                                            }
-                                            Text(heroName)
-                                                .font(.subheadline.weight(.bold))
-                                                .lineLimit(1)
-                                        }
-                                        Spacer()
-                                        ModernActionButton("펼치기", compact: true) {
-                                            viewModel.onToggleImagePanel()
-                                        }
-                                    }
+                                    Text("상단 검색창에서 카드번호·이름·태그를 검색하세요.")
+                                        .font(.subheadline)
+                                        .foregroundColor(.secondary)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
                                 }
                             } else {
-                                panel(height: nil) {
-                                    HStack(alignment: .top, spacing: 12) {
-                                        imagePanel
-                                            .frame(width: 132, height: 185)
-                                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-
-                                        VStack(alignment: .leading, spacing: 10) {
-                                            HStack(alignment: .top, spacing: 8) {
+                                if viewModel.state.imageCollapsed {
+                                    panel(height: nil) {
+                                        HStack(alignment: .top, spacing: 8) {
+                                            VStack(alignment: .leading, spacing: 4) {
                                                 if !viewModel.state.selectedCardNumber.isEmpty {
                                                     Text(viewModel.state.selectedCardNumber)
                                                         .font(.caption.weight(.semibold))
@@ -2035,32 +2033,69 @@ struct ContentView: View {
                                                         .padding(.vertical, 3)
                                                         .background(Color.blue.opacity(0.18), in: RoundedRectangle(cornerRadius: 8))
                                                 }
-                                                Spacer()
-                                                ModernActionButton("접기", compact: true) {
-                                                    viewModel.onToggleImagePanel()
-                                                }
+                                                Text(heroName)
+                                                    .font(.subheadline.weight(.bold))
+                                                    .lineLimit(1)
                                             }
-                                            Text(heroName)
-                                                .font(.headline)
-                                                .lineLimit(2)
-
-                                            searchRaritySelector
+                                            Spacer()
+                                            ModernActionButton("펼치기", compact: true) {
+                                                viewModel.onToggleImagePanel()
+                                            }
                                         }
-                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                    }
+                                } else {
+                                    panel(height: nil) {
+                                        HStack(alignment: .top, spacing: 12) {
+                                            imagePanel
+                                                .frame(width: 132, height: 185)
+                                                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                                            VStack(alignment: .leading, spacing: 10) {
+                                                HStack(alignment: .top, spacing: 8) {
+                                                    if !viewModel.state.selectedCardNumber.isEmpty {
+                                                        Text(viewModel.state.selectedCardNumber)
+                                                            .font(.caption.weight(.semibold))
+                                                            .padding(.horizontal, 8)
+                                                            .padding(.vertical, 3)
+                                                            .background(Color.blue.opacity(0.18), in: RoundedRectangle(cornerRadius: 8))
+                                                    }
+                                                    Spacer()
+                                                    ModernActionButton("접기", compact: true) {
+                                                        viewModel.onToggleImagePanel()
+                                                    }
+                                                }
+                                                Text(heroName)
+                                                    .font(.headline)
+                                                    .lineLimit(2)
+
+                                                searchRaritySelector
+                                            }
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                        }
                                     }
                                 }
-                            }
 
-                            Divider()
-                            Text("카드 효과")
-                                .font(.headline)
-                            panel(height: nil) {
-                                detailPanel(scrollable: false)
+                                Divider()
+                                Text("카드 효과")
+                                    .font(.headline)
+                                panel(height: nil) {
+                                    detailPanel(scrollable: false)
+                                }
                             }
                         }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                    }
+                } else if !searchDropdownOpen {
+                    panel(height: nil) {
+                        Text("목록을 펼쳐 카드를 선택하면 상세 정보가 표시됩니다.")
+                            .font(.subheadline)
+                            .foregroundColor(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
+                    .padding(.top, 8)
+                    Spacer(minLength: 0)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)

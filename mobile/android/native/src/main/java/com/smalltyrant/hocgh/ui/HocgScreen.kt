@@ -86,6 +86,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -120,6 +121,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.text.input.ImeAction
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.core.graphics.drawable.toBitmap
 import coil.compose.AsyncImage
@@ -1051,6 +1055,7 @@ fun HocgScreen(
     var activeTab by rememberSaveable { mutableStateOf(AppBottomTab.SEARCH) }
     var showingOcrScanner by rememberSaveable { mutableStateOf(false) }
     var ocrCloseDropdownSignal by rememberSaveable { mutableStateOf(0) }
+    var ocrOpenDropdownSignal by rememberSaveable { mutableStateOf(0) }
     var showDeckList by remember { mutableStateOf(false) }
     var showDeckEditor by remember { mutableStateOf(false) }
     var deckListReturnToEditor by remember { mutableStateOf(false) }
@@ -1187,6 +1192,19 @@ fun HocgScreen(
         contract = ActivityResultContracts.StartActivityForResult(),
     ) {
         viewModel.onInstallPermissionResult()
+    }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.onAppForegrounded()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
     }
 
     LaunchedEffect(Unit) {
@@ -1768,8 +1786,8 @@ fun HocgScreen(
 
     if (showingOcrScanner) {
         CardOcrScannerDialog(
-            onResolveOcrText = { rawText, allowNameFallback ->
-                viewModel.resolveOcrText(rawText, allowNameFallback)
+            onMatchOcrText = { rawText, isPhotoPick ->
+                viewModel.matchOcrText(rawText, isPhotoPick)
             },
             onCardRecognized = { matched ->
                 showingOcrScanner = false
@@ -1778,6 +1796,14 @@ fun HocgScreen(
                 showDeckEditor = false
                 ocrCloseDropdownSignal += 1
                 viewModel.onOcrCardMatched(matched)
+            },
+            onSearchQueryRecognized = { recognizedQuery ->
+                showingOcrScanner = false
+                activeTab = AppBottomTab.SEARCH
+                showDeckList = false
+                showDeckEditor = false
+                ocrOpenDropdownSignal += 1
+                viewModel.onOcrQueryMatched(recognizedQuery)
             },
             onDismiss = { showingOcrScanner = false },
         )
@@ -2066,6 +2092,7 @@ fun HocgScreen(
                     showingOcrScanner = true
                 },
                 ocrCloseDropdownSignal = ocrCloseDropdownSignal,
+                ocrOpenDropdownSignal = ocrOpenDropdownSignal,
                 onDismissKeyboard = { focusManager.clearFocus() },
                 onSelectPrint = viewModel::onSelectPrint,
                 onSelectIllustration = viewModel::onSelectIllustration,
@@ -2750,6 +2777,7 @@ private fun MobileLayout(
     onSearchModeChanged: (SearchMode) -> Unit,
     onOpenOcrScanner: () -> Unit,
     ocrCloseDropdownSignal: Int,
+    ocrOpenDropdownSignal: Int = 0,
     onDismissKeyboard: () -> Unit,
     onSelectPrint: (Long) -> Unit,
     onSelectIllustration: (String, String) -> Unit,
@@ -2764,6 +2792,12 @@ private fun MobileLayout(
     LaunchedEffect(ocrCloseDropdownSignal) {
         if (ocrCloseDropdownSignal > 0) {
             dropdownExpanded = false
+        }
+    }
+
+    LaunchedEffect(ocrOpenDropdownSignal) {
+        if (ocrOpenDropdownSignal > 0) {
+            dropdownExpanded = true
         }
     }
 
@@ -2934,9 +2968,16 @@ private fun MobileLayout(
         UpdateStatusBlock(state)
         HorizontalDivider()
 
-        if (state.searchQuery.isNotBlank() || state.results.isNotEmpty()) {
+        val hasSearchArea = state.searchQuery.isNotBlank() || state.results.isNotEmpty()
+        val showListOnly = state.selectedPrintId == null && hasSearchArea
+
+        if (hasSearchArea) {
             Surface(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = if (showListOnly && dropdownExpanded) {
+                    Modifier.fillMaxWidth().weight(1f)
+                } else {
+                    Modifier.fillMaxWidth()
+                },
                 shape = RoundedCornerShape(12.dp),
                 color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
@@ -2995,7 +3036,13 @@ private fun MobileLayout(
                                 modifier = Modifier.padding(vertical = 8.dp),
                             )
                         } else {
-                            Box(modifier = Modifier.fillMaxWidth().height(200.dp)) {
+                            Box(
+                                modifier = if (showListOnly) {
+                                    Modifier.fillMaxWidth().weight(1f)
+                                } else {
+                                    Modifier.fillMaxWidth().height(200.dp)
+                                },
+                            ) {
                                 ResultsList(
                                     state = state,
                                     onSelect = onPickCard,
@@ -3007,95 +3054,38 @@ private fun MobileLayout(
                     }
                 }
             }
-            HorizontalDivider(thickness = if (dropdownExpanded) 2.dp else 1.dp)
+            if (!showListOnly) {
+                HorizontalDivider(thickness = if (dropdownExpanded) 2.dp else 1.dp)
+            }
         }
 
-        Column(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth()
-                .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            if (state.selectedPrintId == null) {
-                Panel(modifier = Modifier.fillMaxWidth()) {
-                    Text(
-                        text = if (state.searchQuery.isNotBlank() && state.results.isEmpty()) {
-                            "검색 조건에 맞는 카드가 없습니다."
-                        } else {
-                            "상단 검색창에서 카드번호·이름·태그를 검색하세요."
-                        },
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.outline,
-                    )
-                }
-            } else {
-                if (state.imageCollapsed) {
+        if (!showListOnly) {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (state.selectedPrintId == null) {
                     Panel(modifier = Modifier.fillMaxWidth()) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.Top,
-                        ) {
-                            Column(
-                                modifier = Modifier.weight(1f).padding(end = 8.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                if (state.selectedCardNumber.isNotBlank()) {
-                                    Box(
-                                        modifier = Modifier
-                                            .background(MaterialTheme.colorScheme.secondaryContainer, RoundedCornerShape(8.dp))
-                                            .padding(horizontal = 8.dp, vertical = 3.dp),
-                                    ) {
-                                        Text(
-                                            text = state.selectedCardNumber,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            fontWeight = FontWeight.SemiBold,
-                                        )
-                                    }
-                                }
-                                Text(
-                                    text = selectedDisplayName,
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.Bold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                            ModernActionButton(
-                                text = "펼치기",
-                                onClick = onToggleImagePanel,
-                                modifier = Modifier.widthIn(min = 64.dp),
-                            )
-                        }
+                        Text(
+                            text = "상단 검색창에서 카드번호·이름·태그를 검색하세요.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.outline,
+                        )
                     }
                 } else {
-                    Panel(modifier = Modifier.fillMaxWidth()) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            verticalAlignment = Alignment.Top,
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .width(132.dp)
-                                    .height(185.dp)
-                                    .clip(RoundedCornerShape(8.dp)),
+                    if (state.imageCollapsed) {
+                        Panel(modifier = Modifier.fillMaxWidth()) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.Top,
                             ) {
-                                ImagePanel(
-                                    imageState = state.imageState,
-                                    onTap = { imageExpanded = true },
-                                    onSwipeRarity = selectAdjacentRarity,
-                                )
-                            }
-                            Column(
-                                modifier = Modifier.weight(1f),
-                                verticalArrangement = Arrangement.spacedBy(10.dp),
-                            ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.Top,
+                                Column(
+                                    modifier = Modifier.weight(1f).padding(end = 8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
                                 ) {
                                     if (state.selectedCardNumber.isNotBlank()) {
                                         Box(
@@ -3109,46 +3099,112 @@ private fun MobileLayout(
                                                 fontWeight = FontWeight.SemiBold,
                                             )
                                         }
-                                    } else {
-                                        Spacer(modifier = Modifier.width(1.dp))
                                     }
-                                    ModernActionButton(
-                                        text = "접기",
-                                        onClick = onToggleImagePanel,
-                                        modifier = Modifier.widthIn(min = 64.dp),
+                                    Text(
+                                        text = selectedDisplayName,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
                                     )
                                 }
-                                Text(
-                                    text = selectedDisplayName,
-                                    style = MaterialTheme.typography.titleMedium,
-                                    fontWeight = FontWeight.Bold,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                SearchRaritySelector(
-                                    selectedRarity = state.selectedRarity,
-                                    illustrations = state.selectedIllustrations,
-                                    fallbackImageUrl = state.selectedImageUrl,
-                                    onSelect = onSelectIllustration,
+                                ModernActionButton(
+                                    text = "펼치기",
+                                    onClick = onToggleImagePanel,
+                                    modifier = Modifier.widthIn(min = 64.dp),
                                 )
                             }
                         }
+                    } else {
+                        Panel(modifier = Modifier.fillMaxWidth()) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                verticalAlignment = Alignment.Top,
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .width(132.dp)
+                                        .height(185.dp)
+                                        .clip(RoundedCornerShape(8.dp)),
+                                ) {
+                                    ImagePanel(
+                                        imageState = state.imageState,
+                                        onTap = { imageExpanded = true },
+                                        onSwipeRarity = selectAdjacentRarity,
+                                    )
+                                }
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.Top,
+                                    ) {
+                                        if (state.selectedCardNumber.isNotBlank()) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .background(MaterialTheme.colorScheme.secondaryContainer, RoundedCornerShape(8.dp))
+                                                    .padding(horizontal = 8.dp, vertical = 3.dp),
+                                            ) {
+                                                Text(
+                                                    text = state.selectedCardNumber,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                )
+                                            }
+                                        } else {
+                                            Spacer(modifier = Modifier.width(1.dp))
+                                        }
+                                        ModernActionButton(
+                                            text = "접기",
+                                            onClick = onToggleImagePanel,
+                                            modifier = Modifier.widthIn(min = 64.dp),
+                                        )
+                                    }
+                                    Text(
+                                        text = selectedDisplayName,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    SearchRaritySelector(
+                                        selectedRarity = state.selectedRarity,
+                                        illustrations = state.selectedIllustrations,
+                                        fallbackImageUrl = state.selectedImageUrl,
+                                        onSelect = onSelectIllustration,
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    HorizontalDivider()
+                    Text("카드 효과", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                    Panel(modifier = Modifier.fillMaxWidth()) {
+                        DetailPanel(
+                            koText = state.detailKoText,
+                            jaText = state.detailJaText,
+                            detailLoading = state.detailLoading,
+                            preferredLanguage = preferredLanguage,
+                            scrollable = false,
+                            multiWordTags = multiWordTags,
+                        )
                     }
                 }
-
-                HorizontalDivider()
-                Text("카드 효과", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                Panel(modifier = Modifier.fillMaxWidth()) {
-                    DetailPanel(
-                        koText = state.detailKoText,
-                        jaText = state.detailJaText,
-                        detailLoading = state.detailLoading,
-                        preferredLanguage = preferredLanguage,
-                        scrollable = false,
-                        multiWordTags = multiWordTags,
-                    )
-                }
             }
+        } else if (!dropdownExpanded) {
+            Panel(modifier = Modifier.fillMaxWidth()) {
+                Text(
+                    text = "목록을 펼쳐 카드를 선택하면 상세 정보가 표시됩니다.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.outline,
+                )
+            }
+            Spacer(modifier = Modifier.weight(1f))
         }
 
 

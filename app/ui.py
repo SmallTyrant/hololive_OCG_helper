@@ -1542,11 +1542,10 @@ def launch_app(db_path: str) -> None:
                     results_state["rows"] = query_exact(conn, query)
                 else:
                     results_state["rows"] = query_suggest(conn, query)
+                # 검색 시에는 목록만 노출하고, 상세는 목록에서 카드를 직접 선택해야 표시합니다.
                 render_result_list()
-                if results_state["rows"]:
-                    show_detail(results_state["rows"][0]["print_id"])
-                else:
-                    clear_selection()
+                clear_selection()
+                build_layout(force=True)
             except Exception as ex:
                 message = f"검색 실패: {ex}"
                 append_log(f"[ERROR] {message}")
@@ -3058,6 +3057,7 @@ def launch_app(db_path: str) -> None:
 
                 body_items: list[ft.Control] = []
                 has_search_or_results = bool((tf_search.value or "").strip() or results_state["rows"])
+                show_list_only = (not has_selected_card()) and has_search_or_results
                 if has_search_or_results:
                     toggle_chip = ft.Container(
                         content=ft.Text(
@@ -3090,19 +3090,25 @@ def launch_app(db_path: str) -> None:
                         panel_children.extend(
                             [
                                 ft.Divider(height=1),
-                                ft.Container(content=lv, height=200, expand=False),
+                                ft.Container(
+                                    content=lv,
+                                    height=None if show_list_only else 200,
+                                    expand=show_list_only,
+                                ),
                             ]
                         )
                     body_items.append(
                         ft.Container(
-                            content=ft.Column(panel_children, spacing=4, tight=True),
+                            content=ft.Column(panel_children, spacing=4, tight=not show_list_only, expand=show_list_only),
                             padding=8,
                             bgcolor=with_opacity(0.06, COLORS.WHITE),
                             border=ft.border.all(1, with_opacity(0.28, COLORS.BLUE_200)),
                             border_radius=12,
+                            expand=show_list_only and mobile_dropdown_state["open"],
                         )
                     )
-                    body_items.append(ft.Divider(height=2 if mobile_dropdown_state["open"] else 1, thickness=1))
+                    if not show_list_only:
+                        body_items.append(ft.Divider(height=2 if mobile_dropdown_state["open"] else 1, thickness=1))
 
                 if has_selected_card():
                     if image_panel_state["collapsed"]:
@@ -3184,10 +3190,19 @@ def launch_app(db_path: str) -> None:
                             border_radius=10,
                         )
                     )
-                else:
+                elif not show_list_only:
                     body_items.append(
                         ft.Container(
                             content=ft.Text("상단 검색창에서 카드번호·이름·태그를 검색하세요.", color=COLORS.GREY_400),
+                            border=ft.border.all(1, with_opacity(0.15, COLORS.WHITE)),
+                            border_radius=10,
+                            padding=12,
+                        )
+                    )
+                elif not mobile_dropdown_state["open"]:
+                    body_items.append(
+                        ft.Container(
+                            content=ft.Text("목록을 펼쳐 카드를 선택하면 상세 정보가 표시됩니다.", color=COLORS.GREY_400),
                             border=ft.border.all(1, with_opacity(0.15, COLORS.WHITE)),
                             border_radius=10,
                             padding=12,

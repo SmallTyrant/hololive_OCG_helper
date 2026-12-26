@@ -65,6 +65,11 @@ class DbRepository(private val paths: AppPaths) {
         val snapshots: LinkedHashMap<Long, CardSnapshot>,
     )
 
+    private data class OcrIndexCache(
+        val fingerprint: DbFingerprint,
+        val index: CardOcrIndex,
+    )
+
     @Volatile
     private var dbHealthCache: DbHealthCache? = null
 
@@ -73,6 +78,9 @@ class DbRepository(private val paths: AppPaths) {
 
     @Volatile
     private var snapshotCache: SnapshotCache? = null
+
+    @Volatile
+    private var ocrIndexCache: OcrIndexCache? = null
 
     fun needsDbUpdate(): Boolean {
         val fingerprint = dbFingerprint()
@@ -959,11 +967,79 @@ class DbRepository(private val paths: AppPaths) {
         )
     }
 
+    fun loadOcrIndex(): CardOcrIndex? {
+        val fingerprint = dbFingerprint() ?: return null
+        cachedOcrIndex(fingerprint)?.let { return it }
+
+        val built = try {
+            withReadOnlyDb { db ->
+                val hasCardType = tableColumns(db, "prints", fingerprint).contains("card_type")
+                val hasJa = tableExists(db, "card_texts_ja") &&
+                    tableColumns(db, "card_texts_ja", fingerprint).contains("effect_text")
+                val hasKo = tableExists(db, "card_texts_ko")
+                val cardTypeExpr = if (hasCardType) "COALESCE(p.card_type,'') AS card_type" else "'' AS card_type"
+                val jaSelect = if (hasJa) "COALESCE(ja.effect_text,'') AS ja_text" else "'' AS ja_text"
+                val jaJoin = if (hasJa) "LEFT JOIN card_texts_ja ja ON ja.print_id = p.print_id" else ""
+                val koSelect = if (hasKo) "COALESCE(ko.name,'') AS name_ko" else "'' AS name_ko"
+                val koJoin = if (hasKo) "LEFT JOIN card_texts_ko ko ON ko.print_id = p.print_id" else ""
+
+                val rows = db.rawQuery(
+                    """
+                    SELECT
+                        p.print_id,
+                        COALESCE(p.card_number,'') AS card_number,
+                        COALESCE(p.name_ja,'') AS name_ja,
+                        $cardTypeExpr,
+                        $koSelect,
+                        $jaSelect
+                    FROM prints p
+                    $koJoin
+                    $jaJoin
+                    WHERE COALESCE(p.card_number,'') <> ''
+                    ORDER BY p.print_id
+                    """.trimIndent(),
+                    null,
+                ).useCursor { cursor ->
+                    val out = ArrayList<OcrCardCatalogRow>(1500)
+                    while (cursor.moveToNext()) {
+                        out += OcrCardCatalogRow(
+                            printId = cursor.getLongOrZero("print_id"),
+                            cardNumber = cursor.getStringOrEmpty("card_number"),
+                            nameJa = cursor.getStringOrEmpty("name_ja"),
+                            nameKo = cursor.getStringOrEmpty("name_ko"),
+                            cardType = cursor.getStringOrEmpty("card_type"),
+                            jaText = cursor.getStringOrEmpty("ja_text"),
+                        )
+                    }
+                    out
+                }
+                CardOcrMatcher.buildIndex(rows)
+            }
+        } catch (_: Throwable) {
+            null
+        } ?: return null
+
+        storeOcrIndex(fingerprint, built)
+        return built
+    }
+
     @Synchronized
     private fun clearCaches() {
         dbHealthCache = null
         schemaCache = null
         snapshotCache = null
+        ocrIndexCache = null
+    }
+
+    @Synchronized
+    private fun cachedOcrIndex(fingerprint: DbFingerprint): CardOcrIndex? {
+        val cache = ocrIndexCache
+        return if (cache != null && cache.fingerprint == fingerprint) cache.index else null
+    }
+
+    @Synchronized
+    private fun storeOcrIndex(fingerprint: DbFingerprint, index: CardOcrIndex) {
+        ocrIndexCache = OcrIndexCache(fingerprint = fingerprint, index = index)
     }
 
     @Synchronized

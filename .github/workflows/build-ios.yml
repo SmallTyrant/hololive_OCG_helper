@@ -11,14 +11,14 @@ on:
   workflow_dispatch:
     inputs:
       runner:
-        description: 'macOS 러너 선택'
+        description: 'macOS / Xcode 러너 선택 (iOS 27 SDK 기본: xcode-27)'
         required: false
-        default: 'macos-26-intel'
+        default: 'xcode-27'
         type: choice
         options:
-          - macos-26-intel
+          - xcode-27
           - macos-26
-          - macos-15-intel
+          - macos-26-intel
 
 permissions:
   contents: read
@@ -29,8 +29,8 @@ concurrency:
 
 jobs:
   build-and-upload:
-    name: iOS IPA 빌드 및 TestFlight 업로드
-    runs-on: ${{ inputs.runner || 'macos-26-intel' }}
+    name: iOS IPA 빌드 및 TestFlight 업로드 (iOS 27 SDK)
+    runs-on: ${{ inputs.runner || 'xcode-27' }}
     timeout-minutes: 35
 
     steps:
@@ -51,17 +51,46 @@ jobs:
             exit 1
           fi
 
-      - name: 최신 Xcode 선택 및 SDK 확인
+      - name: Xcode 27 선택 및 iOS 27 SDK 검증
         run: |
           set -euo pipefail
           echo "설치된 Xcode 목록:"
-          ls -d /Applications/Xcode*.app || true
-          LATEST_XCODE="$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -n 1 || true)"
-          if [ -n "$LATEST_XCODE" ]; then
-            sudo xcode-select -s "$LATEST_XCODE/Contents/Developer"
+          ls -ld /Applications/Xcode*.app || true
+
+          BEST_XCODE=""
+          BEST_VER=""
+          for app in /Applications/Xcode*.app; do
+            [ -d "$app" ] || continue
+            PLIST="$app/Contents/Info.plist"
+            [ -f "$PLIST" ] || continue
+            VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PLIST" 2>/dev/null || true)"
+            [ -n "$VER" ] || continue
+            echo "  - $app (Xcode $VER)"
+            if [ -z "$BEST_VER" ] || [ "$(printf '%s\n%s\n' "$BEST_VER" "$VER" | sort -V | tail -n 1)" = "$VER" ]; then
+              BEST_VER="$VER"
+              BEST_XCODE="$app"
+            fi
+          done
+
+          if [ -n "$BEST_XCODE" ]; then
+            echo "선택된 최신 Xcode: $BEST_XCODE (Xcode $BEST_VER)"
+            sudo xcode-select -s "$BEST_XCODE/Contents/Developer"
           fi
+
           xcodebuild -version
-          xcodebuild -showsdks | grep -E "iphoneos" || true
+          IOS_SDKS="$(xcodebuild -showsdks | grep -E 'iphoneos' || true)"
+          echo "$IOS_SDKS"
+
+          IOS_SDK_ID="$(echo "$IOS_SDKS" | grep -oE 'iphoneos[0-9]+(\.[0-9]+)?' | sort -V | tail -n 1 || true)"
+          echo "감지된 iOS SDK: ${IOS_SDK_ID:-없음}"
+          IOS_SDK_MAJOR="${IOS_SDK_ID#iphoneos}"
+          IOS_SDK_MAJOR="${IOS_SDK_MAJOR%%.*}"
+          if [ -z "$IOS_SDK_MAJOR" ] || [ "$IOS_SDK_MAJOR" -lt 27 ]; then
+            echo "❌ iOS 27 이상 SDK가 필요합니다. 현재 SDK: ${IOS_SDK_ID:-없음} (xcode-27 러너를 사용해 주세요)"
+            exit 1
+          fi
+          echo "ios_sdk_id=$IOS_SDK_ID" >> "$GITHUB_ENV"
+          echo "xcode_version=$(xcodebuild -version | tr '\n' ' ' | xargs)" >> "$GITHUB_ENV"
 
       - name: 버전 및 빌드 번호 로드
         id: version
@@ -103,6 +132,7 @@ jobs:
             -project HocgNative.xcodeproj \
             -scheme HocgNative \
             -configuration Release \
+            -sdk "$ios_sdk_id" \
             -archivePath build/HocgNative.xcarchive \
             -destination "generic/platform=iOS" \
             DEVELOPMENT_TEAM="$DEVELOPMENT_TEAM" \
@@ -190,6 +220,8 @@ jobs:
             echo "## iOS TestFlight 업로드 완료"
             echo ""
             echo "- version: ${{ steps.version.outputs.marketing_version }} (build ${{ steps.version.outputs.build_number }})"
+            echo "- Xcode: ${xcode_version}"
+            echo "- SDK: ${ios_sdk_id}"
             echo "- IPA: $(basename "$ipa_path")"
           } >> "$GITHUB_STEP_SUMMARY"
 

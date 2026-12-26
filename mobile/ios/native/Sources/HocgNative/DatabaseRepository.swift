@@ -51,10 +51,16 @@ final class DatabaseRepository {
         var lru: [Int64] = []
     }
 
+    private struct OcrIndexCache {
+        let fingerprint: DbFingerprint
+        let index: CardOcrIndex
+    }
+
     private let cacheLock = NSLock()
     private var dbHealthCache: DbHealthCache?
     private var schemaCache: SchemaCache?
     private var snapshotCache: SnapshotCache?
+    private var ocrIndexCache: OcrIndexCache?
 
     private let snapshotCacheLimit = 256
 
@@ -879,11 +885,93 @@ final class DatabaseRepository {
         return DbFingerprint(path: path, size: size, modifiedAt: modifiedAt)
     }
 
+    func loadOcrIndex() -> CardOcrIndex? {
+        guard let fingerprint = dbFingerprint(path: paths.dbURL.path) else {
+            return nil
+        }
+        if let cached = cachedOcrIndex(for: fingerprint) {
+            return cached
+        }
+
+        let built: CardOcrIndex?
+        do {
+            built = try withSQLite(path: paths.dbURL.path, readOnly: true) { db in
+                let printCols = try tableColumns(db: db, table: "prints", fingerprint: fingerprint)
+                let hasCardType = printCols.contains("card_type")
+                let hasJa = ((try? tableExists(db: db, table: "card_texts_ja")) ?? false)
+                    && ((try? tableColumns(db: db, table: "card_texts_ja", fingerprint: fingerprint).contains("effect_text")) ?? false)
+                let hasKo = (try? tableExists(db: db, table: "card_texts_ko")) ?? false
+
+                let cardTypeExpr = hasCardType ? "COALESCE(p.card_type,'')" : "''"
+                let koSelect = hasKo ? "COALESCE(ko.name,'')" : "''"
+                let koJoin = hasKo ? "LEFT JOIN card_texts_ko ko ON ko.print_id = p.print_id" : ""
+                let jaSelect = hasJa ? "COALESCE(ja.effect_text,'')" : "''"
+                let jaJoin = hasJa ? "LEFT JOIN card_texts_ja ja ON ja.print_id = p.print_id" : ""
+
+                let sql = """
+                SELECT
+                    p.print_id,
+                    COALESCE(p.card_number,''),
+                    COALESCE(p.name_ja,''),
+                    \(cardTypeExpr),
+                    \(koSelect),
+                    \(jaSelect)
+                FROM prints p
+                \(koJoin)
+                \(jaJoin)
+                WHERE COALESCE(p.card_number,'') <> ''
+                ORDER BY p.print_id
+                """
+                let stmt = try sqlitePrepare(db: db, sql: sql)
+                defer { sqlite3_finalize(stmt) }
+
+                var rows: [OcrCardCatalogRow] = []
+                rows.reserveCapacity(1500)
+                while sqlite3_step(stmt) == SQLITE_ROW {
+                    rows.append(
+                        OcrCardCatalogRow(
+                            printId: sqliteColumnInt64(stmt, index: 0),
+                            cardNumber: sqliteColumnString(stmt, index: 1),
+                            nameJa: sqliteColumnString(stmt, index: 2),
+                            nameKo: sqliteColumnString(stmt, index: 4),
+                            cardType: sqliteColumnString(stmt, index: 3),
+                            jaText: sqliteColumnString(stmt, index: 5)
+                        )
+                    )
+                }
+                return CardOcrMatcher.buildIndex(rows: rows)
+            }
+        } catch {
+            built = nil
+        }
+
+        if let built {
+            storeOcrIndex(built, for: fingerprint)
+        }
+        return built
+    }
+
     private func clearCaches() {
         cacheLock.lock()
         dbHealthCache = nil
         schemaCache = nil
         snapshotCache = nil
+        ocrIndexCache = nil
+        cacheLock.unlock()
+    }
+
+    private func cachedOcrIndex(for fingerprint: DbFingerprint) -> CardOcrIndex? {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        guard let cache = ocrIndexCache, cache.fingerprint == fingerprint else {
+            return nil
+        }
+        return cache.index
+    }
+
+    private func storeOcrIndex(_ index: CardOcrIndex, for fingerprint: DbFingerprint) {
+        cacheLock.lock()
+        ocrIndexCache = OcrIndexCache(fingerprint: fingerprint, index: index)
         cacheLock.unlock()
     }
 

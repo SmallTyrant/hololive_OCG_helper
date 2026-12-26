@@ -17,6 +17,9 @@ struct ReleaseDbInfo {
     let createdAt: String
 }
 
+/// iOS 업데이트 저장소
+/// - 정책: iOS 앱 바이너리 업데이트는 TestFlight로 배포되므로 GitHub 앱 신버전(APK/IPA) 업데이트 팝업을 절대 확인하거나 노출하지 않습니다.
+/// - 본 저장소는 오직 GitHub Releases의 `DB` 태그(`hololive_ocg.sqlite`) 데이터 업데이트만 조회·다운로드합니다.
 final class UpdateRepository {
 
     func latestReleaseDbInfo() async throws -> ReleaseDbInfo {

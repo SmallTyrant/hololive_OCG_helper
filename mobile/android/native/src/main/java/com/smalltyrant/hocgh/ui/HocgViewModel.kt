@@ -2,6 +2,7 @@ package com.smalltyrant.hocgh.ui
 
 import android.app.Application
 import android.content.pm.PackageManager
+import android.os.SystemClock
 import java.io.File
 import java.util.Locale
 import androidx.compose.runtime.getValue
@@ -12,6 +13,8 @@ import androidx.lifecycle.viewModelScope
 import com.smalltyrant.hocgh.data.AppPaths
 import com.smalltyrant.hocgh.data.CardOcrMatcher
 import com.smalltyrant.hocgh.data.DbRepository
+import com.smalltyrant.hocgh.data.OcrMatchResult
+import com.smalltyrant.hocgh.data.OcrScoredCandidate
 import com.smalltyrant.hocgh.data.formatIsoDateOrNull
 import com.smalltyrant.hocgh.data.ImageRepository
 import com.smalltyrant.hocgh.data.ReleaseApkInfo
@@ -81,11 +84,35 @@ class HocgViewModel(application: Application) : AndroidViewModel(application) {
     private var detailJob: Job? = null
     private var prefetchJob: Job? = null
     private var remotePromptMarker: String? = null
-    private var appUpdatePromptShown = false
+    private var lastPromptedAppVersionMarker: String? = null
+    private var bootstrapCompleted = false
+    private var appUpdateCheckInFlight = false
+    private var dbUpdateCheckInFlight = false
+    private var lastAutoUpdateCheckElapsedMs = 0L
 
     init {
         viewModelScope.launch {
             bootstrap()
+        }
+    }
+
+    /**
+     * 백그라운드에서 포그라운드(ON_RESUME)로 복귀할 때 새 앱(APK) 및 DB 업데이트를 확인합니다.
+     */
+    fun onAppForegrounded() {
+        if (!bootstrapCompleted || state.updateRunning || state.appUpdateDownloading) {
+            return
+        }
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastAutoUpdateCheckElapsedMs < 15_000L) {
+            return
+        }
+        lastAutoUpdateCheckElapsedMs = now
+        if (state.appUpdateDialog == null) {
+            checkAppUpdate(manual = false)
+        }
+        if (state.updateDialog == null) {
+            checkRemoteUpdateOnce()
         }
     }
 
@@ -108,14 +135,35 @@ class HocgViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     suspend fun resolveOcrText(rawText: String, allowNameFallback: Boolean): PrintRow? {
+        return matchOcrText(rawText = rawText, isPhotoPick = allowNameFallback).autoMatched
+    }
+
+    suspend fun matchOcrText(rawText: String, isPhotoPick: Boolean): OcrMatchResult {
         return withContext(Dispatchers.IO) {
-            if (dbRepository.needsDbUpdate()) return@withContext null
-            CardOcrMatcher.resolveCard(
+            if (dbRepository.needsDbUpdate()) {
+                return@withContext OcrMatchResult(autoMatched = null, candidates = emptyList())
+            }
+            val index = dbRepository.loadOcrIndex()
+            if (index != null) {
+                val indexedResult = index.match(rawText = rawText, isPhotoPick = isPhotoPick)
+                if (indexedResult.autoMatched != null || indexedResult.candidates.isNotEmpty()) {
+                    return@withContext indexedResult
+                }
+            }
+            val fallback = CardOcrMatcher.resolveCard(
                 rawText = rawText,
-                allowNameFallback = allowNameFallback,
+                allowNameFallback = isPhotoPick,
                 exactLookup = { q -> dbRepository.queryExact(q, limit = 10) },
                 suggestLookup = { q -> dbRepository.querySuggest(q, limit = 10) },
             )
+            if (fallback != null) {
+                OcrMatchResult(
+                    autoMatched = fallback,
+                    candidates = listOf(OcrScoredCandidate(row = fallback, score = 100)),
+                )
+            } else {
+                OcrMatchResult(autoMatched = null, candidates = emptyList())
+            }
         }
     }
 
@@ -132,6 +180,18 @@ class HocgViewModel(application: Application) : AndroidViewModel(application) {
         showDetail(row.printId)
         val label = row.nameKo.ifBlank { row.nameJa }.ifBlank { row.cardNumber }
         pushToast("카드 인식: ${row.cardNumber} ($label)")
+    }
+
+    fun onOcrQueryMatched(query: String) {
+        val trimmed = query.trim()
+        if (trimmed.isEmpty()) return
+        state = state.copy(
+            searchQuery = trimmed,
+            searchMode = SearchMode.PARTIAL,
+            persistentMessage = null,
+        )
+        refreshList()
+        pushToast("카드 검색: $trimmed")
     }
 
     fun onToggleImagePanel() {
@@ -335,6 +395,9 @@ class HocgViewModel(application: Application) : AndroidViewModel(application) {
                 multiWordTags = withContext(Dispatchers.IO) {
                     dbRepository.loadMultiWordTags()
                 }
+                viewModelScope.launch(Dispatchers.IO) {
+                    dbRepository.loadOcrIndex()
+                }
                 refreshList()
             } catch (ex: Throwable) {
                 val message = "DB 갱신 실패: ${ex.message ?: ex.javaClass.simpleName}"
@@ -349,6 +412,8 @@ class HocgViewModel(application: Application) : AndroidViewModel(application) {
                 }
             } finally {
                 state = state.copy(updateRunning = false)
+                bootstrapCompleted = true
+                lastAutoUpdateCheckElapsedMs = SystemClock.elapsedRealtime()
             }
         }
     }
@@ -437,6 +502,7 @@ class HocgViewModel(application: Application) : AndroidViewModel(application) {
         val missing = withContext(Dispatchers.IO) { dbRepository.needsDbUpdate() }
 
         if (missing) {
+            lastAutoUpdateCheckElapsedMs = SystemClock.elapsedRealtime()
             checkAppUpdateOnce()
             // DB 파일이 없거나 스키마가 유효하지 않으면 자동으로 다운로드 시작.
             // 사용자가 수동으로 메뉴를 찾아야 하는 불편함 제거.
@@ -449,8 +515,13 @@ class HocgViewModel(application: Application) : AndroidViewModel(application) {
         multiWordTags = withContext(Dispatchers.IO) {
             dbRepository.loadMultiWordTags()
         }
+        viewModelScope.launch(Dispatchers.IO) {
+            dbRepository.loadOcrIndex()
+        }
 
         refreshList()
+        bootstrapCompleted = true
+        lastAutoUpdateCheckElapsedMs = SystemClock.elapsedRealtime()
         checkAppUpdateOnce()
         checkRemoteUpdateOnce()
     }
@@ -508,37 +579,27 @@ class HocgViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
 
-            val selectedBefore = state.selectedPrintId
-
+            // 검색 시에는 목록만 노출하고, 상세는 사용자가 목록에서 직접 카드를 선택할 때 표시합니다.
+            detailJob?.cancel()
             state = state.copy(
                 results = rows,
                 persistentMessage = null,
+                selectedPrintId = null,
+                selectedCardNumber = "",
+                selectedImageUrl = "",
+                selectedFallbackImageUrl = "",
+                selectedRarity = "",
+                selectedIllustrations = emptyList(),
+                detailKoText = "",
+                detailJaText = "",
+                detailLoading = false,
+                imageState = ImageState.Placeholder("카드를 검색 후 선택하면 이미지가 표시됩니다."),
             )
 
-            if (selectedBefore != null && rows.any { it.printId == selectedBefore }) {
-                showDetail(selectedBefore)
-                prefetchCardDetails(rows = rows, excludingPrintId = selectedBefore)
-                return@launch
-            }
-
-            val first = rows.firstOrNull()
-            if (first == null) {
+            if (rows.isEmpty()) {
                 prefetchJob?.cancel()
-                state = state.copy(
-                    selectedPrintId = null,
-                    selectedCardNumber = "",
-                    selectedImageUrl = "",
-                    selectedFallbackImageUrl = "",
-                    selectedRarity = "",
-                    selectedIllustrations = emptyList(),
-                    detailKoText = "",
-                    detailJaText = "",
-                    detailLoading = false,
-                    imageState = ImageState.Placeholder("카드를 검색 후 선택하면 이미지가 표시됩니다."),
-                )
             } else {
-                showDetail(first.printId)
-                prefetchCardDetails(rows = rows, excludingPrintId = first.printId)
+                prefetchCardDetails(rows = rows, excludingPrintId = null)
             }
         }
     }
@@ -651,9 +712,6 @@ class HocgViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun checkAppUpdateOnce() {
-        if (appUpdatePromptShown) {
-            return
-        }
         checkAppUpdate(manual = false)
     }
 
@@ -670,111 +728,132 @@ class HocgViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun checkAppUpdate(manual: Boolean) {
+        if (!manual && appUpdateCheckInFlight) {
+            return
+        }
         viewModelScope.launch {
-            val application = getApplication<Application>()
-            val localPackageInfo = runCatching {
-                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
-                    application.packageManager.getPackageInfo(
-                        application.packageName,
-                        PackageManager.PackageInfoFlags.of(0),
-                    )
+            if (!manual) {
+                appUpdateCheckInFlight = true
+            }
+            try {
+                val application = getApplication<Application>()
+                val localPackageInfo = runCatching {
+                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                        application.packageManager.getPackageInfo(
+                            application.packageName,
+                            PackageManager.PackageInfoFlags.of(0),
+                        )
+                    } else {
+                        @Suppress("DEPRECATION")
+                        application.packageManager.getPackageInfo(application.packageName, 0)
+                    }
+                }.getOrNull() ?: return@launch
+
+                val localCode = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+                    localPackageInfo.longVersionCode
                 } else {
                     @Suppress("DEPRECATION")
-                    application.packageManager.getPackageInfo(application.packageName, 0)
+                    localPackageInfo.versionCode.toLong()
                 }
-            }.getOrNull() ?: return@launch
+                val localName = localPackageInfo.versionName.orEmpty()
 
-            val localCode = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
-                localPackageInfo.longVersionCode
-            } else {
-                @Suppress("DEPRECATION")
-                localPackageInfo.versionCode.toLong()
-            }
-            val localName = localPackageInfo.versionName.orEmpty()
-
-            val remoteInfo = withContext(Dispatchers.IO) {
-                runCatching { updateRepository.fetchLatestApkInfo() }
-            }.getOrElse {
-                if (manual) {
-                    pushToast("앱 업데이트 확인 실패: 네트워크 연결을 확인해 주세요.")
+                val remoteInfo = withContext(Dispatchers.IO) {
+                    runCatching { updateRepository.fetchLatestApkInfo() }
+                }.getOrElse {
+                    if (manual) {
+                        pushToast("앱 업데이트 확인 실패: 네트워크 연결을 확인해 주세요.")
+                    }
+                    return@launch
                 }
-                return@launch
-            }
 
-            val hasNewerUpdate = remoteInfo.versionCode > localCode ||
-                (remoteInfo.versionCode == localCode && isNewerVersionName(remoteInfo.versionName, localName))
+                val hasNewerUpdate = remoteInfo.versionCode > localCode ||
+                    (remoteInfo.versionCode == localCode && isNewerVersionName(remoteInfo.versionName, localName))
 
-            if (!hasNewerUpdate) {
-                if (manual) {
-                    pushToast("현재 최신 버전입니다 (v${localName})")
+                if (!hasNewerUpdate) {
+                    if (manual) {
+                        pushToast("현재 최신 버전입니다 (v${localName})")
+                    }
+                    return@launch
                 }
-                return@launch
-            }
 
-            appUpdatePromptShown = true
-            state = state.copy(
-                appUpdateDialog = AppUpdateDialogState(
-                    localVersionName = localName,
-                    localVersionCode = localCode,
-                    remoteVersionName = remoteInfo.versionName,
-                    remoteVersionCode = remoteInfo.versionCode,
-                    downloadUrl = remoteInfo.assetUrl,
-                    apkSha256 = remoteInfo.apkSha256,
-                ),
-            )
-            pushToast(APP_UPDATE_AVAILABLE_TOAST)
+                val versionMarker = "${remoteInfo.versionCode}:${remoteInfo.versionName}"
+                if (!manual && lastPromptedAppVersionMarker == versionMarker) {
+                    return@launch
+                }
+
+                lastPromptedAppVersionMarker = versionMarker
+                state = state.copy(
+                    appUpdateDialog = AppUpdateDialogState(
+                        localVersionName = localName,
+                        localVersionCode = localCode,
+                        remoteVersionName = remoteInfo.versionName,
+                        remoteVersionCode = remoteInfo.versionCode,
+                        downloadUrl = remoteInfo.assetUrl,
+                        apkSha256 = remoteInfo.apkSha256,
+                    ),
+                )
+                pushToast(APP_UPDATE_AVAILABLE_TOAST)
+            } finally {
+                if (!manual) {
+                    appUpdateCheckInFlight = false
+                }
+            }
         }
     }
 
     private fun checkRemoteUpdateOnce() {
+        if (dbUpdateCheckInFlight) {
+            return
+        }
         viewModelScope.launch {
-            val dbPath = state.dbPath.trim()
-            if (dbPath.isEmpty()) {
-                return@launch
+            dbUpdateCheckInFlight = true
+            try {
+                val dbPath = state.dbPath.trim()
+                if (dbPath.isEmpty()) {
+                    return@launch
+                }
+
+                val localDateDeferred = async(Dispatchers.IO) { dbRepository.localDbDate() }
+                val localDigestDeferred = async(Dispatchers.IO) { dbRepository.localDbDigest() }
+                val remoteInfo = withContext(Dispatchers.IO) {
+                    runCatching { updateRepository.getLatestReleaseDbInfo() }.getOrNull()
+                } ?: return@launch
+
+                val remoteDate = formatIsoDateOrNull(
+                    remoteInfo.assetUpdatedAt.ifEmpty {
+                        remoteInfo.publishedAt.ifEmpty { remoteInfo.createdAt }
+                    },
+                ) ?: return@launch
+                val remoteDigest = remoteInfo.assetDigest.ifBlank { null }
+                val localDate = localDateDeferred.await()
+                val localDigest = localDigestDeferred.await()
+                val remoteMarker = remoteDigest ?: remoteInfo.assetUpdatedAt.ifEmpty { remoteDate }
+
+                val needsPrompt = if (!remoteDigest.isNullOrBlank()) {
+                    remoteDigest != localDigest
+                } else {
+                    remoteDate != localDate
+                }
+
+                if (!needsPrompt) {
+                    return@launch
+                }
+                if (remotePromptMarker == remoteMarker) {
+                    return@launch
+                }
+
+                remotePromptMarker = remoteMarker
+                state = state.copy(
+                    updateDialog = UpdateDialogState(
+                        localDate = localDate,
+                        remoteDate = remoteDate,
+                        localDigest = localDigest,
+                        remoteDigest = remoteDigest,
+                    ),
+                )
+            } finally {
+                dbUpdateCheckInFlight = false
             }
-
-            val localDateDeferred = async(Dispatchers.IO) { dbRepository.localDbDate() }
-            val localDigestDeferred = async(Dispatchers.IO) { dbRepository.localDbDigest() }
-            val remoteInfo = withContext(Dispatchers.IO) {
-                runCatching { updateRepository.getLatestReleaseDbInfo() }.getOrNull()
-            } ?: return@launch
-
-            val remoteDate = formatIsoDateOrNull(
-                remoteInfo.assetUpdatedAt.ifEmpty {
-                    remoteInfo.publishedAt.ifEmpty { remoteInfo.createdAt }
-                },
-            ) ?: return@launch
-            val remoteDigest = remoteInfo.assetDigest.ifBlank { null }
-            val localDate = localDateDeferred.await()
-            val localDigest = localDigestDeferred.await()
-            val remoteMarker = remoteDigest ?: remoteInfo.assetUpdatedAt.ifEmpty { remoteDate }
-
-            val needsPrompt = if (!remoteDigest.isNullOrBlank()) {
-                remoteDigest != localDigest
-            } else {
-                remoteDate != localDate
-            }
-
-            if (!needsPrompt) {
-                return@launch
-            }
-            if (remotePromptMarker == remoteMarker) {
-                return@launch
-            }
-
-            if (state.appUpdateDialog != null) {
-                return@launch
-            }
-
-            remotePromptMarker = remoteMarker
-            state = state.copy(
-                updateDialog = UpdateDialogState(
-                    localDate = localDate,
-                    remoteDate = remoteDate,
-                    localDigest = localDigest,
-                    remoteDigest = remoteDigest,
-                ),
-            )
         }
     }
 
