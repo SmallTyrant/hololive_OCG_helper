@@ -1158,10 +1158,10 @@ final class DatabaseRepository {
         }
 
         let normalized = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let tagLine = tags.joined(separator: " ")
         if normalized.isEmpty {
-            return "\(sectionLabel)\n\(tagLine)"
+            return ""
         }
+        let tagLine = tags.joined(separator: " ")
         return "\(normalized)\n\(sectionLabel)\n\(tagLine)"
     }
 

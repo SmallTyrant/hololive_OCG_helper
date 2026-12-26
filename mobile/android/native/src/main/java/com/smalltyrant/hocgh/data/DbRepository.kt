@@ -739,12 +739,11 @@ class DbRepository(private val paths: AppPaths) {
         }
 
         val normalized = text.trim()
-        val tagLine = tags.joinToString(" ")
-        return if (normalized.isEmpty()) {
-            "$sectionLabel\n$tagLine"
-        } else {
-            "$normalized\n$sectionLabel\n$tagLine"
+        if (normalized.isEmpty()) {
+            return ""
         }
+        val tagLine = tags.joinToString(" ")
+        return "$normalized\n$sectionLabel\n$tagLine"
     }
 
     /** "rarity|manage_id_jp|image_url;;..." 형식의 CSV를 IllustrationOption 리스트로 파싱 */

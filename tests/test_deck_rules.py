@@ -94,26 +94,29 @@ class DeckRulesTests(unittest.TestCase):
         with closing(sqlite3.connect(ASSETS_DB.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
             conn.row_factory = sqlite3.Row
             cards = list_cards_for_deck(conn)
-            self.assertGreaterEqual(len(cards), 1382)
+            self.assertGreaterEqual(len(cards), 1529)
             by_number = {row["card_number"].upper(): row for row in cards}
 
-            for num in ("HYS01-001", "HYS01-002", "HYS01-003", "HYS01-004"):
+            for num in ("HYS01-001", "HYS01-002", "HYS01-003", "HYS01-004", "HBD24-067", "HBP10-001", "HBP10-006", "HSD20-001", "HSD21-001"):
                 card = by_number[num]
                 self.assertTrue(is_oshi_card(card), num)
                 self.assertFalse(is_yell_card(card), num)
                 self.assertEqual(max_per_card_limit(card), 1, num)
 
-            for num in ("HY01-001", "HY02-001", "HY03-001", "HY04-001", "HY05-001", "HY06-012"):
+            for num in ("HY01-001", "HY01-016", "HY01-021", "HY02-001", "HY03-001", "HY04-001", "HY05-001", "HY06-012", "HY06-013", "HY06-016"):
                 card = by_number[num]
                 self.assertFalse(is_oshi_card(card), num)
                 self.assertTrue(is_yell_card(card), num)
                 self.assertEqual(max_per_card_limit(card), 50, num)
 
-            for num in ("HBP02-084", "HBP05-016", "HBP05-080"):
+            for num in ("HBP02-084", "HBP05-016", "HBP05-080", "HBP10-015", "HSD20-011", "HPR-001", "HPR-002"):
                 self.assertEqual(max_per_card_limit(by_number[num]), 4, num)
 
+            for num in ("HBP10-072", "HSD20-002", "HSD20-008", "HSD21-002"):
+                self.assertEqual(max_per_card_limit(by_number[num]), 50, num)
+
             unlimited = [row for row in cards if has_unlimited_card_rule(row.get("ko_text", ""), row.get("ja_text", ""))]
-            self.assertEqual(len({row["card_number"] for row in unlimited}), 72)
+            self.assertEqual(len({row["card_number"] for row in unlimited}), 76)
 
 
 if __name__ == "__main__":
