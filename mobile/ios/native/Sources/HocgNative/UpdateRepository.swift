@@ -34,7 +34,7 @@ final class UpdateRepository {
         guard let payload else {
             throw URLError(.cannotParseResponse)
         }
-        return releaseInfo(from: payload)
+        return try releaseInfo(from: payload)
     }
 
     func fetchRemoteDbDate() async -> String? {
@@ -106,7 +106,7 @@ final class UpdateRepository {
         }
     }
 
-    private func releaseInfo(from payload: [String: Any]) -> ReleaseDbInfo {
+    private func releaseInfo(from payload: [String: Any]) throws -> ReleaseDbInfo {
         let tag = payload["tag_name"] as? String ?? "latest"
         let publishedAt = payload["published_at"] as? String ?? ""
         let createdAt = payload["created_at"] as? String ?? ""
