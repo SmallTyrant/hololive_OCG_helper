@@ -1,0 +1,187 @@
+name: DB 검증 및 GitHub Release 업로드
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'app/assets/hololive_ocg.sqlite'
+      - '.github/workflows/release-db.yml'
+  pull_request:
+    paths:
+      - 'app/assets/hololive_ocg.sqlite'
+      - '.github/workflows/release-db.yml'
+  workflow_dispatch:
+    inputs:
+      force_upload:
+        description: 'SHA-256이 기존 DB 릴리즈와 같아도 강제 재업로드'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  verify-db:
+    name: SQLite DB 무결성·규칙·회귀 검증
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      PYTHONUTF8: '1'
+    outputs:
+      db_sha256: ${{ steps.checksum.outputs.db_sha256 }}
+      db_size: ${{ steps.checksum.outputs.db_size }}
+      print_count: ${{ steps.integrity.outputs.print_count }}
+      illustration_count: ${{ steps.integrity.outputs.illustration_count }}
+    steps:
+      - name: 코드 체크아웃
+        uses: actions/checkout@v7
+
+      - name: Python 3.10 설정
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.10'
+          cache: 'pip'
+          cache-dependency-path: requirements.txt
+
+      - name: 의존성 설치
+        run: python -m pip install -r requirements.txt
+
+      - name: SQLite 무결성·스키마·불변식 검증
+        id: integrity
+        run: |
+          python - <<'PY'
+          import os
+          import sqlite3
+          from pathlib import Path
+          from app.services.db import validate_app_schema
+
+          db_path = Path("app/assets/hololive_ocg.sqlite")
+          if not db_path.is_file() or db_path.stat().st_size == 0:
+              raise SystemExit(f"DB file missing or empty: {db_path}")
+
+          conn = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)
+          try:
+              if conn.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+                  raise SystemExit("PRAGMA quick_check failed")
+              if conn.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                  raise SystemExit("PRAGMA integrity_check failed")
+              fk = conn.execute("PRAGMA foreign_key_check").fetchall()
+              if fk:
+                  raise SystemExit(f"PRAGMA foreign_key_check failed: {fk[:5]}")
+              validate_app_schema(conn)
+
+              yell_missing = conn.execute(
+                  """SELECT p.card_number FROM prints p
+                     LEFT JOIN card_texts_ko k ON k.print_id=p.print_id
+                     LEFT JOIN card_texts_ja j ON j.print_id=p.print_id
+                     WHERE p.card_number LIKE 'hY%' AND p.card_number NOT LIKE 'hYS%'
+                       AND (COALESCE(TRIM(k.effect_text),'')='' OR COALESCE(TRIM(j.effect_text),'')='')"""
+              ).fetchall()
+              if yell_missing:
+                  raise SystemExit(f"Yell cards missing effect_text: {[r[0] for r in yell_missing]}")
+
+              for tbl in ("card_texts_ko", "card_texts_ja"):
+                  for (eff,) in conn.execute(f"SELECT COALESCE(effect_text,'') FROM {tbl} WHERE effect_text LIKE '%■%'"):
+                      for ln in eff.splitlines():
+                          if "■" in ln and (ln.count("■") != 1 or not ln.lstrip().startswith("■")):
+                              raise SystemExit(f"Bullet line break violation in {tbl}: {ln!r}")
+
+              prints_cnt = conn.execute("SELECT COUNT(*) FROM prints").fetchone()[0]
+              illus_cnt = conn.execute("SELECT COUNT(*) FROM card_illustrations").fetchone()[0]
+              print(f"DB integrity OK: prints={prints_cnt}, illustrations={illus_cnt}")
+          finally:
+              conn.close()
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"print_count={prints_cnt}\n")
+              out.write(f"illustration_count={illus_cnt}\n")
+          PY
+
+      - name: 덱 규칙·옐 이미지·DB 회귀 테스트
+        run: |
+          python tools/audit_deck_limits.py
+          python tools/audit_hy_images.py
+          python -m unittest tests.test_deck_rules tests.test_storage_safety -v
+
+      - name: SHA-256 체크섬 계산
+        id: checksum
+        run: |
+          set -euo pipefail
+          DB_SHA256="$(sha256sum app/assets/hololive_ocg.sqlite | awk '{print $1}')"
+          DB_SIZE="$(stat -c%s app/assets/hololive_ocg.sqlite)"
+          echo "db_sha256=$DB_SHA256" >> "$GITHUB_OUTPUT"
+          echo "db_size=$DB_SIZE" >> "$GITHUB_OUTPUT"
+          echo "SHA-256: $DB_SHA256 ($DB_SIZE bytes)"
+
+  publish-db:
+    name: GitHub Release (DB 태그) 업로드
+    needs: verify-db
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    concurrency:
+      group: db-release
+      cancel-in-progress: false
+    steps:
+      - name: 코드 체크아웃
+        uses: actions/checkout@v7
+
+      - name: 기존 DB 릴리즈 SHA-256 비교
+        id: diff
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LOCAL_SHA256: ${{ needs.verify-db.outputs.db_sha256 }}
+          FORCE_UPLOAD: ${{ inputs.force_upload || 'false' }}
+        run: |
+          set -euo pipefail
+          REMOTE_DIGEST="$(gh release view DB --json assets --jq '.assets[] | select(.name == "hololive_ocg.sqlite") | .digest // ""' 2>/dev/null || true)"
+          REMOTE_SHA256="${REMOTE_DIGEST#sha256:}"
+          echo "remote_sha256=$REMOTE_SHA256" >> "$GITHUB_OUTPUT"
+
+          if [ "$FORCE_UPLOAD" != "true" ] && [ -n "$REMOTE_SHA256" ] && [ "$REMOTE_SHA256" = "$LOCAL_SHA256" ]; then
+            echo "ℹ️ DB 릴리즈 자산의 SHA-256이 이미 동일하므로 업로드를 생략합니다: $LOCAL_SHA256"
+            echo "should_upload=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_upload=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: DB 릴리즈 업로드 및 다이제스트 사후 검증
+        if: steps.diff.outputs.should_upload == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LOCAL_SHA256: ${{ needs.verify-db.outputs.db_sha256 }}
+        run: |
+          set -euo pipefail
+          if ! gh release view DB >/dev/null 2>&1; then
+            gh release create DB \
+              --latest=false \
+              --target "$GITHUB_SHA" \
+              --title "DB 파일" \
+              --notes "hololive OCG Helper 모바일/데스크톱 앱용 카드 데이터베이스"
+          fi
+
+          gh release upload DB app/assets/hololive_ocg.sqlite --clobber
+
+          UPLOADED_DIGEST="$(gh release view DB --json assets --jq '.assets[] | select(.name == "hololive_ocg.sqlite") | .digest // ""')"
+          UPLOADED_SHA256="${UPLOADED_DIGEST#sha256:}"
+          if [ -n "$UPLOADED_SHA256" ] && [ "$UPLOADED_SHA256" != "$LOCAL_SHA256" ]; then
+            echo "❌ 업로드된 DB 자산 체크섬 불일치: expected=$LOCAL_SHA256 actual=$UPLOADED_SHA256"
+            exit 1
+          fi
+          echo "✅ DB 릴리즈 업로드 및 검증 완료: sha256:$LOCAL_SHA256"
+
+      - name: DB 릴리즈 요약
+        run: |
+          {
+            echo "## DB Release 결과"
+            echo ""
+            echo "- 태그: \`DB\` (고정 데이터 릴리즈, \`Latest\` 변경 없음)"
+            echo "- 업로드 여부: \`${{ steps.diff.outputs.should_upload }}\`"
+            echo "- 카드 수: ${{ needs.verify-db.outputs.print_count }}장 / 일러스트 수: ${{ needs.verify-db.outputs.illustration_count }}건"
+            echo "- 크기: ${{ needs.verify-db.outputs.db_size }} bytes"
+            echo "- SHA-256: \`${{ needs.verify-db.outputs.db_sha256 }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"

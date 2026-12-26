@@ -171,6 +171,7 @@ jobs:
           echo "should_release=$SHOULD_RELEASE" >> "$GITHUB_OUTPUT"
 
       - name: Android 서명 시크릿 확인
+        if: steps.precheck.outputs.should_release == 'true'
         env:
           KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -193,7 +194,31 @@ jobs:
       - name: Gradle 설정 및 캐시
         uses: gradle/actions/setup-gradle@v6
 
+      - name: Gradlew 실행 권한 부여
+        working-directory: mobile/android/native-app
+        run: chmod +x ./gradlew
+
+      - name: 단위 테스트 및 Debug APK 빌드 (릴리즈 생략 시 키스토어 미복원)
+        if: steps.precheck.outputs.should_release != 'true'
+        working-directory: mobile/android/native-app
+        run: |
+          set -euo pipefail
+          ./gradlew :app:testDebugUnitTest :app:assembleDebug --no-daemon
+
+      - name: Debug APK SQLite 번들링 금지 검증 (릴리즈 생략 시)
+        if: steps.precheck.outputs.should_release != 'true'
+        working-directory: mobile/android/native-app
+        run: |
+          set -euo pipefail
+          APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
+          if unzip -Z1 "$APK_PATH" | grep -iE '\.sqlite([0-9]*|\.db)?$'; then
+            echo "❌ 모바일 APK에 SQLite DB 파일이 포함되어 있습니다."
+            exit 1
+          fi
+          echo "✅ Debug APK 내 SQLite DB 번들링 없음 확인 완료."
+
       - name: 서명 키스토어 복원
+        if: steps.precheck.outputs.should_release == 'true'
         working-directory: mobile/android/native-app
         env:
           KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -201,11 +226,8 @@ jobs:
           set -euo pipefail
           printf '%s' "$KEYSTORE_BASE64" | base64 -d > hocg-release.jks
 
-      - name: Gradlew 실행 권한 부여
-        working-directory: mobile/android/native-app
-        run: chmod +x ./gradlew
-
       - name: 단위 테스트 및 Release APK 빌드
+        if: steps.precheck.outputs.should_release == 'true'
         working-directory: mobile/android/native-app
         env:
           VERSION_CODE: ${{ steps.version.outputs.version_code }}
@@ -219,6 +241,7 @@ jobs:
           ./gradlew :app:testDebugUnitTest :app:assembleRelease --no-daemon -PversionCode="$VERSION_CODE" -PversionName="$VERSION_NAME"
 
       - name: APK SQLite 번들링 금지 검증
+        if: steps.precheck.outputs.should_release == 'true'
         working-directory: mobile/android/native-app
         run: |
           set -euo pipefail
@@ -234,6 +257,7 @@ jobs:
           echo "✅ APK 내 SQLite DB 번들링 없음 확인 완료."
 
       - name: APK 서명 인증서 검증
+        if: steps.precheck.outputs.should_release == 'true'
         working-directory: mobile/android/native-app
         env:
           KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -272,11 +296,10 @@ jobs:
         if: steps.precheck.outputs.should_release != 'true'
         run: |
           {
-            echo "## Android 빌드·서명 검증 완료 (릴리즈 업로드 생략)"
+            echo "## Android 빌드 검증 완료 (릴리즈 업로드 생략)"
             echo ""
-            echo "- 현재 `version.json`: v${{ steps.version.outputs.version_name }} (build ${{ steps.version.outputs.version_code }})"
-            echo "- 기존 릴리즈 태그(`${{ steps.version.outputs.release_tag }}`)가 이미 게시되어 있으므로 기존 릴리즈를 보존하고 검증만 수행했습니다."
-            echo "- 단위 테스트, 서명 APK 빌드, SQLite 미번들, 키스토어 인증서 일치 확인을 모두 통과했습니다."
+            echo "- 현재 \`version.json\`: v${{ steps.version.outputs.version_name }} (build ${{ steps.version.outputs.version_code }})"
+            echo "- 기존 릴리즈 태그(\`${{ steps.version.outputs.release_tag }}\`)가 이미 게시되어 있으므로 기존 릴리즈를 보존하고 Debug 단위 테스트·빌드·SQLite 미번들 검증만 수행했습니다(서명 키스토어 미복원)."
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: 릴리즈 업로드 파일 준비
@@ -389,16 +412,15 @@ jobs:
             gh api --method DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${asset_id}"
           done
 
-      - name: 단일 APK 및 version.json 업로드
+      - name: APK 선행 업로드 후 version.json 순차 갱신
         if: steps.precheck.outputs.should_release == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          gh release upload install_file1 \
-            "${{ env.apk_path }}" \
-            "${{ env.version_json_path }}" \
-            --clobber
+          # APK를 먼저 교체 완료한 뒤 version.json을 갱신해 구 APK 불일치 창을 차단합니다.
+          gh release upload install_file1 "${{ env.apk_path }}" --clobber
+          gh release upload install_file1 "${{ env.version_json_path }}" --clobber
 
       - name: 릴리즈 자산 검증 및 요약
         if: steps.precheck.outputs.should_release == 'true'

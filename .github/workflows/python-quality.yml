@@ -6,6 +6,7 @@ on:
       - main
     paths:
       - 'app/**'
+      - '!app/assets/hololive_ocg.sqlite'
       - 'tools/**'
       - 'scripts/**'
       - 'tests/**'
@@ -14,6 +15,7 @@ on:
   pull_request:
     paths:
       - 'app/**'
+      - '!app/assets/hololive_ocg.sqlite'
       - 'tools/**'
       - 'scripts/**'
       - 'tests/**'
