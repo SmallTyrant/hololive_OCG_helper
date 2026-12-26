@@ -1,0 +1,51 @@
+name: iOS 러너 미할당 자동 재시도
+
+on:
+  workflow_run:
+    workflows:
+      - "iOS 빌드 및 TestFlight 업로드"
+    types:
+      - completed
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: ios-runner-retry-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  retry-if-runner-unacquired:
+    name: xcode-27 러너 미할당 시 자동 재실행 (최대 3회)
+    if: >-
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.run_attempt < 3 &&
+      github.event.workflow_run.event != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: 러너 미할당 여부 확인 후 실패 잡 재실행
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          JOBS_JSON="$(gh api "repos/${REPO}/actions/runs/${RUN_ID}/attempts/${RUN_ATTEMPT}/jobs")"
+          TOTAL_JOBS="$(echo "$JOBS_JSON" | jq '.jobs | length')"
+          UNACQUIRED_JOBS="$(echo "$JOBS_JSON" | jq '[.jobs[] | select((.runner_name == null or .runner_name == "") and ((.steps | length) == 0) and (.conclusion == "failure" or .conclusion == "cancelled"))] | length')"
+
+          echo "Run #${RUN_ID} (attempt ${RUN_ATTEMPT}): total_jobs=${TOTAL_JOBS}, unacquired_jobs=${UNACQUIRED_JOBS}"
+
+          if [ "$TOTAL_JOBS" -eq 0 ] || [ "$UNACQUIRED_JOBS" -ne "$TOTAL_JOBS" ]; then
+            echo "ℹ️ 러너 미할당 오류가 아니라 실제 빌드/업로드 단계 실패이므로 자동 재실행을 건너뜁니다."
+            exit 0
+          fi
+
+          echo "⚠️ xcode-27 호스티드 러너 미할당(15분 타임아웃) 감지 → 30초 대기 후 자동 재실행합니다 (시도 ${RUN_ATTEMPT} -> $((RUN_ATTEMPT + 1)))"
+          sleep 30
+          gh api --method POST "repos/${REPO}/actions/runs/${RUN_ID}/rerun-failed-jobs"
+          echo "✅ Run #${RUN_ID} 재실행 요청 완료."

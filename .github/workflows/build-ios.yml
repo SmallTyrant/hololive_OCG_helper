@@ -122,7 +122,7 @@ jobs:
             exit 1
           fi
 
-      - name: 최신 Xcode 선택 및 iOS 27+ SDK 검증
+      - name: 최신 안정 Xcode 선택 및 iOS 27+ SDK 검증
         env:
           MIN_IOS_SDK: ${{ inputs.min_ios_sdk || '27' }}
         run: |
@@ -135,9 +135,13 @@ jobs:
           echo "설치된 Xcode 목록:"
           ls -ld /Applications/Xcode*.app || true
 
-          BEST_XCODE=""
-          BEST_SDK_VER=""
-          BEST_XCODE_VER=""
+          BEST_STABLE_XCODE=""
+          BEST_STABLE_SDK=""
+          BEST_STABLE_VER=""
+          BEST_ANY_XCODE=""
+          BEST_ANY_SDK=""
+          BEST_ANY_VER=""
+
           for app in /Applications/Xcode*.app; do
             [ -d "$app" ] || continue
             [ -L "$app" ] && continue
@@ -147,20 +151,43 @@ jobs:
             [ -n "$XVER" ] || continue
             SDKS="$(DEVELOPER_DIR="$app/Contents/Developer" xcodebuild -showsdks 2>/dev/null | grep -oE 'iphoneos[0-9]+(\.[0-9]+)?' | sort -V | tail -n 1 || true)"
             SDK_VER="${SDKS#iphoneos}"
-            echo "  - $app (Xcode $XVER, iOS SDK ${SDK_VER:-없음})"
+            SDK_MAJOR="${SDK_VER%%.*}"
+            BASENAME="$(basename "$app")"
+            IS_PRERELEASE="false"
+            if echo "$BASENAME" | grep -iqE '(beta|release_candidate|_rc([._0-9]|$))'; then
+              IS_PRERELEASE="true"
+            fi
+            echo "  - $app (Xcode $XVER, iOS SDK ${SDK_VER:-없음}, prerelease=$IS_PRERELEASE)"
             [ -n "$SDK_VER" ] || continue
-            if [ -z "$BEST_SDK_VER" ] || \
-              [ "$(printf '%s\n%s\n' "$BEST_SDK_VER" "$SDK_VER" | sort -V | tail -n 1)" != "$BEST_SDK_VER" ] || \
-              { [ "$BEST_SDK_VER" = "$SDK_VER" ] && [ "$(printf '%s\n%s\n' "$BEST_XCODE_VER" "$XVER" | sort -V | tail -n 1)" = "$XVER" ]; }; then
-              BEST_SDK_VER="$SDK_VER"
-              BEST_XCODE_VER="$XVER"
-              BEST_XCODE="$app"
+            if ! [[ "$SDK_MAJOR" =~ ^[0-9]+$ ]] || [ "$SDK_MAJOR" -lt "$MIN_IOS_SDK" ]; then
+              continue
+            fi
+
+            if [ -z "$BEST_ANY_SDK" ] || \
+              [ "$(printf '%s\n%s\n' "$BEST_ANY_SDK" "$SDK_VER" | sort -V | tail -n 1)" != "$BEST_ANY_SDK" ] || \
+              { [ "$BEST_ANY_SDK" = "$SDK_VER" ] && [ "$(printf '%s\n%s\n' "$BEST_ANY_VER" "$XVER" | sort -V | tail -n 1)" = "$XVER" ]; }; then
+              BEST_ANY_SDK="$SDK_VER"
+              BEST_ANY_VER="$XVER"
+              BEST_ANY_XCODE="$app"
+            fi
+
+            if [ "$IS_PRERELEASE" = "false" ]; then
+              if [ -z "$BEST_STABLE_SDK" ] || \
+                [ "$(printf '%s\n%s\n' "$BEST_STABLE_SDK" "$SDK_VER" | sort -V | tail -n 1)" != "$BEST_STABLE_SDK" ] || \
+                { [ "$BEST_STABLE_SDK" = "$SDK_VER" ] && [ "$(printf '%s\n%s\n' "$BEST_STABLE_VER" "$XVER" | sort -V | tail -n 1)" = "$XVER" ]; }; then
+                BEST_STABLE_SDK="$SDK_VER"
+                BEST_STABLE_VER="$XVER"
+                BEST_STABLE_XCODE="$app"
+              fi
             fi
           done
 
-          if [ -n "$BEST_XCODE" ]; then
-            echo "선택된 최신 Xcode: $BEST_XCODE (Xcode $BEST_XCODE_VER / iOS SDK $BEST_SDK_VER)"
-            sudo xcode-select -s "$BEST_XCODE/Contents/Developer"
+          if [ -n "$BEST_STABLE_XCODE" ]; then
+            echo "선택된 최신 안정(GA) Xcode: $BEST_STABLE_XCODE (Xcode $BEST_STABLE_VER / iOS SDK $BEST_STABLE_SDK)"
+            sudo xcode-select -s "$BEST_STABLE_XCODE/Contents/Developer"
+          elif [ -n "$BEST_ANY_XCODE" ]; then
+            echo "⚠️ 안정(GA) Xcode ${MIN_IOS_SDK}+가 없어 프리릴리즈 Xcode를 선택합니다: $BEST_ANY_XCODE (Xcode $BEST_ANY_VER / iOS SDK $BEST_ANY_SDK)"
+            sudo xcode-select -s "$BEST_ANY_XCODE/Contents/Developer"
           fi
 
           xcodebuild -version
