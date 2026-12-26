@@ -9,6 +9,16 @@ on:
       - 'mobile/ios/native/**'
       - '.github/workflows/build-ios.yml'
   workflow_dispatch:
+    inputs:
+      runner:
+        description: 'macOS 러너 선택'
+        required: false
+        default: 'macos-26-intel'
+        type: choice
+        options:
+          - macos-26-intel
+          - macos-26
+          - macos-15-intel
 
 permissions:
   contents: read
@@ -20,7 +30,7 @@ concurrency:
 jobs:
   build-and-upload:
     name: iOS IPA 빌드 및 TestFlight 업로드
-    runs-on: macos-latest
+    runs-on: ${{ inputs.runner || 'macos-26-intel' }}
     timeout-minutes: 35
 
     steps:
