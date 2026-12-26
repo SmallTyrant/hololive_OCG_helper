@@ -331,7 +331,8 @@ private enum class DetailTextLanguage {
 
 private enum class DeckImportMode(val label: String) {
     HOLODUEL("홀로듀얼"),
-    BUSHIROAD("부시나비"),
+    BUSHIROAD_GL("부시나비GL"),
+    BUSHIROAD_JP("부시나비JP"),
 }
 
 private enum class AppBottomTab(val label: String) {
@@ -767,122 +768,148 @@ private suspend fun buildDeckExportBitmap(
     if (entries.isEmpty()) return null
     if (entries.size > 200) return null
 
+    // 맨 위: 오시 카드 → 그 아래: 일반 덱 카드 → 스킬(서포트) 카드 → 옐 카드 순
     val oshiEntries = entries.filter { isOshi(it.card) }
+    val normalEntries = entries.filter { !isOshi(it.card) && !isYell(it.card) && !isSupportCard(it.card) }
+    val skillEntries = entries.filter { !isOshi(it.card) && !isYell(it.card) && isSupportCard(it.card) }
     val yellEntries = entries.filter { !isOshi(it.card) && isYell(it.card) }
-    // 오시 홀로멤 → 옐 → 홀로멤 → 서포트 순 정렬
-    fun mainSortOrder(card: DeckCardCandidate): Int {
-        val ct = card.cardType.lowercase()
-        return if (ct.contains("홀로멤") || ct.contains("holomem") || ct.contains("ホロメン")) 0 else 1
+
+    data class ExportSection(
+        val title: String,
+        val accentColor: Int,
+        val items: List<DeckEntryUi>,
+    )
+
+    val sections = listOf(
+        ExportSection("오시 카드", Color.rgb(124, 58, 237), oshiEntries),
+        ExportSection("일반 덱 카드", Color.rgb(37, 99, 235), normalEntries),
+        ExportSection("스킬 카드", Color.rgb(13, 148, 136), skillEntries),
+        ExportSection("옐 카드", Color.rgb(217, 119, 6), yellEntries),
+    )
+
+    val columns = 5
+    val cardW = 200
+    val cardH = 280
+    val cardGap = 14
+    val outerPadding = 28
+    val panelPadding = 20
+    val headerH = 84
+    val sectionHeaderH = 44
+    val sectionHeaderGap = 14
+    val sectionGap = 20
+    val emptySectionH = 56
+
+    val gridW = columns * cardW + (columns - 1) * cardGap
+    val panelW = gridW + panelPadding * 2
+    val canvasW = panelW + outerPadding * 2
+
+    fun sectionBodyHeight(items: List<DeckEntryUi>): Int {
+        if (items.isEmpty()) return emptySectionH
+        val rows = (items.size + columns - 1) / columns
+        return rows * cardH + (rows - 1) * cardGap
     }
-    val mainEntries = entries
-        .filter { !isOshi(it.card) && !isYell(it.card) }
-        .sortedBy { mainSortOrder(it.card) }
 
-    val mainColumns = 5
-    val sideColumns = 2
-    val cardW = 220
-    val cardH = 308
-    val gap = 16
-    val padding = 24
-    val sideGap = 24
-    val titleH = 76
-    val sectionLabelH = 44
-    val sectionSubLabelH = 38
-    val sectionSpacing = 18
-    val separatorH = 1
-    val minEmptySectionH = 52
+    fun sectionPanelHeight(items: List<DeckEntryUi>): Int {
+        return panelPadding + sectionHeaderH + sectionHeaderGap + sectionBodyHeight(items) + panelPadding
+    }
 
-    val canvasW = padding * 2 + mainColumns * cardW + (mainColumns - 1) * gap
-    val contentW = canvasW - padding * 2
-    val sideWidth = (contentW - sideGap) / 2
-    val sideGridW = sideColumns * cardW + (sideColumns - 1) * gap
-    val sideGridOffset = ((sideWidth - sideGridW) / 2).coerceAtLeast(0)
+    val totalSectionsH = sections.sumOf { sectionPanelHeight(it.items) } + (sections.size - 1) * sectionGap
+    val canvasH = outerPadding + headerH + sectionGap + totalSectionsH + outerPadding
 
-    val oshiRows = if (oshiEntries.isEmpty()) 0 else (oshiEntries.size + sideColumns - 1) / sideColumns
-    val yellRows = if (yellEntries.isEmpty()) 0 else (yellEntries.size + sideColumns - 1) / sideColumns
-    val sideRows = maxOf(oshiRows, yellRows)
-    val sideGridH = if (sideRows > 0) sideRows * cardH + (sideRows - 1) * gap else minEmptySectionH
-
-    val mainRows = if (mainEntries.isEmpty()) 0 else (mainEntries.size + mainColumns - 1) / mainColumns
-    val mainGridH = if (mainRows > 0) mainRows * cardH + (mainRows - 1) * gap else minEmptySectionH
-
-    val canvasH = padding +
-        titleH +
-        sectionSpacing +
-        sectionLabelH +
-        sectionSubLabelH +
-        sectionSpacing +
-        sideGridH +
-        sectionSpacing +
-        separatorH +
-        sectionSpacing +
-        sectionLabelH +
-        sectionSpacing +
-        mainGridH +
-        padding
-    // Bound the canvas and retained card thumbnails before allocating either.
     val estimatedBytes = canvasW.toLong() * canvasH * 4L +
         entries.size.toLong() * cardW * cardH * 4L
-    val budget = minOf(32L * 1024 * 1024, Runtime.getRuntime().maxMemory() / 8)
+    val budget = minOf(48L * 1024 * 1024, Runtime.getRuntime().maxMemory() / 6)
     if (canvasH <= 0 || estimatedBytes > budget) return null
+
     val bitmap = try {
         Bitmap.createBitmap(canvasW, canvasH, Bitmap.Config.ARGB_8888)
     } catch (_: OutOfMemoryError) {
         return null
     }
     val canvas = Canvas(bitmap)
-    canvas.drawColor(Color.WHITE)
+    canvas.drawColor(Color.rgb(244, 246, 250))
 
+    val headerBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(20, 23, 31) }
     val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.BLACK
-        textSize = 52f
+        color = Color.WHITE
+        textSize = 38f
         typeface = android.graphics.Typeface.create(android.graphics.Typeface.DEFAULT, android.graphics.Typeface.BOLD)
         textAlign = Paint.Align.LEFT
     }
-    val sectionPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.BLACK
-        textSize = 34f
+    val summaryPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(203, 213, 225)
+        textSize = 24f
         typeface = android.graphics.Typeface.create(android.graphics.Typeface.DEFAULT, android.graphics.Typeface.BOLD)
-        textAlign = Paint.Align.CENTER
+        textAlign = Paint.Align.RIGHT
     }
-    val sectionLeftPaint = Paint(sectionPaint).apply {
-        textAlign = Paint.Align.LEFT
+    val panelBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
+    val panelBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(220, 227, 238)
+        style = Paint.Style.STROKE
+        strokeWidth = 2f
     }
-    val subSectionPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.DKGRAY
+    val sectionTitlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(15, 23, 42)
         textSize = 28f
+        typeface = android.graphics.Typeface.create(android.graphics.Typeface.DEFAULT, android.graphics.Typeface.BOLD)
+        textAlign = Paint.Align.LEFT
+    }
+    val sectionCountPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        textSize = 22f
         typeface = android.graphics.Typeface.create(android.graphics.Typeface.DEFAULT, android.graphics.Typeface.BOLD)
         textAlign = Paint.Align.CENTER
     }
     val emptyPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.GRAY
+        color = Color.rgb(148, 163, 184)
+        textSize = 22f
+        textAlign = Paint.Align.CENTER
+    }
+    val cardPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    val cardBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(226, 232, 240)
+        style = Paint.Style.STROKE
+        strokeWidth = 2f
+    }
+    val placeholderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(226, 232, 240) }
+    val placeholderTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(71, 85, 105)
+        textSize = 20f
+        textAlign = Paint.Align.LEFT
+    }
+    val badgeBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(225, 15, 23, 42) }
+    val badgeBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(120, 255, 255, 255)
+        style = Paint.Style.STROKE
+        strokeWidth = 2f
+    }
+    val badgeTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
         textSize = 24f
         typeface = android.graphics.Typeface.create(android.graphics.Typeface.DEFAULT, android.graphics.Typeface.BOLD)
         textAlign = Paint.Align.CENTER
     }
-    val title = deck.title.ifBlank { "덱" }
-    canvas.drawText(title, padding.toFloat(), (padding + 52).toFloat(), titlePaint)
 
-    val cardPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-    val placeholderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.LTGRAY }
-    val placeholderTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.DKGRAY
-        textSize = 22f
-        textAlign = Paint.Align.LEFT
-    }
-    val badgeBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(205, 0, 0, 0)
-    }
-    val badgeTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.WHITE
-        textSize = 26f
-        typeface = android.graphics.Typeface.create(android.graphics.Typeface.DEFAULT, android.graphics.Typeface.BOLD)
-        textAlign = Paint.Align.CENTER
-    }
-    val dividerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.rgb(210, 210, 210)
-        strokeWidth = 1f
-    }
+    // 상단 다크 헤더 카드
+    val headerRect = RectF(
+        outerPadding.toFloat(),
+        outerPadding.toFloat(),
+        (canvasW - outerPadding).toFloat(),
+        (outerPadding + headerH).toFloat(),
+    )
+    canvas.drawRoundRect(headerRect, 18f, 18f, headerBgPaint)
+
+    val title = deck.title.ifBlank { "덱" }
+    val titleY = headerRect.centerY() - (titlePaint.descent() + titlePaint.ascent()) / 2f
+    canvas.drawText(title, headerRect.left + 24f, titleY, titlePaint)
+
+    val oshiCount = oshiEntries.sumOf { it.qty }
+    val normalCount = normalEntries.sumOf { it.qty }
+    val skillCount = skillEntries.sumOf { it.qty }
+    val yellCount = yellEntries.sumOf { it.qty }
+    val summaryText = "오시 $oshiCount · 일반 $normalCount · 스킬 $skillCount · 옐 $yellCount"
+    val summaryY = headerRect.centerY() - (summaryPaint.descent() + summaryPaint.ascent()) / 2f
+    canvas.drawText(summaryText, headerRect.right - 24f, summaryY, summaryPaint)
 
     val imageCache = mutableMapOf<Long, Bitmap?>()
     for (entry in entries) {
@@ -897,121 +924,98 @@ private suspend fun buildDeckExportBitmap(
     }
 
     fun drawCard(entry: DeckEntryUi, dst: Rect) {
+        val dstF = RectF(dst)
+        val saveCount = canvas.save()
+        val clipPath = android.graphics.Path().apply {
+            addRoundRect(dstF, 12f, 12f, android.graphics.Path.Direction.CW)
+        }
+        canvas.clipPath(clipPath)
         val loaded = imageCache[entry.card.printId]
         if (loaded != null) {
             canvas.drawBitmap(loaded, null, dst, cardPaint)
         } else {
-            canvas.drawRoundRect(RectF(dst), 12f, 12f, placeholderPaint)
-            canvas.drawText(entry.card.cardNumber, (dst.left + 10).toFloat(), (dst.top + 30).toFloat(), placeholderTextPaint)
+            canvas.drawRect(dstF, placeholderPaint)
+            canvas.drawText(entry.card.cardNumber, dstF.left + 10f, dstF.top + 32f, placeholderTextPaint)
         }
+        canvas.restoreToCount(saveCount)
+        canvas.drawRoundRect(dstF, 12f, 12f, cardBorderPaint)
 
-        val qtyLabel = entry.qty.toString()
+        val qtyLabel = "×${entry.qty}"
         val qtyWidth = badgeTextPaint.measureText(qtyLabel)
-        val badgeW = maxOf(42f, qtyWidth + 24f)
-        val badgeH = 36f
-        val badgeLeft = dst.right - badgeW - 10f
-        val badgeTop = dst.top + 10f
+        val badgeW = maxOf(50f, qtyWidth + 22f)
+        val badgeH = 34f
+        val badgeLeft = dstF.right - badgeW - 8f
+        val badgeTop = dstF.top + 8f
         val badgeRect = RectF(badgeLeft, badgeTop, badgeLeft + badgeW, badgeTop + badgeH)
         canvas.drawRoundRect(badgeRect, badgeH / 2f, badgeH / 2f, badgeBgPaint)
+        canvas.drawRoundRect(badgeRect, badgeH / 2f, badgeH / 2f, badgeBorderPaint)
         val textY = badgeRect.centerY() - (badgeTextPaint.descent() + badgeTextPaint.ascent()) / 2f
         canvas.drawText(qtyLabel, badgeRect.centerX(), textY, badgeTextPaint)
     }
 
-    fun drawCenteredText(text: String, rect: RectF, paint: Paint) {
-        val textY = rect.centerY() - (paint.descent() + paint.ascent()) / 2f
-        canvas.drawText(text, rect.centerX(), textY, paint)
-    }
-
-    val leftSectionX = padding
-    val rightSectionX = padding + sideWidth + sideGap
-    val sideSplitX = padding + sideWidth + sideGap / 2f
-    val leftGridX = leftSectionX + sideGridOffset
-    val rightGridX = rightSectionX + sideGridOffset
-    var currentY = (padding + titleH + sectionSpacing).toFloat()
-    val sideLabelTop = currentY
-
-    drawCenteredText(
-        "오시",
-        RectF(leftSectionX.toFloat(), currentY, (leftSectionX + sideWidth).toFloat(), currentY + sectionLabelH),
-        sectionPaint,
-    )
-    drawCenteredText(
-        "옐",
-        RectF(rightSectionX.toFloat(), currentY, (rightSectionX + sideWidth).toFloat(), currentY + sectionLabelH),
-        sectionPaint,
-    )
-    currentY += sectionLabelH
-
-    drawCenteredText(
-        "오시 카드",
-        RectF(leftSectionX.toFloat(), currentY, (leftSectionX + sideWidth).toFloat(), currentY + sectionSubLabelH),
-        subSectionPaint,
-    )
-    drawCenteredText(
-        "옐 카드",
-        RectF(rightSectionX.toFloat(), currentY, (rightSectionX + sideWidth).toFloat(), currentY + sectionSubLabelH),
-        subSectionPaint,
-    )
-    currentY += sectionSubLabelH + sectionSpacing
-
-    val sideCardsTop = currentY.toInt()
-    if (oshiEntries.isEmpty()) {
-        drawCenteredText(
-            "카드 없음",
-            RectF(leftSectionX.toFloat(), currentY, (leftSectionX + sideWidth).toFloat(), currentY + sideGridH),
-            emptyPaint,
+    var currentY = outerPadding + headerH + sectionGap
+    for (section in sections) {
+        val panelH = sectionPanelHeight(section.items)
+        val panelRect = RectF(
+            outerPadding.toFloat(),
+            currentY.toFloat(),
+            (canvasW - outerPadding).toFloat(),
+            (currentY + panelH).toFloat(),
         )
-    } else {
-        oshiEntries.forEachIndexed { index, entry ->
-            val row = index / sideColumns
-            val col = index % sideColumns
-            val left = leftGridX + col * (cardW + gap)
-            val top = sideCardsTop + row * (cardH + gap)
-            drawCard(entry, Rect(left, top, left + cardW, top + cardH))
-        }
-    }
+        canvas.drawRoundRect(panelRect, 18f, 18f, panelBgPaint)
+        canvas.drawRoundRect(panelRect, 18f, 18f, panelBorderPaint)
 
-    if (yellEntries.isEmpty()) {
-        drawCenteredText(
-            "카드 없음",
-            RectF(rightSectionX.toFloat(), currentY, (rightSectionX + sideWidth).toFloat(), currentY + sideGridH),
-            emptyPaint,
+        // 섹션 헤더: 컬러 바 + 제목 + 매수 배지
+        val headerTop = currentY + panelPadding
+        val accentPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = section.accentColor }
+        val barRect = RectF(
+            (outerPadding + panelPadding).toFloat(),
+            (headerTop + 6).toFloat(),
+            (outerPadding + panelPadding + 8).toFloat(),
+            (headerTop + sectionHeaderH - 6).toFloat(),
         )
-    } else {
-        yellEntries.forEachIndexed { index, entry ->
-            val row = index / sideColumns
-            val col = index % sideColumns
-            val left = rightGridX + col * (cardW + gap)
-            val top = sideCardsTop + row * (cardH + gap)
-            drawCard(entry, Rect(left, top, left + cardW, top + cardH))
+        canvas.drawRoundRect(barRect, 4f, 4f, accentPaint)
+
+        val labelX = barRect.right + 12f
+        val labelY = headerTop + sectionHeaderH / 2f - (sectionTitlePaint.descent() + sectionTitlePaint.ascent()) / 2f
+        canvas.drawText(section.title, labelX, labelY, sectionTitlePaint)
+
+        val sectionQty = section.items.sumOf { it.qty }
+        val countLabel = "${sectionQty}장"
+        val countW = maxOf(68f, sectionCountPaint.measureText(countLabel) + 26f)
+        val countH = 34f
+        val countLeft = panelRect.right - panelPadding - countW
+        val countTop = headerTop + (sectionHeaderH - countH) / 2f
+        val countRect = RectF(countLeft, countTop, countLeft + countW, countTop + countH)
+        canvas.drawRoundRect(countRect, countH / 2f, countH / 2f, accentPaint)
+        val countY = countRect.centerY() - (sectionCountPaint.descent() + sectionCountPaint.ascent()) / 2f
+        canvas.drawText(countLabel, countRect.centerX(), countY, sectionCountPaint)
+
+        // 카드 그리드
+        val cardsTop = headerTop + sectionHeaderH + sectionHeaderGap
+        val gridLeft = outerPadding + panelPadding
+        if (section.items.isEmpty()) {
+            val emptyRect = RectF(
+                gridLeft.toFloat(),
+                cardsTop.toFloat(),
+                (gridLeft + gridW).toFloat(),
+                (cardsTop + emptySectionH).toFloat(),
+            )
+            val emptyY = emptyRect.centerY() - (emptyPaint.descent() + emptyPaint.ascent()) / 2f
+            canvas.drawText("카드 없음", emptyRect.centerX(), emptyY, emptyPaint)
+        } else {
+            section.items.forEachIndexed { index, entry ->
+                val row = index / columns
+                val col = index % columns
+                val left = gridLeft + col * (cardW + cardGap)
+                val top = cardsTop + row * (cardH + cardGap)
+                drawCard(entry, Rect(left, top, left + cardW, top + cardH))
+            }
         }
+
+        currentY += panelH + sectionGap
     }
 
-    val sideBottom = sideCardsTop + sideGridH
-    canvas.drawLine(sideSplitX, sideLabelTop, sideSplitX, sideBottom.toFloat(), dividerPaint)
-
-    currentY = (sideBottom + sectionSpacing).toFloat()
-    canvas.drawLine(padding.toFloat(), currentY, (canvasW - padding).toFloat(), currentY, dividerPaint)
-
-    currentY += sectionSpacing
-    canvas.drawText("덱 카드", padding.toFloat(), currentY + sectionLeftPaint.textSize, sectionLeftPaint)
-    currentY += sectionLabelH + sectionSpacing
-
-    if (mainEntries.isEmpty()) {
-        drawCenteredText(
-            "카드 없음",
-            RectF(padding.toFloat(), currentY, (canvasW - padding).toFloat(), currentY + mainGridH),
-            emptyPaint,
-        )
-    } else {
-        mainEntries.forEachIndexed { index, entry ->
-            val row = index / mainColumns
-            val col = index % mainColumns
-            val left = padding + col * (cardW + gap)
-            val top = currentY.toInt() + row * (cardH + gap)
-            drawCard(entry, Rect(left, top, left + cardW, top + cardH))
-        }
-    }
     return bitmap
 }
 
@@ -1022,10 +1026,10 @@ private suspend fun saveDeckBitmapToGallery(
 ): Boolean = withContext(Dispatchers.IO) {
     val resolver = context.contentResolver
     val safeName = sanitizeDeckFilename(deckTitle)
-    val fileName = "deck_${safeName}_${System.currentTimeMillis()}.png"
+    val fileName = "deck_${safeName}_${System.currentTimeMillis()}.jpg"
     val values = ContentValues().apply {
         put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
-        put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+        put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/hOCG_H")
             put(MediaStore.Images.Media.IS_PENDING, 1)
@@ -1041,7 +1045,7 @@ private suspend fun saveDeckBitmapToGallery(
     runCatching {
         savedUri = resolver.insert(collection, values) ?: error("갤러리 저장 URI 생성에 실패했습니다.")
         resolver.openOutputStream(savedUri!!)?.use { stream ->
-            if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, stream)) {
+            if (!bitmap.compress(Bitmap.CompressFormat.JPEG, 92, stream)) {
                 error("이미지 인코딩에 실패했습니다.")
             }
         } ?: error("갤러리 출력 스트림 생성에 실패했습니다.")
@@ -1504,30 +1508,33 @@ fun HocgScreen(
     }
 
     if (showingDeckImportDialog) {
+        val effectiveImportServer = when (deckImportMode) {
+            DeckImportMode.BUSHIROAD_JP -> DeckCodeConverter.BushiServer.JAPAN
+            DeckImportMode.BUSHIROAD_GL -> if (selectedBushiServer == DeckCodeConverter.BushiServer.GLOBAL_EN) {
+                DeckCodeConverter.BushiServer.GLOBAL_EN
+            } else {
+                DeckCodeConverter.BushiServer.GLOBAL_JP
+            }
+            DeckImportMode.HOLODUEL -> selectedBushiServer
+        }
         AlertDialog(
             onDismissRequest = { showingDeckImportDialog = false },
-            title = { Text("덱 가져오기") },
+            title = {
+                Text(
+                    when (deckImportMode) {
+                        DeckImportMode.HOLODUEL -> "홀로듀얼 덱 가져오기"
+                        DeckImportMode.BUSHIROAD_GL -> "부시나비GL 덱 가져오기"
+                        DeckImportMode.BUSHIROAD_JP -> "부시나비JP 덱 가져오기"
+                    }
+                )
+            },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    // 탭 선택
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        DeckImportMode.entries.forEach { mode ->
-                            ElevatedButton(
-                                onClick = { deckImportMode = mode },
-                                modifier = Modifier.weight(1f),
-                                colors = androidx.compose.material3.ButtonDefaults.elevatedButtonColors(
-                                    containerColor = if (deckImportMode == mode)
-                                        MaterialTheme.colorScheme.primaryContainer
-                                    else
-                                        MaterialTheme.colorScheme.surface,
-                                ),
-                            ) { Text(mode.label) }
-                        }
-                    }
                     Text(
                         text = when (deckImportMode) {
                             DeckImportMode.HOLODUEL -> "홀로듀얼 덱 코드(Base64)를 붙여넣어 주세요."
-                            DeckImportMode.BUSHIROAD -> "부시나비 URL 또는 코드를 붙여넣어 주세요.\n예: 6ADJR (URL 전체 입력 불필요)"
+                            DeckImportMode.BUSHIROAD_GL -> "부시나비 글로벌 URL 또는 코드를 붙여넣어 주세요.\n예: 6ADJR (URL 입력 시 서버 자동 감지)"
+                            DeckImportMode.BUSHIROAD_JP -> "부시나비 일본 URL 또는 코드를 붙여넣어 주세요.\n예: 6ADJR (URL 전체 입력 불필요)"
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.outline,
@@ -1539,7 +1546,8 @@ fun HocgScreen(
                             Text(
                                 when (deckImportMode) {
                                     DeckImportMode.HOLODUEL -> "홀로듀얼 코드"
-                                    DeckImportMode.BUSHIROAD -> "부시나비 URL / 코드"
+                                    DeckImportMode.BUSHIROAD_GL -> "부시나비GL URL / 코드"
+                                    DeckImportMode.BUSHIROAD_JP -> "부시나비JP URL / 코드"
                                 }
                             )
                         },
@@ -1547,7 +1555,7 @@ fun HocgScreen(
                             Text(
                                 when (deckImportMode) {
                                     DeckImportMode.HOLODUEL -> "Base64 코드를 붙여넣어 주세요"
-                                    DeckImportMode.BUSHIROAD -> "예: 6ADJR"
+                                    DeckImportMode.BUSHIROAD_GL, DeckImportMode.BUSHIROAD_JP -> "예: 6ADJR"
                                 }
                             )
                         },
@@ -1555,44 +1563,87 @@ fun HocgScreen(
                         maxLines = 8,
                         modifier = Modifier.fillMaxWidth(),
                     )
-                    Text(
-                        text = if (deckImportMode == DeckImportMode.HOLODUEL) "변환 대상 부시나비 서버" else "부시나비 서버 (URL 입력 시 자동 감지)",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-                        DeckCodeConverter.BushiServer.entries.forEach { server ->
-                            val selected = selectedBushiServer == server
-                            Box(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(
-                                        if (selected) MaterialTheme.colorScheme.primaryContainer
-                                        else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                    if (deckImportMode == DeckImportMode.BUSHIROAD_GL) {
+                        Text(
+                            text = "글로벌 카드 언어 (URL 입력 시 자동 감지)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                            listOf(
+                                DeckCodeConverter.BushiServer.GLOBAL_JP to "글로벌(일판)",
+                                DeckCodeConverter.BushiServer.GLOBAL_EN to "글로벌(영판)",
+                            ).forEach { (server, label) ->
+                                val selected = effectiveImportServer == server
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(
+                                            if (selected) MaterialTheme.colorScheme.primaryContainer
+                                            else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                                        )
+                                        .border(
+                                            BorderStroke(
+                                                1.dp,
+                                                if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
+                                            ),
+                                            RoundedCornerShape(10.dp),
+                                        )
+                                        .clickable { selectedBushiServer = server }
+                                        .padding(horizontal = 6.dp, vertical = 6.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = label,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                        color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
                                     )
-                                    .border(
-                                        BorderStroke(
-                                            1.dp,
-                                            if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
-                                        ),
-                                        RoundedCornerShape(10.dp),
+                                }
+                            }
+                        }
+                    } else if (deckImportMode == DeckImportMode.HOLODUEL) {
+                        Text(
+                            text = "변환 대상 부시나비 서버",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                            DeckCodeConverter.BushiServer.entries.forEach { server ->
+                                val selected = selectedBushiServer == server
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(
+                                            if (selected) MaterialTheme.colorScheme.primaryContainer
+                                            else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                                        )
+                                        .border(
+                                            BorderStroke(
+                                                1.dp,
+                                                if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
+                                            ),
+                                            RoundedCornerShape(10.dp),
+                                        )
+                                        .clickable { selectedBushiServer = server }
+                                        .padding(horizontal = 6.dp, vertical = 6.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = when (server) {
+                                            DeckCodeConverter.BushiServer.JAPAN -> "일본"
+                                            DeckCodeConverter.BushiServer.GLOBAL_JP -> "글로벌(일판)"
+                                            DeckCodeConverter.BushiServer.GLOBAL_EN -> "글로벌(영판)"
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                        color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
                                     )
-                                    .clickable { selectedBushiServer = server }
-                                    .padding(horizontal = 6.dp, vertical = 6.dp),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Text(
-                                    text = when (server) {
-                                        DeckCodeConverter.BushiServer.JAPAN -> "일본"
-                                        DeckCodeConverter.BushiServer.GLOBAL_JP -> "글로벌(일판)"
-                                        DeckCodeConverter.BushiServer.GLOBAL_EN -> "글로벌(영판)"
-                                    },
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
-                                    color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                )
+                                }
                             }
                         }
                     }
@@ -1642,10 +1693,10 @@ fun HocgScreen(
                                             showToast("변환 실패: ${e.message?.take(80)}")
                                         }
                                     }
-                                    DeckImportMode.BUSHIROAD -> {
+                                    DeckImportMode.BUSHIROAD_GL, DeckImportMode.BUSHIROAD_JP -> {
                                         showToast("홀로듀얼 코드로 변환 중...")
                                         runCatching {
-                                            val bushiDeck = DeckCodeConverter.fetchBushiDeck(raw, server = selectedBushiServer)
+                                            val bushiDeck = DeckCodeConverter.fetchBushiDeck(raw, server = effectiveImportServer)
                                             val allCards = viewModel.searchDeckCards("", limit = 5000)
                                             val byNumber = allCards.associateBy { it.cardNumber.uppercase() }
                                             val entries = (bushiDeck.pList + bushiDeck.list + bushiDeck.subList).mapNotNull { bc ->
@@ -1674,7 +1725,7 @@ fun HocgScreen(
                         Text(
                             when (deckImportMode) {
                                 DeckImportMode.HOLODUEL -> "부시나비 코드로 변환"
-                                DeckImportMode.BUSHIROAD -> "홀로듀얼 코드로 변환"
+                                DeckImportMode.BUSHIROAD_GL, DeckImportMode.BUSHIROAD_JP -> "홀로듀얼 코드로 변환"
                             }
                         )
                     }
@@ -1716,7 +1767,7 @@ fun HocgScreen(
                                         savedDecks.add(deck)
                                         if (persistSavedDecks(previous)) {
                                             deckImportText = ""
-                                            showToast("홀로듀얼 덱 가져오기가 완료되었습니다.")
+                                            showToast("덱 불러오기 성공")
                                         }
                                     }
                                     return@launch
@@ -1735,13 +1786,13 @@ fun HocgScreen(
                                 }
                                 if (persistSavedDecks()) {
                                     deckImportText = ""
-                                    showToast("덱 가져오기가 완료되었습니다.")
+                                    showToast("덱 불러오기 성공")
                                 }
                             }
-                            DeckImportMode.BUSHIROAD -> scope.launch {
+                            DeckImportMode.BUSHIROAD_GL, DeckImportMode.BUSHIROAD_JP -> scope.launch {
                                 showToast("부시나비에서 덱 정보를 불러오는 중...")
                                 runCatching {
-                                    val bushiDeck = DeckCodeConverter.fetchBushiDeck(raw, server = selectedBushiServer)
+                                    val bushiDeck = DeckCodeConverter.fetchBushiDeck(raw, server = effectiveImportServer)
                                     val allCards = viewModel.searchDeckCards("", limit = 5000)
                                     val byNumber = allCards.associateBy { it.cardNumber.uppercase() }
                                     val entries = (bushiDeck.pList + bushiDeck.list + bushiDeck.subList).mapNotNull { bc ->
@@ -1754,7 +1805,7 @@ fun HocgScreen(
                                     savedDecks.add(deck)
                                     if (persistSavedDecks(previous)) {
                                         deckImportText = ""
-                                        showToast("부시나비 덱 가져오기가 완료되었습니다.")
+                                        showToast("덱 불러오기 성공")
                                     }
                                 }.onFailure { e ->
                                     showToast("부시나비 불러오기 실패: ${e.message?.take(80)}")
@@ -1762,7 +1813,7 @@ fun HocgScreen(
                             }
                         }
                     },
-                ) { Text("가져오기") }
+                ) { Text("불러오기") }
             },
             dismissButton = {
                 TextButton(onClick = { showingDeckImportDialog = false }) { Text("취소") }
@@ -1981,7 +2032,13 @@ fun HocgScreen(
                         activeTab = AppBottomTab.SEARCH
                     }
                 },
-                    onImport = {
+                    onImport = { mode ->
+                        deckImportMode = mode
+                        when (mode) {
+                            DeckImportMode.BUSHIROAD_JP -> selectedBushiServer = DeckCodeConverter.BushiServer.JAPAN
+                            DeckImportMode.BUSHIROAD_GL -> selectedBushiServer = DeckCodeConverter.BushiServer.GLOBAL_JP
+                            DeckImportMode.HOLODUEL -> Unit
+                        }
                         deckImportText = ""
                         showingDeckImportDialog = true
                     },
@@ -2055,7 +2112,7 @@ fun HocgScreen(
                                 bitmap.recycle()
                             }
                             showToast(
-                                if (ok) "덱 이미지가 갤러리에 저장되었습니다." else "덱 이미지 저장에 실패했습니다. 권한을 확인해 주세요."
+                                if (ok) "덱 이미지(JPG)가 갤러리에 저장되었습니다." else "덱 이미지 저장에 실패했습니다. 권한을 확인해 주세요."
                             )
                         }
                     },
@@ -2495,7 +2552,7 @@ private fun DeckListScreen(
     innerPadding: androidx.compose.foundation.layout.PaddingValues,
     decks: List<DeckUi>,
     onBack: () -> Unit,
-    onImport: () -> Unit,
+    onImport: (DeckImportMode) -> Unit,
     onExportCode: (DeckUi) -> Unit,
     onExportDelta: (DeckUi) -> Unit,
     onExportBushi: (DeckUi) -> Unit,
@@ -2510,26 +2567,43 @@ private fun DeckListScreen(
         modifier = Modifier.fillMaxSize().padding(innerPadding).padding(metrics.screenPadding),
         verticalArrangement = Arrangement.spacedBy(metrics.sectionSpacing),
     ) {
+        // 1행: 좌측 취소 유지 + 중앙 '덱 목록'
         Box(modifier = Modifier.fillMaxWidth()) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    ModernActionButton(text = "취소", onClick = onBack)
-                    ModernActionButton(text = "가져오기", onClick = onImport)
-                }
-                ModernIconActionButton(onClick = onAdd) {
-                    Icon(Icons.Default.Add, contentDescription = "추가", tint = MaterialTheme.colorScheme.onPrimaryContainer)
-                }
-            }
+            ModernActionButton(
+                text = "취소",
+                onClick = onBack,
+                modifier = Modifier.align(Alignment.CenterStart),
+            )
             Text(
-                "덱 리스트",
+                "덱 목록",
                 modifier = Modifier.align(Alignment.Center),
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Bold,
             )
+        }
+        // 2행: '가져오기' 텍스트 + [홀로듀얼] [부시나비GL] [부시나비JP] 버튼 + 우측 끝 [+] 버튼
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "가져오기",
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+            )
+            DeckImportMode.entries.forEach { mode ->
+                ModernActionButton(
+                    text = mode.label,
+                    onClick = { onImport(mode) },
+                )
+            }
+            Spacer(modifier = Modifier.weight(1f))
+            ModernIconActionButton(onClick = onAdd) {
+                Icon(Icons.Default.Add, contentDescription = "새 덱 추가", tint = MaterialTheme.colorScheme.onPrimaryContainer)
+            }
         }
         LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             items(decks.indices.toList(), key = { decks[it].id }) { idx ->
@@ -2583,7 +2657,7 @@ private fun DeckListScreen(
                                             horizontalArrangement = Arrangement.SpaceBetween,
                                             verticalAlignment = Alignment.CenterVertically,
                                         ) {
-                                            Text("코드로 내보내기")
+                                            Text("내보내기")
                                             Icon(
                                                 imageVector = if (exportMenuExpanded) Icons.Default.KeyboardArrowDown else Icons.Default.KeyboardArrowRight,
                                                 contentDescription = null,
@@ -2597,11 +2671,27 @@ private fun DeckListScreen(
                                 )
                                 if (exportMenuExpanded) {
                                     DropdownMenuItem(
+                                        text = { Text("부시나비 (GL / JP 선택)") },
+                                        onClick = {
+                                            menuExpanded = false
+                                            exportMenuExpanded = false
+                                            onExportBushi(deck)
+                                        },
+                                    )
+                                    DropdownMenuItem(
                                         text = { Text("홀로듀얼 코드") },
                                         onClick = {
                                             menuExpanded = false
                                             exportMenuExpanded = false
                                             onExportCode(deck)
+                                        },
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("이미지로 내보내기 (JPG)") },
+                                        onClick = {
+                                            menuExpanded = false
+                                            exportMenuExpanded = false
+                                            onExportImage(deck)
                                         },
                                     )
                                     DropdownMenuItem(
@@ -2612,23 +2702,7 @@ private fun DeckListScreen(
                                             onExportDelta(deck)
                                         },
                                     )
-                                    DropdownMenuItem(
-                                        text = { Text("부시나비 코드") },
-                                        onClick = {
-                                            menuExpanded = false
-                                            exportMenuExpanded = false
-                                            onExportBushi(deck)
-                                        },
-                                    )
                                 }
-                                DropdownMenuItem(
-                                    text = { Text("이미지로 내보내기") },
-                                    onClick = {
-                                        menuExpanded = false
-                                        exportMenuExpanded = false
-                                        onExportImage(deck)
-                                    },
-                                )
                                 DropdownMenuItem(
                                     text = { Text("삭제") },
                                     onClick = {
