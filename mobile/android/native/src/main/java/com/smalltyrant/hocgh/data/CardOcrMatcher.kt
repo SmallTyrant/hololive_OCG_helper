@@ -122,14 +122,14 @@ class CardOcrIndex internal constructor(
         val nameLines = nameClean.normLines
         val skillLines = skillClean.normLines
 
-        // 스탯/스테이지는 이미지 영역을 제외한 이름+텍스트 영역에서만 추출
-        val statSourceText = buildString {
-            if (nameClean.text.isNotEmpty()) append(nameClean.text).append('\n')
-            if (effectClean.text.isNotEmpty()) append(effectClean.text)
+        // 스탯/스테이지는 상단 이름 영역에서 추출 (효과 본문의 '自分の推しホロメン', 'HP20回復' 오감지 방지)
+        // 단, 서포트 카드 하단의 'LIMITED'만 텍스트 영역에서 보조 감지
+        val obsHp = CardOcrMatcher.extractHpValue(nameClean.text)
+        val obsLife = CardOcrMatcher.extractLifeValue(nameClean.text)
+        var obsStage = CardOcrMatcher.detectObservedStage(nameClean.text, obsLife, obsHp)
+        if (obsStage.isEmpty() && effectClean.text.contains("limited", ignoreCase = true)) {
+            obsStage = "support"
         }
-        val obsHp = CardOcrMatcher.extractHpValue(statSourceText)
-        val obsLife = CardOcrMatcher.extractLifeValue(statSourceText)
-        val obsStage = CardOcrMatcher.detectObservedStage(statSourceText, obsLife)
         val obsFamily = CardOcrMatcher.stageFamily(obsStage)
 
         // 이름 영역 전용 유사도/부분일치 캐시 (고유 normNameJa 기준 1회 계산)
@@ -497,12 +497,14 @@ object CardOcrMatcher {
         return normalizeOcrKey(m.groupValues[1])
     }
 
-    internal fun detectObservedStage(rawText: String, obsLife: String): String {
+    internal fun detectObservedStage(rawText: String, obsLife: String, obsHp: String = ""): String {
         val low = rawText.lowercase()
+        val hasHolomenBloom = low.contains("buzz") || low.contains("2nd") || low.contains("1st") || low.contains("debut")
         return when {
-            rawText.contains("推し") || obsLife.isNotEmpty() -> "oshi"
-            rawText.contains("サポート") || low.contains("limited") -> "support"
-            rawText.contains("エール") && !rawText.contains("ホロメン") -> "yell"
+            obsLife.isNotEmpty() -> "oshi"
+            rawText.contains("推し") && !hasHolomenBloom && obsHp.isEmpty() -> "oshi"
+            rawText.contains("サポート") || (low.contains("limited") && !hasHolomenBloom && obsHp.isEmpty()) -> "support"
+            rawText.contains("エール") && !rawText.contains("ホロメン") && !hasHolomenBloom && obsHp.isEmpty() -> "yell"
             low.contains("buzz") -> "buzz"
             low.contains("2nd") -> "2nd"
             low.contains("1st") -> "1st"
