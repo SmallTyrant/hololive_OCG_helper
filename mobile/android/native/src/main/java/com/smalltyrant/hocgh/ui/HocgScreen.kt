@@ -62,7 +62,11 @@ import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.CropFree
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.PhotoCamera
+import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Style
@@ -330,7 +334,6 @@ private enum class DetailTextLanguage {
 }
 
 private enum class DeckImportMode(val label: String) {
-    HOLODUEL("홀로듀얼"),
     BUSHIROAD_GL("부시나비GL"),
     BUSHIROAD_JP("부시나비JP"),
 }
@@ -1252,9 +1255,9 @@ fun HocgScreen(
     var renamingDeckTitle by remember { mutableStateOf("") }
     var showingDeckImportDialog by remember { mutableStateOf(false) }
     var deckImportText by remember { mutableStateOf("") }
-    var deckImportMode by remember { mutableStateOf(DeckImportMode.HOLODUEL) }
-    var selectedBushiServer by remember { mutableStateOf(DeckCodeConverter.BushiServer.JAPAN) }
-    var bushiExportTargetDeck by remember { mutableStateOf<DeckUi?>(null) }
+    var deckImportMode by remember { mutableStateOf(DeckImportMode.BUSHIROAD_GL) }
+    var selectedBushiServer by remember { mutableStateOf(DeckCodeConverter.BushiServer.GLOBAL_JP) }
+    var actionTargetDeck by remember { mutableStateOf<DeckUi?>(null) }
     var deckCardFilter by remember { mutableStateOf(DeckCardFilter.ALL) }
     val metrics = rememberResponsiveUiMetrics()
     /** 레어리티 선택 BottomSheet 용 — null 이면 닫힘 */
@@ -1515,16 +1518,14 @@ fun HocgScreen(
             } else {
                 DeckCodeConverter.BushiServer.GLOBAL_JP
             }
-            DeckImportMode.HOLODUEL -> selectedBushiServer
         }
         AlertDialog(
             onDismissRequest = { showingDeckImportDialog = false },
             title = {
                 Text(
                     when (deckImportMode) {
-                        DeckImportMode.HOLODUEL -> "홀로듀얼 덱 가져오기"
-                        DeckImportMode.BUSHIROAD_GL -> "부시나비GL 덱 가져오기"
-                        DeckImportMode.BUSHIROAD_JP -> "부시나비JP 덱 가져오기"
+                        DeckImportMode.BUSHIROAD_GL -> "부시나비GL 코드 가져오기"
+                        DeckImportMode.BUSHIROAD_JP -> "부시나비JP 코드 가져오기"
                     }
                 )
             },
@@ -1532,7 +1533,6 @@ fun HocgScreen(
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
                         text = when (deckImportMode) {
-                            DeckImportMode.HOLODUEL -> "홀로듀얼 덱 코드(Base64)를 붙여넣어 주세요."
                             DeckImportMode.BUSHIROAD_GL -> "부시나비 글로벌 URL 또는 코드를 붙여넣어 주세요.\n예: 6ADJR (URL 입력 시 서버 자동 감지)"
                             DeckImportMode.BUSHIROAD_JP -> "부시나비 일본 URL 또는 코드를 붙여넣어 주세요.\n예: 6ADJR (URL 전체 입력 불필요)"
                         },
@@ -1545,22 +1545,14 @@ fun HocgScreen(
                         label = {
                             Text(
                                 when (deckImportMode) {
-                                    DeckImportMode.HOLODUEL -> "홀로듀얼 코드"
                                     DeckImportMode.BUSHIROAD_GL -> "부시나비GL URL / 코드"
                                     DeckImportMode.BUSHIROAD_JP -> "부시나비JP URL / 코드"
                                 }
                             )
                         },
-                        placeholder = {
-                            Text(
-                                when (deckImportMode) {
-                                    DeckImportMode.HOLODUEL -> "Base64 코드를 붙여넣어 주세요"
-                                    DeckImportMode.BUSHIROAD_GL, DeckImportMode.BUSHIROAD_JP -> "예: 6ADJR"
-                                }
-                            )
-                        },
-                        minLines = 4,
-                        maxLines = 8,
+                        placeholder = { Text("예: 6ADJR") },
+                        minLines = 3,
+                        maxLines = 6,
                         modifier = Modifier.fillMaxWidth(),
                     )
                     if (deckImportMode == DeckImportMode.BUSHIROAD_GL) {
@@ -1604,130 +1596,6 @@ fun HocgScreen(
                                 }
                             }
                         }
-                    } else if (deckImportMode == DeckImportMode.HOLODUEL) {
-                        Text(
-                            text = "변환 대상 부시나비 서버",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-                            DeckCodeConverter.BushiServer.entries.forEach { server ->
-                                val selected = selectedBushiServer == server
-                                Box(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .background(
-                                            if (selected) MaterialTheme.colorScheme.primaryContainer
-                                            else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
-                                        )
-                                        .border(
-                                            BorderStroke(
-                                                1.dp,
-                                                if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
-                                            ),
-                                            RoundedCornerShape(10.dp),
-                                        )
-                                        .clickable { selectedBushiServer = server }
-                                        .padding(horizontal = 6.dp, vertical = 6.dp),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Text(
-                                        text = when (server) {
-                                            DeckCodeConverter.BushiServer.JAPAN -> "일본"
-                                            DeckCodeConverter.BushiServer.GLOBAL_JP -> "글로벌(일판)"
-                                            DeckCodeConverter.BushiServer.GLOBAL_EN -> "글로벌(영판)"
-                                        },
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
-                                        color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1,
-                                    )
-                                }
-                            }
-                        }
-                    }
-                    ElevatedButton(
-                        onClick = {
-                            val raw = deckImportText.trim()
-                            if (raw.isEmpty()) {
-                                showToast("변환할 코드가 비어 있습니다.")
-                                return@ElevatedButton
-                            }
-                            scope.launch {
-                                when (deckImportMode) {
-                                    DeckImportMode.HOLODUEL -> {
-                                        showToast("부시나비(${selectedBushiServer.label}) 코드로 변환 중...")
-                                        runCatching {
-                                            val holoDuelDeck = withContext(Dispatchers.IO) {
-                                                DeckCodeConverter.importHoloDuel(raw)
-                                            } ?: error("홀로듀얼 코드 형식이 올바르지 않습니다.")
-                                            val allCards = viewModel.searchDeckCards("", limit = 5000)
-                                            val byNumber = allCards.associateBy { it.cardNumber.uppercase() }
-                                            val entries = mutableListOf<Triple<String, Int, DeckCardCandidate>>()
-                                            byNumber[holoDuelDeck.oshiCardNumber.uppercase()]?.let {
-                                                entries += Triple(it.cardNumber, 1, it)
-                                            }
-                                            for ((cn, qty) in holoDuelDeck.deckEntries) {
-                                                byNumber[cn.uppercase()]?.let { entries += Triple(it.cardNumber, qty, it) }
-                                            }
-                                            for ((cn, qty) in holoDuelDeck.cheerEntries) {
-                                                byNumber[cn.uppercase()]?.let { entries += Triple(it.cardNumber, qty, it) }
-                                            }
-                                            if (entries.isEmpty()) error("카드 정보를 찾을 수 없습니다.")
-                                            val dbRepo = viewModel.getDbRepository()
-                                            DeckCodeConverter.publishBushiDeck(
-                                                entries = entries,
-                                                title = "변환 덱",
-                                                server = selectedBushiServer,
-                                                manageIdLookup = { printId -> dbRepo.getManageIdJp(printId) },
-                                                manageIdEnLookup = { cn, rarity -> dbRepo.getManageIdEn(cn, rarity) },
-                                            )
-                                        }.onSuccess { url ->
-                                            val clipboard = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                            clipboard?.setPrimaryClip(ClipData.newPlainText("bushiroad_deck_url", url))
-                                            deckImportText = ""
-                                            showingDeckImportDialog = false
-                                            showToast("부시나비(${selectedBushiServer.label}) URL이 클립보드에 복사되었습니다.")
-                                        }.onFailure { e ->
-                                            showToast("변환 실패: ${e.message?.take(80)}")
-                                        }
-                                    }
-                                    DeckImportMode.BUSHIROAD_GL, DeckImportMode.BUSHIROAD_JP -> {
-                                        showToast("홀로듀얼 코드로 변환 중...")
-                                        runCatching {
-                                            val bushiDeck = DeckCodeConverter.fetchBushiDeck(raw, server = effectiveImportServer)
-                                            val allCards = viewModel.searchDeckCards("", limit = 5000)
-                                            val byNumber = allCards.associateBy { it.cardNumber.uppercase() }
-                                            val entries = (bushiDeck.pList + bushiDeck.list + bushiDeck.subList).mapNotNull { bc ->
-                                                byNumber[bc.cardNumber.uppercase()]?.let { Triple(it.cardNumber, bc.num, it) }
-                                            }
-                                            DeckCodeConverter.exportHoloDuel(entries)
-                                        }.onSuccess { code ->
-                                            if (code.isNullOrBlank()) {
-                                                showToast("변환 실패: 오시 카드가 없습니다.")
-                                            } else {
-                                                val clipboard = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                                clipboard?.setPrimaryClip(ClipData.newPlainText("holoduel_deck_code", code))
-                                                deckImportText = ""
-                                                showingDeckImportDialog = false
-                                                showToast("홀로듀얼 코드가 클립보드에 복사되었습니다.")
-                                            }
-                                        }.onFailure { e ->
-                                            showToast("변환 실패: ${e.message?.take(80)}")
-                                        }
-                                    }
-                                }
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text(
-                            when (deckImportMode) {
-                                DeckImportMode.HOLODUEL -> "부시나비 코드로 변환"
-                                DeckImportMode.BUSHIROAD_GL, DeckImportMode.BUSHIROAD_JP -> "홀로듀얼 코드로 변환"
-                            }
-                        )
                     }
                 }
             },
@@ -1740,76 +1608,26 @@ fun HocgScreen(
                             return@TextButton
                         }
                         showingDeckImportDialog = false
-                        when (deckImportMode) {
-                            DeckImportMode.HOLODUEL -> scope.launch {
-                                // 1) HoloDuel Base64 시도
-                                val holoDuelDeck = withContext(Dispatchers.IO) {
-                                    DeckCodeConverter.importHoloDuel(raw)
-                                }
-                                if (holoDuelDeck != null) {
-                                    val allCards = viewModel.searchDeckCards("", limit = 5000)
-                                    val byNumber = allCards.associateBy { it.cardNumber.uppercase() }
-                                    val entries = mutableListOf<DeckEntryUi>()
-                                    byNumber[holoDuelDeck.oshiCardNumber.uppercase()]?.let {
-                                        entries += DeckEntryUi(it, 1, maxPerCard(it))
-                                    }
-                                    for ((cn, qty) in holoDuelDeck.deckEntries) {
-                                        byNumber[cn.uppercase()]?.let { entries += DeckEntryUi(it, qty, maxPerCard(it)) }
-                                    }
-                                    for ((cn, qty) in holoDuelDeck.cheerEntries) {
-                                        byNumber[cn.uppercase()]?.let { entries += DeckEntryUi(it, qty, maxPerCard(it)) }
-                                    }
-                                    if (entries.isEmpty()) {
-                                        showToast("카드 정보를 찾을 수 없습니다.")
-                                    } else {
-                                        val deck = DeckUi(id = java.util.UUID.randomUUID().toString(), title = "가져온 덱", entries = entries, updatedAt = System.currentTimeMillis())
-                                        val previous = savedDecks.toList()
-                                        savedDecks.add(deck)
-                                        if (persistSavedDecks(previous)) {
-                                            deckImportText = ""
-                                            showToast("덱 불러오기 성공")
-                                        }
-                                    }
-                                    return@launch
-                                }
-                                // 2) 폴백: 기존 앱 JSON
-                                val importedRecords = withContext(Dispatchers.IO) {
-                                    runCatching { deckStorage.importText(raw) }.getOrElse { emptyList() }
-                                }
-                                if (importedRecords.isEmpty()) { showToast("가져올 덱이 없습니다."); return@launch }
+                        scope.launch {
+                            showToast("부시나비에서 덱 정보를 불러오는 중...")
+                            runCatching {
+                                val bushiDeck = DeckCodeConverter.fetchBushiDeck(raw, server = effectiveImportServer)
                                 val allCards = viewModel.searchDeckCards("", limit = 5000)
-                                val importedDecks = resolveDecksFromRecords(importedRecords, allCards)
-                                if (importedDecks.isEmpty()) { showToast("가져온 코드에서 카드 정보를 찾을 수 없습니다."); return@launch }
-                                importedDecks.forEach { deck ->
-                                    val existing = savedDecks.indexOfFirst { it.id == deck.id }
-                                    if (existing >= 0) savedDecks[existing] = deck else savedDecks.add(deck)
+                                val byNumber = allCards.associateBy { it.cardNumber.uppercase() }
+                                val entries = (bushiDeck.pList + bushiDeck.list + bushiDeck.subList).mapNotNull { bc ->
+                                    byNumber[bc.cardNumber.uppercase()]?.let { DeckEntryUi(it, bc.num, maxPerCard(it)) }
                                 }
-                                if (persistSavedDecks()) {
+                                if (entries.isEmpty()) error("카드 정보를 찾을 수 없습니다.")
+                                val title = bushiDeck.title.ifBlank { "부시나비 덱" }
+                                val deck = DeckUi(id = java.util.UUID.randomUUID().toString(), title = title, entries = entries, updatedAt = System.currentTimeMillis())
+                                val previous = savedDecks.toList()
+                                savedDecks.add(deck)
+                                if (persistSavedDecks(previous)) {
                                     deckImportText = ""
                                     showToast("덱 불러오기 성공")
                                 }
-                            }
-                            DeckImportMode.BUSHIROAD_GL, DeckImportMode.BUSHIROAD_JP -> scope.launch {
-                                showToast("부시나비에서 덱 정보를 불러오는 중...")
-                                runCatching {
-                                    val bushiDeck = DeckCodeConverter.fetchBushiDeck(raw, server = effectiveImportServer)
-                                    val allCards = viewModel.searchDeckCards("", limit = 5000)
-                                    val byNumber = allCards.associateBy { it.cardNumber.uppercase() }
-                                    val entries = (bushiDeck.pList + bushiDeck.list + bushiDeck.subList).mapNotNull { bc ->
-                                        byNumber[bc.cardNumber.uppercase()]?.let { DeckEntryUi(it, bc.num, maxPerCard(it)) }
-                                    }
-                                    if (entries.isEmpty()) error("카드 정보를 찾을 수 없습니다.")
-                                    val title = bushiDeck.title.ifBlank { "부시나비 덱" }
-                                    val deck = DeckUi(id = java.util.UUID.randomUUID().toString(), title = title, entries = entries, updatedAt = System.currentTimeMillis())
-                                    val previous = savedDecks.toList()
-                                    savedDecks.add(deck)
-                                    if (persistSavedDecks(previous)) {
-                                        deckImportText = ""
-                                        showToast("덱 불러오기 성공")
-                                    }
-                                }.onFailure { e ->
-                                    showToast("부시나비 불러오기 실패: ${e.message?.take(80)}")
-                                }
+                            }.onFailure { e ->
+                                showToast("부시나비 불러오기 실패: ${e.message?.take(80)}")
                             }
                         }
                     },
@@ -1861,70 +1679,102 @@ fun HocgScreen(
         )
     }
 
-    val pendingBushiDeck = bushiExportTargetDeck
-    if (pendingBushiDeck != null) {
-        AlertDialog(
-            onDismissRequest = { bushiExportTargetDeck = null },
-            title = { Text("부시나비 서버 선택") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        text = "내보낼 부시나비(DeckLog) 서버를 선택해 주세요.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    val exportBushiroadDeck: (DeckUi, DeckCodeConverter.BushiServer) -> Unit = { targetDeck, server ->
+        selectedBushiServer = server
+        scope.launch {
+            showToast("부시나비(${server.label})에 업로드 중...")
+            val entries = targetDeck.entries.map {
+                val effectiveCard = it.displayRarity.takeIf { r -> r.isNotBlank() }
+                    ?.let { r -> it.card.copy(rarity = r) } ?: it.card
+                Triple(it.card.cardNumber, it.qty, effectiveCard)
+            }
+            runCatching {
+                val dbRepo = viewModel.getDbRepository()
+                val url = DeckCodeConverter.publishBushiDeck(
+                    entries = entries,
+                    title = targetDeck.title,
+                    server = server,
+                    manageIdLookup = { printId -> dbRepo.getManageIdJp(printId) },
+                    manageIdEnLookup = { cn, rarity -> dbRepo.getManageIdEn(cn, rarity) },
+                )
+                val clipboard = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                clipboard?.setPrimaryClip(ClipData.newPlainText("bushiroad_deck_url", url))
+                showToast("부시나비(${server.label}) URL이 클립보드에 복사되었습니다.")
+            }.onFailure { e ->
+                showToast("부시나비 업로드 실패: ${e.message?.take(100)}")
+            }
+        }
+    }
+
+    val exportDeckAsJpg: (DeckUi) -> Unit = { deck ->
+        scope.launch {
+            showToast("덱 이미지를 생성하는 중입니다...")
+            val bitmap = withContext(Dispatchers.IO) {
+                try {
+                    buildDeckExportBitmap(
+                        context = context,
+                        imageLoader = imageLoader,
+                        deck = deck,
                     )
-                    DeckCodeConverter.BushiServer.entries.forEach { server ->
-                        ElevatedButton(
-                            onClick = {
-                                val targetDeck = pendingBushiDeck
-                                selectedBushiServer = server
-                                bushiExportTargetDeck = null
-                                scope.launch {
-                                    showToast("부시나비(${server.label})에 업로드 중...")
-                                    val entries = targetDeck.entries.map {
-                                        val effectiveCard = it.displayRarity.takeIf { r -> r.isNotBlank() }
-                                            ?.let { r -> it.card.copy(rarity = r) } ?: it.card
-                                        Triple(it.card.cardNumber, it.qty, effectiveCard)
-                                    }
-                                    runCatching {
-                                        val dbRepo = viewModel.getDbRepository()
-                                        val url = DeckCodeConverter.publishBushiDeck(
-                                            entries = entries,
-                                            title = targetDeck.title,
-                                            server = server,
-                                            manageIdLookup = { printId -> dbRepo.getManageIdJp(printId) },
-                                            manageIdEnLookup = { cn, rarity -> dbRepo.getManageIdEn(cn, rarity) },
-                                        )
-                                        val clipboard = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                        clipboard?.setPrimaryClip(ClipData.newPlainText("bushiroad_deck_url", url))
-                                        showToast("부시나비(${server.label}) URL이 클립보드에 복사되었습니다.")
-                                    }.onFailure { e ->
-                                        showToast("부시나비 업로드 실패: ${e.message?.take(100)}")
-                                    }
-                                }
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Column(
-                                modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
-                                horizontalAlignment = Alignment.Start,
-                            ) {
-                                Text(server.label, fontWeight = FontWeight.Bold)
-                                Text(
-                                    server.subtitle,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                        }
-                    }
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
+                } catch (_: OutOfMemoryError) {
+                    null
+                } catch (_: Exception) {
+                    null
                 }
+            }
+            if (bitmap == null) {
+                showToast("덱 이미지 생성에 실패했습니다.")
+            } else {
+                val ok = try {
+                    saveDeckBitmapToGallery(
+                        context = context,
+                        deckTitle = deck.title,
+                        bitmap = bitmap,
+                    )
+                } finally {
+                    bitmap.recycle()
+                }
+                showToast(
+                    if (ok) "덱 이미지(JPG)가 갤러리에 저장되었습니다." else "덱 이미지 저장에 실패했습니다. 권한을 확인해 주세요."
+                )
+            }
+        }
+    }
+
+    val menuTargetDeck = actionTargetDeck
+    if (menuTargetDeck != null) {
+        DeckActionBottomSheet(
+            deck = menuTargetDeck,
+            onDismiss = { actionTargetDeck = null },
+            onRename = {
+                actionTargetDeck = null
+                renamingDeckId = menuTargetDeck.id
+                renamingDeckTitle = menuTargetDeck.title
             },
-            confirmButton = {},
-            dismissButton = {
-                TextButton(onClick = { bushiExportTargetDeck = null }) {
-                    Text("취소")
+            onExportBushiGl = {
+                actionTargetDeck = null
+                exportBushiroadDeck(menuTargetDeck, DeckCodeConverter.BushiServer.GLOBAL_JP)
+            },
+            onExportBushiJp = {
+                actionTargetDeck = null
+                exportBushiroadDeck(menuTargetDeck, DeckCodeConverter.BushiServer.JAPAN)
+            },
+            onExportImage = {
+                actionTargetDeck = null
+                exportDeckAsJpg(menuTargetDeck)
+            },
+            onDelete = {
+                actionTargetDeck = null
+                val previous = savedDecks.toList()
+                savedDecks.removeAll { it.id == menuTargetDeck.id }
+                if (editingDeckId == menuTargetDeck.id) {
+                    editingDeckId = null
+                    deckDraft.clear()
+                    deckTitle = "새 덱"
                 }
+                scope.launch { persistSavedDecks(previous) }
             },
         )
     }
@@ -2032,118 +1882,32 @@ fun HocgScreen(
                         activeTab = AppBottomTab.SEARCH
                     }
                 },
-                    onImport = { mode ->
-                        deckImportMode = mode
-                        when (mode) {
-                            DeckImportMode.BUSHIROAD_JP -> selectedBushiServer = DeckCodeConverter.BushiServer.JAPAN
-                            DeckImportMode.BUSHIROAD_GL -> selectedBushiServer = DeckCodeConverter.BushiServer.GLOBAL_JP
-                            DeckImportMode.HOLODUEL -> Unit
-                        }
-                        deckImportText = ""
-                        showingDeckImportDialog = true
-                    },
-                    onExportCode = { deck ->
-                        val entries = deck.entries.map { Triple(it.card.cardNumber, it.qty, it.card) }
-                        val code = DeckCodeConverter.exportHoloDuel(entries)
-                        if (code == null) {
-                            showToast("오시 카드가 없습니다. 덱을 확인해 주세요.")
-                        } else {
-                            val clipboard = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                            clipboard?.setPrimaryClip(ClipData.newPlainText("holoduel_deck_code", code))
-                            showToast("홀로듀얼 코드가 클립보드에 복사되었습니다.")
-                        }
-                    },
-                    onExportDelta = { deck ->
-                        scope.launch {
-                            val entries = deck.entries.map {
-                                val effectiveCard = it.displayRarity.takeIf { r -> r.isNotBlank() }
-                                    ?.let { r -> it.card.copy(rarity = r) } ?: it.card
-                                Triple(it.card.cardNumber, it.qty, effectiveCard)
-                            }
-                            val code = DeckCodeConverter.exportHoloDelta(entries, title = deck.title)
-                            if (code.isNullOrBlank()) {
-                                showToast("오시 카드가 없습니다. 덱을 확인해 주세요.")
-                            } else {
-                                val ok = saveDeckJsonToDownloads(
-                                    context = context,
-                                    deckTitle = deck.title,
-                                    jsonText = code,
-                                )
-                                if (ok) {
-                                    showToast("홀로델타 .json 파일을 Downloads에 저장했습니다.")
-                                } else {
-                                    showToast("홀로델타 .json 파일 저장에 실패했습니다.")
-                                }
-                            }
-                        }
-                    },
-                    onExportBushi = { deck ->
-                        bushiExportTargetDeck = deck
-                    },
-                    onExportImage = { deck ->
-                        scope.launch {
-                            showToast("덱 이미지를 생성하는 중입니다...")
-                            val bitmap = withContext(Dispatchers.IO) {
-                                try {
-                                    buildDeckExportBitmap(
-                                        context = context,
-                                        imageLoader = imageLoader,
-                                        deck = deck,
-                                    )
-                                } catch (cancelled: kotlinx.coroutines.CancellationException) {
-                                    throw cancelled
-                                } catch (_: OutOfMemoryError) {
-                                    null
-                                } catch (_: Exception) {
-                                    null
-                                }
-                            }
-                            if (bitmap == null) {
-                                showToast("덱 이미지 생성에 실패했습니다.")
-                                return@launch
-                            }
-                            val ok = try {
-                                saveDeckBitmapToGallery(
-                                    context = context,
-                                    deckTitle = deck.title,
-                                    bitmap = bitmap,
-                                )
-                            } finally {
-                                bitmap.recycle()
-                            }
-                            showToast(
-                                if (ok) "덱 이미지(JPG)가 갤러리에 저장되었습니다." else "덱 이미지 저장에 실패했습니다. 권한을 확인해 주세요."
-                            )
-                        }
-                    },
-                    onAdd = {
-                        deckTitle = "새 덱"
-                        deckDraft.clear()
-                        editingDeckId = null
-                        openDeckBuilder()
-                    },
-                    onEdit = { deck ->
-                        editingDeckId = deck.id
-                        deckTitle = deck.title
-                        deckDraft.clear()
-                        deckDraft.addAll(deck.entries.map { it.copy() })
-                        openDeckBuilder()
-                    },
-                    onRename = { deck ->
-                        renamingDeckId = deck.id
-                        renamingDeckTitle = deck.title
-                    },
-                    onDelete = { deck ->
-                        val previous = savedDecks.toList()
-                        savedDecks.removeAll { it.id == deck.id }
-                        if (editingDeckId == deck.id) {
-                            editingDeckId = null
-                            deckDraft.clear()
-                            deckTitle = "새 덱"
-                        }
-                        scope.launch { persistSavedDecks(previous) }
-                    },
-                )
+                onImport = { mode ->
+                    deckImportMode = mode
+                    selectedBushiServer = when (mode) {
+                        DeckImportMode.BUSHIROAD_JP -> DeckCodeConverter.BushiServer.JAPAN
+                        DeckImportMode.BUSHIROAD_GL -> DeckCodeConverter.BushiServer.GLOBAL_JP
+                    }
+                    deckImportText = ""
+                    showingDeckImportDialog = true
+                },
+                onOpenMenu = { deck ->
+                    actionTargetDeck = deck
+                },
+                onAdd = {
+                    deckTitle = "새 덱"
+                    deckDraft.clear()
+                    editingDeckId = null
+                    openDeckBuilder()
+                },
+                onEdit = { deck ->
+                    editingDeckId = deck.id
+                    deckTitle = deck.title
+                    deckDraft.clear()
+                    deckDraft.addAll(deck.entries.map { it.copy() })
+                    openDeckBuilder()
+                },
+            )
         } else if (activeTab == AppBottomTab.DECK) {
             DeckEditorScreen(
                 innerPadding = innerPadding,
@@ -2553,14 +2317,9 @@ private fun DeckListScreen(
     decks: List<DeckUi>,
     onBack: () -> Unit,
     onImport: (DeckImportMode) -> Unit,
-    onExportCode: (DeckUi) -> Unit,
-    onExportDelta: (DeckUi) -> Unit,
-    onExportBushi: (DeckUi) -> Unit,
-    onExportImage: (DeckUi) -> Unit,
+    onOpenMenu: (DeckUi) -> Unit,
     onAdd: () -> Unit,
     onEdit: (DeckUi) -> Unit,
-    onRename: (DeckUi) -> Unit,
-    onDelete: (DeckUi) -> Unit,
 ) {
     val metrics = rememberResponsiveUiMetrics()
     Column(
@@ -2581,7 +2340,7 @@ private fun DeckListScreen(
                 fontWeight = FontWeight.Bold,
             )
         }
-        // 2행: '가져오기' 텍스트 + [홀로듀얼] [부시나비GL] [부시나비JP] 버튼 + 우측 끝 [+] 버튼
+        // 2행: '가져오기' 텍스트 + [부시나비GL] [부시나비JP] + 우측 끝 [+] 버튼
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -2606,15 +2365,14 @@ private fun DeckListScreen(
             }
         }
         LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(decks.indices.toList(), key = { decks[it].id }) { idx ->
-                val deck = decks[idx]
-                var menuExpanded by remember(deck.id) { mutableStateOf(false) }
-                var exportMenuExpanded by remember(deck.id) { mutableStateOf(false) }
+            items(decks, key = { it.id }) { deck ->
+                val totalCards = remember(deck.entries) { deck.entries.sumOf { it.qty } }
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .border(BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant), RoundedCornerShape(10.dp))
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.28f))
+                        .border(BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant), RoundedCornerShape(12.dp))
                         .padding(10.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
@@ -2623,95 +2381,38 @@ private fun DeckListScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text(
-                            text = deck.title,
-                            fontWeight = FontWeight.Bold,
+                        Row(
                             modifier = Modifier
                                 .weight(1f)
                                 .clickable { onEdit(deck) }
                                 .padding(vertical = 4.dp),
-                        )
-                        Box {
-                            IconButton(onClick = { menuExpanded = true }) {
-                                Icon(Icons.Default.MoreVert, contentDescription = "덱 메뉴")
-                            }
-                            DropdownMenu(
-                                expanded = menuExpanded,
-                                onDismissRequest = {
-                                    menuExpanded = false
-                                    exportMenuExpanded = false
-                                },
-                            ) {
-                                DropdownMenuItem(
-                                    text = { Text("이름 수정") },
-                                    onClick = {
-                                        menuExpanded = false
-                                        exportMenuExpanded = false
-                                        onRename(deck)
-                                    },
-                                )
-                                DropdownMenuItem(
-                                    text = {
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.SpaceBetween,
-                                            verticalAlignment = Alignment.CenterVertically,
-                                        ) {
-                                            Text("내보내기")
-                                            Icon(
-                                                imageVector = if (exportMenuExpanded) Icons.Default.KeyboardArrowDown else Icons.Default.KeyboardArrowRight,
-                                                contentDescription = null,
-                                                modifier = Modifier.size(18.dp),
-                                            )
-                                        }
-                                    },
-                                    onClick = {
-                                        exportMenuExpanded = !exportMenuExpanded
-                                    },
-                                )
-                                if (exportMenuExpanded) {
-                                    DropdownMenuItem(
-                                        text = { Text("부시나비 (GL / JP 선택)") },
-                                        onClick = {
-                                            menuExpanded = false
-                                            exportMenuExpanded = false
-                                            onExportBushi(deck)
-                                        },
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text("홀로듀얼 코드") },
-                                        onClick = {
-                                            menuExpanded = false
-                                            exportMenuExpanded = false
-                                            onExportCode(deck)
-                                        },
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text("이미지로 내보내기 (JPG)") },
-                                        onClick = {
-                                            menuExpanded = false
-                                            exportMenuExpanded = false
-                                            onExportImage(deck)
-                                        },
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text("홀로델타 .json 파일") },
-                                        onClick = {
-                                            menuExpanded = false
-                                            exportMenuExpanded = false
-                                            onExportDelta(deck)
-                                        },
-                                    )
-                                }
-                                DropdownMenuItem(
-                                    text = { Text("삭제") },
-                                    onClick = {
-                                        menuExpanded = false
-                                        exportMenuExpanded = false
-                                        onDelete(deck)
-                                    },
-                                )
-                            }
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = deck.title,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = "${totalCards}장",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier
+                                    .background(MaterialTheme.colorScheme.secondaryContainer, RoundedCornerShape(8.dp))
+                                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                            )
+                        }
+                        IconButton(
+                            onClick = { onOpenMenu(deck) },
+                            modifier = Modifier.size(36.dp),
+                        ) {
+                            Icon(
+                                Icons.Default.MoreVert,
+                                contentDescription = "덱 메뉴",
+                                tint = MaterialTheme.colorScheme.primary,
+                            )
                         }
                     }
                     Row(
@@ -4569,6 +4270,151 @@ internal fun FloatingToastPill(
                 fontWeight = FontWeight.SemiBold,
                 color = androidx.compose.ui.graphics.Color.White,
                 textAlign = TextAlign.Center,
+            )
+        }
+    }
+}
+
+@OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
+@Composable
+private fun DeckActionBottomSheet(
+    deck: DeckUi,
+    onDismiss: () -> Unit,
+    onRename: () -> Unit,
+    onExportBushiGl: () -> Unit,
+    onExportBushiJp: () -> Unit,
+    onExportImage: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    val sheetState = androidx.compose.material3.rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val sheetShape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
+    val accentBlue = androidx.compose.ui.graphics.Color(0xFF8CC8FF)
+    val dangerRed = androidx.compose.ui.graphics.Color(0xFFFF6B6B)
+    val totalCards = remember(deck.entries) { deck.entries.sumOf { it.qty } }
+
+    androidx.compose.material3.ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        shape = sheetShape,
+        containerColor = androidx.compose.ui.graphics.Color(0xEE14171F),
+        contentColor = androidx.compose.ui.graphics.Color.White,
+        dragHandle = {
+            Box(
+                modifier = Modifier
+                    .padding(top = 10.dp, bottom = 6.dp)
+                    .width(38.dp)
+                    .height(4.dp)
+                    .clip(RoundedCornerShape(50))
+                    .background(androidx.compose.ui.graphics.Color.White.copy(alpha = 0.28f)),
+            )
+        },
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 18.dp)
+                .padding(bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = deck.title,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = androidx.compose.ui.graphics.Color.White,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    text = "${totalCards}장",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = accentBlue,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+
+            @Composable
+            fun ActionRow(
+                icon: androidx.compose.ui.graphics.vector.ImageVector,
+                title: String,
+                subtitle: String,
+                tint: androidx.compose.ui.graphics.Color = androidx.compose.ui.graphics.Color.White,
+                bgColor: androidx.compose.ui.graphics.Color = androidx.compose.ui.graphics.Color.White.copy(alpha = 0.08f),
+                borderColor: androidx.compose.ui.graphics.Color = androidx.compose.ui.graphics.Color.White.copy(alpha = 0.14f),
+                onClick: () -> Unit,
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(bgColor)
+                        .border(BorderStroke(1.dp, borderColor), RoundedCornerShape(16.dp))
+                        .clickable(onClick = onClick)
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = null,
+                        tint = tint,
+                        modifier = Modifier.size(20.dp),
+                    )
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                        Text(
+                            text = title,
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = tint,
+                        )
+                        Text(
+                            text = subtitle,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = tint.copy(alpha = 0.68f),
+                        )
+                    }
+                }
+            }
+
+            ActionRow(
+                icon = Icons.Default.Edit,
+                title = "덱 이름 수정",
+                subtitle = "저장된 덱 제목 변경",
+                onClick = onRename,
+            )
+            ActionRow(
+                icon = Icons.Default.Public,
+                title = "부시나비GL",
+                subtitle = "글로벌 서버 덱 코드(URL) 내보내기",
+                tint = accentBlue,
+                onClick = onExportBushiGl,
+            )
+            ActionRow(
+                icon = Icons.Default.Link,
+                title = "부시나비JP",
+                subtitle = "일본 서버 덱 코드(URL) 내보내기",
+                tint = accentBlue,
+                onClick = onExportBushiJp,
+            )
+            ActionRow(
+                icon = Icons.Default.Image,
+                title = "이미지 내보내기",
+                subtitle = "오시·일반·스킬·옐 4단 JPG 카드시트 저장",
+                onClick = onExportImage,
+            )
+            ActionRow(
+                icon = Icons.Default.Delete,
+                title = "삭제",
+                subtitle = "덱 목록에서 영구 삭제",
+                tint = dangerRed,
+                bgColor = dangerRed.copy(alpha = 0.14f),
+                borderColor = dangerRed.copy(alpha = 0.35f),
+                onClick = onDelete,
             )
         }
     }
