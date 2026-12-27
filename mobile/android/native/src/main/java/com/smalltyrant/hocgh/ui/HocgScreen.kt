@@ -1781,8 +1781,8 @@ fun HocgScreen(
 
     if (showingOcrScanner) {
         CardOcrScannerDialog(
-            onMatchOcrText = { rawText, isPhotoPick ->
-                viewModel.matchOcrText(rawText, isPhotoPick)
+            onMatchOcrZoned = { zoned, isPhotoPick ->
+                viewModel.matchOcrZoned(zoned, isPhotoPick)
             },
             onCardRecognized = { matched ->
                 showingOcrScanner = false

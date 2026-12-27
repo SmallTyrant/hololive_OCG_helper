@@ -11,9 +11,46 @@ data class OcrCardCatalogRow(
     val jaText: String,
 )
 
+data class OcrObservedLine(
+    val text: String,
+    val minY: Double,
+    val maxY: Double,
+)
+
+/**
+ * 카드 물리 구조 기준 4영역 분할 OCR 텍스트.
+ * - nameZoneText: 상단 이름 영역 (카드명 / Bloom / HP / LIFE)
+ * - imageZoneText: 일러스트 이미지 영역 (오인식 방지를 위해 매칭 제외)
+ * - skillZoneText: 하단 스킬·아츠 이름 영역
+ * - effectZoneText: 하단 효과 본문 텍스트 영역
+ */
+data class OcrZonedText(
+    val rawText: String,
+    val nameZoneText: String,
+    val imageZoneText: String,
+    val skillZoneText: String,
+    val effectZoneText: String,
+    val hasZoneLayout: Boolean = true,
+) {
+    val isBlank: Boolean
+        get() = rawText.isBlank()
+
+    companion object {
+        fun fromRawText(rawText: String): OcrZonedText = OcrZonedText(
+            rawText = rawText,
+            nameZoneText = rawText,
+            imageZoneText = "",
+            skillZoneText = rawText,
+            effectZoneText = rawText,
+            hasZoneLayout = false,
+        )
+    }
+}
+
 data class OcrScoredCandidate(
     val row: PrintRow,
     val score: Int,
+    val isAutoLockable: Boolean = true,
 )
 
 data class OcrMatchResult(
@@ -37,90 +74,86 @@ class CardOcrIndex internal constructor(
         val hp: String,
         val life: String,
         val stage: String,
-        val phrases: List<PhraseWeight>,
+        val skillNames: List<PhraseWeight>,
+        val effectPhrases: List<PhraseWeight>,
         val tags: Set<String>,
         val isTagCollidingSupport: Boolean,
         val uniqueKanaSuffix: String,
     )
 
     fun match(rawText: String, isPhotoPick: Boolean = false): OcrMatchResult {
-        if (rawText.isBlank()) {
+        return match(OcrZonedText.fromRawText(rawText), isPhotoPick = isPhotoPick)
+    }
+
+    fun match(zoned: OcrZonedText, isPhotoPick: Boolean = false): OcrMatchResult {
+        if (zoned.isBlank) {
             return OcrMatchResult(autoMatched = null, candidates = emptyList())
         }
 
         // 1단계: 카드번호 후보(앞의 작은 'h' 누락 포함) 즉시 매칭
-        for (candidate in CardOcrMatcher.extractCardNumberCandidates(rawText)) {
+        for (candidate in CardOcrMatcher.extractCardNumberCandidates(zoned.rawText)) {
             val exact = byCardNumber[candidate.uppercase()]
             if (exact != null) {
                 return OcrMatchResult(
                     autoMatched = exact,
-                    candidates = listOf(OcrScoredCandidate(row = exact, score = 1000)),
+                    candidates = listOf(OcrScoredCandidate(row = exact, score = 1000, isAutoLockable = true)),
                 )
             }
         }
 
-        // 2단계: #태그 토큰/줄을 이름·구절 매칭 대상에서 분리하고 보조 검증 신호로만 사용
+        // 2단계: 4영역(이름 / 이미지[제외] / 스킬이름 / 효과텍스트) 분리 정규화
         val obsTags = HashSet<String>()
-        val cleanLines = ArrayList<String>()
-        val ocrLines = HashSet<String>()
-        for (rawLine in rawText.lineSequence()) {
-            val trimmed = rawLine.trim()
-            if (trimmed.isEmpty()) continue
-
-            val foundTags = CardOcrMatcher.extractHashtagKeys(trimmed)
-            obsTags.addAll(foundTags)
-
-            // '#'으로 시작하거나 다중 태그가 나열된 태그 줄은 카드명/구절 매칭에서 제외
-            if (trimmed.startsWith('#') || trimmed.startsWith('＃') || foundTags.size >= 2) {
-                continue
-            }
-
-            val stripped = CardOcrMatcher.stripHashtagTokens(trimmed)
-            val normStripped = CardOcrMatcher.normalizeOcrKey(stripped)
-            if (foundTags.isNotEmpty() && normStripped.length < 4) {
-                continue
-            }
-            if (stripped.isNotEmpty()) {
-                cleanLines += stripped
-                if (normStripped.length >= 2) {
-                    ocrLines += normStripped
-                }
-            }
+        for (rawLine in zoned.rawText.lineSequence()) {
+            obsTags.addAll(CardOcrMatcher.extractHashtagKeys(rawLine))
         }
 
-        val nonTagText = cleanLines.joinToString("\n")
-        val ocrBlob = CardOcrMatcher.normalizeOcrKey(nonTagText)
-        if (ocrBlob.length < 2) {
+        val nameClean = CardOcrMatcher.cleanNonTagZoneText(zoned.nameZoneText)
+        val skillClean = CardOcrMatcher.cleanNonTagZoneText(zoned.skillZoneText)
+        val effectClean = CardOcrMatcher.cleanNonTagZoneText(zoned.effectZoneText)
+
+        val nameBlob = CardOcrMatcher.normalizeOcrKey(nameClean.text)
+        val skillBlob = CardOcrMatcher.normalizeOcrKey(skillClean.text)
+        val effectBlob = CardOcrMatcher.normalizeOcrKey(effectClean.text)
+
+        if (nameBlob.length < 2 && skillBlob.length < 2 && effectBlob.length < 2) {
             return OcrMatchResult(autoMatched = null, candidates = emptyList())
         }
 
-        val obsHp = CardOcrMatcher.extractHpValue(nonTagText)
-        val obsLife = CardOcrMatcher.extractLifeValue(nonTagText)
-        val obsStage = CardOcrMatcher.detectObservedStage(nonTagText, obsLife)
+        val nameLines = nameClean.normLines
+        val skillLines = skillClean.normLines
+
+        // 스탯/스테이지는 이미지 영역을 제외한 이름+텍스트 영역에서만 추출
+        val statSourceText = buildString {
+            if (nameClean.text.isNotEmpty()) append(nameClean.text).append('\n')
+            if (effectClean.text.isNotEmpty()) append(effectClean.text)
+        }
+        val obsHp = CardOcrMatcher.extractHpValue(statSourceText)
+        val obsLife = CardOcrMatcher.extractLifeValue(statSourceText)
+        val obsStage = CardOcrMatcher.detectObservedStage(statSourceText, obsLife)
         val obsFamily = CardOcrMatcher.stageFamily(obsStage)
 
-        // 이름 유사도/부분일치 결과 캐시 (고유 normNameJa 기준 1회만 계산)
-        // 0=미일치, 1=고유 가나 접미사, 2=편집거리2(7자+), 3=편집거리1, 4=본문 포함, 5=라인 정확일치
+        // 이름 영역 전용 유사도/부분일치 캐시 (고유 normNameJa 기준 1회 계산)
+        // 0=미일치, 1=고유 가나 접미사, 2=편집거리2(7자+), 3=편집거리1, 4=이름영역 포함, 5=이름영역 라인 정확일치
         val nameMatchCache = HashMap<String, Int>()
-        fun evaluateNameMatch(entry: IndexedEntry, phraseHits: Int): Int {
+        fun evaluateNameMatch(entry: IndexedEntry, skillOrEffectHits: Int): Int {
             val nja = entry.normNameJa
-            if (nja.isEmpty()) return 0
+            if (nja.isEmpty() || nameBlob.length < 2) return 0
 
-            // 태그와 이름이 동일한 서포트 카드(ReGLOSS, 秘密結社holoX 등)는 단독 라인 정확일치만 인정
+            // 태그와 이름이 동일한 서포트 카드(ReGLOSS, 秘密結社holoX 등)는 이름 영역 단독 라인 정확일치만 인정
             if (entry.isTagCollidingSupport) {
-                return if (ocrLines.contains(nja)) 5 else 0
+                return if (nameLines.contains(nja)) 5 else 0
             }
 
             val cached = nameMatchCache.getOrPut(nja) {
                 when {
-                    ocrLines.contains(nja) -> 5
-                    nja.length >= 4 && ocrBlob.contains(nja) -> 4
+                    nameLines.contains(nja) -> 5
+                    nja.length >= 4 && nameBlob.contains(nja) -> 4
                     else -> {
                         var kind = 0
                         if (nja.length >= 4) {
                             val maxDist = if (nja.length >= 7) 2 else 1
                             var bestDist = maxDist + 1
-                            for (line in ocrLines) {
+                            for (line in nameLines) {
                                 if (kotlin.math.abs(line.length - nja.length) <= maxDist) {
                                     val dist = CardOcrMatcher.levenshteinBounded(line, nja, maxDist)
                                     if (dist < bestDist) {
@@ -134,7 +167,7 @@ class CardOcrIndex internal constructor(
                         }
                         if (kind == 0 && entry.uniqueKanaSuffix.isNotEmpty()) {
                             val suf = entry.uniqueKanaSuffix
-                            if (ocrLines.contains(suf) || ocrBlob.contains(suf)) {
+                            if (nameLines.contains(suf) || nameBlob.contains(suf)) {
                                 kind = 1
                             }
                         }
@@ -142,37 +175,59 @@ class CardOcrIndex internal constructor(
                     }
                 }
             }
-            if (cached == 0 && nja.length >= 2 && phraseHits > 0 && ocrBlob.contains(nja)) {
+            if (cached == 0 && nja.length >= 2 && skillOrEffectHits > 0 && nameBlob.contains(nja)) {
                 return 4
             }
             return cached
         }
 
-        data class ScoredInternal(
-            val row: PrintRow,
-            val score: Int,
-            val allowAuto: Boolean,
-        )
-
-        val scored = ArrayList<ScoredInternal>(8)
+        val scored = ArrayList<OcrScoredCandidate>(8)
         for (entry in entries) {
             var score = 0
-            var phraseHits = 0
+            var skillHits = 0
+            var uniqueSkillHits = 0
+            var effectHits = 0
+            var effectScore = 0
 
-            for (pw in entry.phrases) {
-                if (ocrBlob.contains(pw.phrase)) {
-                    phraseHits += 1
-                    val lenBonus = ((pw.phrase.length - 4).coerceAtLeast(0) * 2).coerceAtMost(14)
-                    score += when {
-                        pw.docFreq == 1 -> 60 + lenBonus
-                        pw.docFreq <= 3 -> 44 + lenBonus
-                        pw.docFreq <= 8 -> 28
-                        else -> 15
+            // 1) 스킬 이름 영역 매칭
+            if (skillBlob.length >= 2) {
+                for (sk in entry.skillNames) {
+                    val matchedSkill = skillLines.contains(sk.phrase) ||
+                        (sk.phrase.length >= 3 && skillBlob.contains(sk.phrase))
+                    if (matchedSkill) {
+                        skillHits += 1
+                        if (sk.docFreq == 1 && sk.phrase.length >= 5) {
+                            uniqueSkillHits += 1
+                        }
+                        val lenBonus = ((sk.phrase.length - 4).coerceAtLeast(0) * 2).coerceAtMost(14)
+                        score += when {
+                            sk.docFreq == 1 -> 66 + lenBonus
+                            sk.docFreq <= 3 -> 48 + lenBonus
+                            sk.docFreq <= 8 -> 30
+                            else -> 16
+                        }
                     }
                 }
             }
 
-            val nameMatchKind = evaluateNameMatch(entry, phraseHits)
+            // 2) 텍스트 영역(효과 본문) 매칭 — 가중치 제한(최대 +50), 단독 자동 확정 불가
+            if (effectBlob.length >= 4) {
+                for (ef in entry.effectPhrases) {
+                    if (effectBlob.contains(ef.phrase)) {
+                        effectHits += 1
+                        effectScore += when {
+                            ef.docFreq == 1 -> 28
+                            ef.docFreq <= 3 -> 18
+                            ef.docFreq <= 8 -> 12
+                            else -> 6
+                        }
+                    }
+                }
+                score += effectScore.coerceAtMost(50)
+            }
+
+            // 3) 이름 영역 매칭 (이미지 영역/효과 본문 텍스트에서는 이름 매칭 불가)
+            val nameMatchKind = evaluateNameMatch(entry, skillHits + effectHits)
             val hasName = nameMatchKind > 0
             if (hasName) {
                 val base = when {
@@ -188,12 +243,12 @@ class CardOcrIndex internal constructor(
                 }
             }
 
-            if (!hasName && phraseHits == 0) {
+            if (!hasName && skillHits == 0 && effectHits == 0) {
                 continue
             }
 
-            // #태그는 주 신호(이름/구절)가 있을 때 보조 검증 가점으로만 반영
-            if (obsTags.isNotEmpty() && entry.tags.isNotEmpty()) {
+            // #태그는 이름 또는 스킬 이름이 일치했을 때만 보조 검증 가점으로 반영
+            if ((hasName || skillHits > 0) && obsTags.isNotEmpty() && entry.tags.isNotEmpty()) {
                 var tagHits = 0
                 for (t in obsTags) {
                     if (entry.tags.contains(t)) tagHits += 1
@@ -203,61 +258,101 @@ class CardOcrIndex internal constructor(
                 }
             }
 
-            // 카드 타입/스탯 모순 강력 감점
+            // 카드 타입/스탯 일관성 검증
+            var hpMatched = false
+            var hpContradicted = false
             if (obsHp.isNotEmpty()) {
-                score += when {
-                    entry.hp == obsHp -> 20
-                    entry.hp.isNotEmpty() -> -14
-                    else -> -45
+                when {
+                    entry.hp == obsHp -> {
+                        score += 20
+                        hpMatched = true
+                    }
+                    entry.hp.isNotEmpty() -> {
+                        score -= 14
+                        hpContradicted = true
+                    }
+                    else -> {
+                        score -= 45
+                        hpContradicted = true
+                    }
                 }
             }
 
+            var lifeMatched = false
+            var lifeContradicted = false
             if (obsLife.isNotEmpty()) {
-                score += when {
-                    entry.life == obsLife -> 18
-                    entry.life.isNotEmpty() -> -12
-                    else -> -45
+                when {
+                    entry.life == obsLife -> {
+                        score += 18
+                        lifeMatched = true
+                    }
+                    entry.life.isNotEmpty() -> {
+                        score -= 12
+                        lifeContradicted = true
+                    }
+                    else -> {
+                        score -= 45
+                        lifeContradicted = true
+                    }
                 }
             }
 
+            var stageFamilyContradicted = false
             if (obsStage.isNotEmpty()) {
                 if (entry.stage == obsStage) {
                     score += 14
                 } else if (entry.stage.isNotEmpty()) {
                     val entryFamily = CardOcrMatcher.stageFamily(entry.stage)
-                    score += if (obsFamily.isNotEmpty() && entryFamily.isNotEmpty() && obsFamily != entryFamily) {
-                        -40
+                    if (obsFamily.isNotEmpty() && entryFamily.isNotEmpty() && obsFamily != entryFamily) {
+                        score -= 40
+                        stageFamilyContradicted = true
                     } else {
-                        -12
+                        score -= 12
                     }
                 }
             }
 
-            val hasSupportEvidence = obsStage == "support" || phraseHits > 0
+            val hasSupportEvidence = obsStage == "support" || effectHits > 0 || skillHits > 0
             if (entry.isTagCollidingSupport && !hasSupportEvidence) {
                 score -= 45
             }
 
+            // 엄격한 다중 영역 자동 확정 게이트 (멋대로 다른 카드 선택 방지)
+            val isAutoLockable = when {
+                hpContradicted || lifeContradicted || stageFamilyContradicted -> false
+                hasName -> {
+                    when {
+                        entry.isTagCollidingSupport -> hasSupportEvidence
+                        entry.nameJaFreq == 1 ->
+                            nameMatchKind == 5 || obsStage == entry.stage || effectHits > 0 || skillHits > 0
+                        else ->
+                            skillHits > 0 || effectHits > 0 || hpMatched || lifeMatched
+                    }
+                }
+                else -> {
+                    // 이름 미일치 시에는 고유 스킬 이름(docFreq==1, 5자+) + 추가 교차 신호가 있어야만 자동 확정 허용
+                    uniqueSkillHits >= 1 && (uniqueSkillHits >= 2 || effectHits > 0 || hpMatched || lifeMatched)
+                }
+            }
+
             if (score >= 52) {
-                val allowAuto = !entry.isTagCollidingSupport || hasSupportEvidence
-                scored += ScoredInternal(row = entry.row, score = score, allowAuto = allowAuto)
+                scored += OcrScoredCandidate(row = entry.row, score = score, isAutoLockable = isAutoLockable)
             }
         }
 
         scored.sortWith(
-            compareByDescending<ScoredInternal> { it.score }
+            compareByDescending<OcrScoredCandidate> { it.score }
                 .thenBy { it.row.cardNumber },
         )
-        val topInternal = scored.take(3)
-        val topCandidates = topInternal.map { OcrScoredCandidate(row = it.row, score = it.score) }
+        val topCandidates = scored.take(3)
         var autoMatched: PrintRow? = null
-        if (topInternal.isNotEmpty()) {
-            val top = topInternal[0]
-            val secondScore = topInternal.getOrNull(1)?.score ?: 0
+        if (topCandidates.isNotEmpty()) {
+            val top = topCandidates[0]
+            val secondScore = topCandidates.getOrNull(1)?.score ?: 0
             val margin = top.score - secondScore
-            if (top.allowAuto) {
+            if (top.isAutoLockable) {
                 autoMatched = if (isPhotoPick) {
-                    if ((top.score >= 80 && margin >= 16) || (topInternal.size == 1 && top.score >= 56)) {
+                    if ((top.score >= 82 && margin >= 18) || (topCandidates.size == 1 && top.score >= 60)) {
                         top.row
                     } else {
                         null
@@ -304,6 +399,15 @@ object CardOcrMatcher {
         "hp", "life", "debut", "1st", "2nd", "buzz", "spot", "limited",
         "hololive", "official", "card", "game", "cover", "corp",
         "推しホロメン", "ホロメン", "サポート", "エール", "アイテム", "スタッフ", "イベント", "ツール", "マスコット", "ファン",
+    )
+    private val SKILL_SECTION_HEADERS = setOf(
+        "推しスキル",
+        "SP推しスキル",
+        "推しステージスキル",
+        "コラボエフェクト",
+        "ブルームエフェクト",
+        "ギフト",
+        "アーツ",
     )
     private val SKIP_PHRASE_LINE_PREFIXES = listOf(
         "カードタイプ",
@@ -427,23 +531,180 @@ object CardOcrMatcher {
         return ""
     }
 
-    private fun extractCardPhrases(
+    internal data class CleanZoneResult(
+        val text: String,
+        val normLines: Set<String>,
+    )
+
+    internal fun cleanNonTagZoneText(zoneText: String): CleanZoneResult {
+        if (zoneText.isBlank()) return CleanZoneResult("", emptySet())
+        val cleanLines = ArrayList<String>()
+        val normLines = HashSet<String>()
+        for (rawLine in zoneText.lineSequence()) {
+            val trimmed = rawLine.trim()
+            if (trimmed.isEmpty()) continue
+            val foundTags = extractHashtagKeys(trimmed)
+            if (trimmed.startsWith('#') || trimmed.startsWith('＃') || foundTags.size >= 2) {
+                continue
+            }
+            val stripped = stripHashtagTokens(trimmed)
+            val normStripped = normalizeOcrKey(stripped)
+            if (foundTags.isNotEmpty() && normStripped.length < 4) {
+                continue
+            }
+            if (stripped.isNotEmpty()) {
+                cleanLines += stripped
+                if (normStripped.length >= 2) {
+                    normLines += normStripped
+                }
+                // 아츠/스킬 줄 끝의 대미지 숫자("こんかなた～ 40" -> "こんかなた")도 라인 키로 추가
+                val withoutDamage = ARTS_DAMAGE_SUFFIX_REGEX.replace(stripped, "").trim()
+                if (withoutDamage != stripped) {
+                    val normTitle = normalizeOcrKey(withoutDamage)
+                    if (normTitle.length >= 2) {
+                        normLines += normTitle
+                    }
+                }
+            }
+        }
+        return CleanZoneResult(text = cleanLines.joinToString("\n"), normLines = normLines)
+    }
+
+    /**
+     * OCR 관측 라인(top-down 정규화 Y좌표 0..1)을 카드의 4개 영역으로 분할합니다.
+     * - 이름 영역 (0.00 ~ 0.25)
+     * - 이미지 영역 (0.25 ~ 0.45): 일러스트 노이즈 차단을 위해 별도 격리(매칭 미사용)
+     * - 스킬 이름 영역 (0.45 ~ 0.90 중 타이틀 형태 줄)
+     * - 텍스트 영역 (0.45 ~ 0.92 중 효과 본문 줄)
+     */
+    fun partitionObservations(
+        observations: List<OcrObservedLine>,
+        isRectified: Boolean,
+    ): OcrZonedText {
+        val valid = observations.filter { it.text.isNotBlank() }
+        if (valid.isEmpty()) {
+            return OcrZonedText("", "", "", "", "", hasZoneLayout = true)
+        }
+
+        val rawLines = valid.map { it.text.trim() }
+        val minY = valid.minOf { it.minY }.coerceIn(0.0, 1.0)
+        val maxY = valid.maxOf { it.maxY }.coerceIn(0.0, 1.0)
+        val span = maxY - minY
+        val useRelative = !isRectified && span >= 0.35
+
+        val nameLines = ArrayList<String>()
+        val imageLines = ArrayList<String>()
+        val skillLines = ArrayList<String>()
+        val effectLines = ArrayList<String>()
+
+        for (obs in valid) {
+            val line = obs.text.trim()
+            val midY = ((obs.minY + obs.maxY) * 0.5).coerceIn(0.0, 1.0)
+            val relY = if (useRelative) ((midY - minY) / span).coerceIn(0.0, 1.0) else midY
+
+            when {
+                relY <= 0.25 -> {
+                    nameLines += line
+                }
+                relY < 0.45 -> {
+                    // 이미지 영역: 일러스트 속 글자/로고 오인식 방지를 위해 격리
+                    imageLines += line
+                }
+                relY <= 0.92 -> {
+                    val isTagLine = line.startsWith('#') || line.startsWith('＃') || extractHashtagKeys(line).size >= 2
+                    if (!isTagLine) {
+                        effectLines += line
+                        // 스킬/아츠 이름 후보: 문장 마침표(。/■)가 없고 제목 길이 범위이거나 대미지 숫자를 동반한 줄
+                        val titleCandidate = ARTS_DAMAGE_SUFFIX_REGEX.replace(line, "").trim()
+                        val normTitle = normalizeOcrKey(titleCandidate)
+                        val looksLikeSentence = line.contains('。') || line.contains('■') || line.startsWith('[')
+                        if (!looksLikeSentence && normTitle.length in 2..24 && relY <= 0.90) {
+                            skillLines += titleCandidate
+                        }
+                    }
+                }
+                else -> {
+                    // 하단 카드번호 / 태그 메타 영역 (rawText에 포함)
+                }
+            }
+        }
+
+        return OcrZonedText(
+            rawText = rawLines.joinToString("\n"),
+            nameZoneText = nameLines.joinToString("\n"),
+            imageZoneText = imageLines.joinToString("\n"),
+            skillZoneText = skillLines.joinToString("\n"),
+            effectZoneText = effectLines.joinToString("\n"),
+            hasZoneLayout = true,
+        )
+    }
+
+    fun mergeZonedFrames(frames: List<OcrZonedText>): OcrZonedText {
+        fun mergeField(selector: (OcrZonedText) -> String): String {
+            val seen = LinkedHashSet<String>()
+            for (f in frames) {
+                for (line in selector(f).lineSequence()) {
+                    val t = line.trim()
+                    if (t.isNotEmpty()) seen += t
+                }
+            }
+            return seen.joinToString("\n")
+        }
+        return OcrZonedText(
+            rawText = mergeField { it.rawText },
+            nameZoneText = mergeField { it.nameZoneText },
+            imageZoneText = "",
+            skillZoneText = mergeField { it.skillZoneText },
+            effectZoneText = mergeField { it.effectZoneText },
+            hasZoneLayout = frames.any { it.hasZoneLayout },
+        )
+    }
+
+    private fun extractSkillsAndEffects(
         normNameJa: String,
         jaText: String,
-    ): List<String> {
-        if (jaText.isBlank()) return emptyList()
-        val found = LinkedHashSet<String>()
+    ): Pair<List<String>, List<String>> {
+        if (jaText.isBlank()) return Pair(emptyList(), emptyList())
+        val skills = LinkedHashSet<String>()
+        val effects = LinkedHashSet<String>()
+        var expectSkillTitle = false
+
         for (rawLine in jaText.lineSequence()) {
             val line = rawLine.trim()
-            if (line.isEmpty() || line.startsWith("#")) continue
-            if (SKIP_PHRASE_LINE_PREFIXES.any { line.startsWith(it) }) continue
+            if (line.isEmpty() || line.startsWith("#") || line.startsWith("＃")) continue
+            if (line in SKILL_SECTION_HEADERS) {
+                expectSkillTitle = true
+                continue
+            }
+            if (line.startsWith("[ホロパワー") || line.startsWith("ホロパワー")) {
+                // 스킬 헤더 다음 줄의 [ホロパワー:-N] 비용 표시는 건너뛰고 그 다음 줄을 스킬명으로 추출
+                continue
+            }
+            if (SKIP_PHRASE_LINE_PREFIXES.any { line.startsWith(it) }) {
+                expectSkillTitle = false
+                continue
+            }
+
+            if (expectSkillTitle) {
+                expectSkillTitle = false
+                val noDamage = ARTS_DAMAGE_SUFFIX_REGEX.replace(line, "").trim()
+                val cleanedTitle = LEADING_BRACKET_TAG_REGEX.replace(noDamage, "").trim()
+                val key = normalizeOcrKey(cleanedTitle)
+                if (key.isNotEmpty() &&
+                    key !in BOILERPLATE_PHRASE_KEYS &&
+                    key != normNameJa &&
+                    !key.all { it.isDigit() } &&
+                    key.length in 2..28
+                ) {
+                    skills += key
+                }
+                continue
+            }
 
             val lineNoTag = LEADING_BRACKET_TAG_REGEX.replace(line, "").trim()
             if (lineNoTag.isEmpty()) continue
-            val artsTitle = ARTS_DAMAGE_SUFFIX_REGEX.replace(lineNoTag, "").trim()
-
             val rawCandidates = ArrayList<String>(4)
-            rawCandidates += artsTitle
+            rawCandidates += lineNoTag
             if (lineNoTag.contains('。') || lineNoTag.contains('、') || lineNoTag.contains('■')) {
                 for (clause in CLAUSE_SPLIT_REGEX.split(lineNoTag)) {
                     val stripped = clause.trim()
@@ -465,14 +726,13 @@ object CardOcrMatcher {
                     continue
                 }
                 if (key.all { it.isDigit() }) continue
-                if (key.length in 3..24) {
-                    found += key
-                } else if (key.length > 24) {
-                    found += key.substring(0, 16)
+                val clipped = if (key.length > 24) key.substring(0, 18) else key
+                if (clipped.length >= 4 && clipped !in skills) {
+                    effects += clipped
                 }
             }
         }
-        return found.toList()
+        return Pair(skills.toList(), effects.toList())
     }
 
     internal fun extractHashtagKeys(text: String): List<String> {
@@ -540,7 +800,8 @@ object CardOcrMatcher {
 
     fun buildIndex(rows: List<OcrCardCatalogRow>): CardOcrIndex {
         val nameJaFreq = HashMap<String, Int>(rows.size)
-        val phraseFreq = HashMap<String, Int>(rows.size * 3)
+        val skillFreq = HashMap<String, Int>(rows.size * 2)
+        val effectFreq = HashMap<String, Int>(rows.size * 4)
         val tagDocFreq = HashMap<String, Int>(256)
         val byCardNumber = LinkedHashMap<String, PrintRow>(rows.size)
 
@@ -550,7 +811,8 @@ object CardOcrMatcher {
             val hp: String,
             val life: String,
             val stage: String,
-            val phrases: List<String>,
+            val skills: List<String>,
+            val effects: List<String>,
             val tags: Set<String>,
         )
 
@@ -575,9 +837,12 @@ object CardOcrMatcher {
                 distinctNames += nja
             }
 
-            val phrases = extractCardPhrases(nja, item.jaText)
-            for (p in phrases) {
-                phraseFreq[p] = (phraseFreq[p] ?: 0) + 1
+            val (skills, effects) = extractSkillsAndEffects(nja, item.jaText)
+            for (s in skills) {
+                skillFreq[s] = (skillFreq[s] ?: 0) + 1
+            }
+            for (e in effects) {
+                effectFreq[e] = (effectFreq[e] ?: 0) + 1
             }
 
             val tags = extractCardTags(item.jaText)
@@ -602,7 +867,8 @@ object CardOcrMatcher {
                 hp = hp,
                 life = life,
                 stage = stage,
-                phrases = phrases,
+                skills = skills,
+                effects = effects,
                 tags = tags,
             )
         }
@@ -624,9 +890,13 @@ object CardOcrMatcher {
 
         val entries = ArrayList<CardOcrIndex.IndexedEntry>(preparedList.size)
         for (p in preparedList) {
-            val keptPhrases = p.phrases.mapNotNull { phrase ->
-                val freq = phraseFreq[phrase] ?: 999
-                if (freq <= 18) CardOcrIndex.PhraseWeight(phrase, freq) else null
+            val keptSkills = p.skills.mapNotNull { skill ->
+                val freq = skillFreq[skill] ?: 999
+                if (freq <= 18) CardOcrIndex.PhraseWeight(skill, freq) else null
+            }
+            val keptEffects = p.effects.mapNotNull { ef ->
+                val freq = effectFreq[ef] ?: 999
+                if (freq <= 18) CardOcrIndex.PhraseWeight(ef, freq) else null
             }
             val isTagSupport = p.stage == "support" && p.normNameJa in knownTagKeys
             val uniqSuf = if (p.stage != "support" && p.stage != "yell") {
@@ -641,7 +911,8 @@ object CardOcrMatcher {
                 hp = p.hp,
                 life = p.life,
                 stage = p.stage,
-                phrases = keptPhrases,
+                skillNames = keptSkills,
+                effectPhrases = keptEffects,
                 tags = p.tags,
                 isTagCollidingSupport = isTagSupport,
                 uniqueKanaSuffix = uniqSuf,

@@ -196,4 +196,84 @@ class CardOcrMatcherTest {
         val nameCands = CardOcrMatcher.extractNameCandidates("#DEV_IS #ReGLOSS #お酒\n儒烏風亭らでん")
         assertEquals(listOf("儒烏風亭らでん"), nameCands)
     }
+
+    @Test
+    fun `4-zone separation ignores artwork zone, prevents effect-only auto-lock, and isolates card name to top zone`() {
+        val index = CardOcrMatcher.buildIndex(
+            listOf(
+                OcrCardCatalogRow(
+                    printId = 20L,
+                    cardNumber = "hBP04-020",
+                    nameJa = "儒烏風亭らでん",
+                    nameKo = "주우후테이 라덴",
+                    cardType = "ホロメン",
+                    jaText = "儒烏風亭らでん\nカードタイプ ホロメン\nタグ\n#DEV_IS #ReGLOSS #お酒\nHP 110\nBloomレベル\nDebut\nアーツ\n儒烏風亭一門は前座見習い！\u300020",
+                ),
+                OcrCardCatalogRow(
+                    printId = 21L,
+                    cardNumber = "hBP01-076",
+                    nameJa = "星街すいせい",
+                    nameKo = "호시마치 스이세이",
+                    cardType = "ホロメン",
+                    jaText = "星街すいせい\nカードタイプ ホロメン\nHP 100\nBloomレベル\nDebut\nアーツ\n彗星のごとく\u300030\n自分の推しホロメンが〈儒烏風亭らでん〉なら、デッキを1枚引く。",
+                ),
+                OcrCardCatalogRow(
+                    printId = 22L,
+                    cardNumber = "hBP01-104",
+                    nameJa = "ふつうのパソコン",
+                    nameKo = "보통 컴퓨터",
+                    cardType = "サポート / アイテム",
+                    jaText = "自分のデッキから、Debutホロメン1枚を公開し、ステージに出す。そしてデッキをシャッフルする。",
+                ),
+            ),
+        )
+
+        // 1) 이미지 영역(y: 0.25~0.45)에만 카드명이 찍혀도 완전히 무시되어 오인식되지 않음
+        val artworkOnly = CardOcrMatcher.partitionObservations(
+            listOf(
+                OcrObservedLine("ふつうのパソコン", minY = 0.28, maxY = 0.36),
+                OcrObservedLine("儒烏風亭らでん", minY = 0.36, maxY = 0.42),
+            ),
+            isRectified = true,
+        )
+        val artworkRes = index.match(artworkOnly, isPhotoPick = false)
+        assertNull(artworkRes.autoMatched)
+        assertTrue(artworkRes.candidates.isEmpty())
+
+        // 2) 효과 본문 영역에 다른 카드명(〈儒烏風亭らでん〉)이 나와도 상단 이름 영역의 星街すいせい가 정확히 매칭됨
+        val crossName = CardOcrMatcher.partitionObservations(
+            listOf(
+                OcrObservedLine("Debut 星街すいせい HP 100", minY = 0.04, maxY = 0.12),
+                OcrObservedLine("彗星のごとく 30", minY = 0.56, maxY = 0.62),
+                OcrObservedLine("自分の推しホロメンが〈儒烏風亭らでん〉なら、デッキを1枚引く。", minY = 0.65, maxY = 0.78),
+            ),
+            isRectified = true,
+        )
+        val crossRes = index.match(crossName, isPhotoPick = false)
+        assertEquals("hBP01-076", crossRes.autoMatched?.cardNumber)
+
+        // 3) 효과 본문 텍스트만 단독 일치(이름·스킬명 미일치) 시 절대 자동 확정되지 않음
+        val effectOnly = CardOcrMatcher.partitionObservations(
+            listOf(
+                OcrObservedLine("自分のデッキから、Debutホロメン1枚を公開し、ステージに出す。", minY = 0.60, maxY = 0.76),
+            ),
+            isRectified = true,
+        )
+        val effectOnlyRes = index.match(effectOnly, isPhotoPick = false)
+        assertNull(effectOnlyRes.autoMatched)
+        assertTrue(effectOnlyRes.candidates.all { !it.isAutoLockable })
+
+        // 4) 이름 영역 + 스킬 이름 영역 일치 + 이미지 영역 노이즈 -> 정확히 라덴 hBP04-020 확정
+        val fullRaden = CardOcrMatcher.partitionObservations(
+            listOf(
+                OcrObservedLine("Debut 儒烏風亭らでん HP 110", minY = 0.05, maxY = 0.13),
+                OcrObservedLine("ふつうのパソコン", minY = 0.30, maxY = 0.40),
+                OcrObservedLine("儒烏風亭一門は前座見習い！ 20", minY = 0.58, maxY = 0.66),
+                OcrObservedLine("#DEV_IS #ReGLOSS #お酒", minY = 0.90, maxY = 0.96),
+            ),
+            isRectified = true,
+        )
+        val radenRes = index.match(fullRaden, isPhotoPick = false)
+        assertEquals("hBP04-020", radenRes.autoMatched?.cardNumber)
+    }
 }

@@ -93,12 +93,15 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.japanese.JapaneseTextRecognizerOptions
 import com.smalltyrant.hocgh.data.CardOcrMatcher
 import com.smalltyrant.hocgh.data.AppConfig
 import com.smalltyrant.hocgh.data.OcrMatchResult
+import com.smalltyrant.hocgh.data.OcrObservedLine
 import com.smalltyrant.hocgh.data.OcrScoredCandidate
+import com.smalltyrant.hocgh.data.OcrZonedText
 import com.smalltyrant.hocgh.model.PrintRow
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -115,8 +118,45 @@ import kotlin.math.roundToInt
 
 private data class BufferedOcrFrame(
     val elapsedMs: Long,
-    val text: String,
+    val zoned: OcrZonedText,
 )
+
+private fun extractZonedTextFromMlKit(
+    visionText: Text?,
+    imageHeightPx: Int,
+    isRectified: Boolean,
+): OcrZonedText {
+    if (visionText == null) {
+        return OcrZonedText("", "", "", "", "", hasZoneLayout = true)
+    }
+    val safeH = imageHeightPx.coerceAtLeast(1).toDouble()
+    val lines = ArrayList<OcrObservedLine>()
+    for (block in visionText.textBlocks) {
+        for (line in block.lines) {
+            val txt = line.text.trim()
+            if (txt.isEmpty()) continue
+            val box = line.boundingBox
+            if (box != null) {
+                lines += OcrObservedLine(
+                    text = txt,
+                    minY = (box.top.toDouble() / safeH).coerceIn(0.0, 1.0),
+                    maxY = (box.bottom.toDouble() / safeH).coerceIn(0.0, 1.0),
+                )
+            } else {
+                lines += OcrObservedLine(text = txt, minY = 0.5, maxY = 0.55)
+            }
+        }
+    }
+    if (lines.isEmpty()) {
+        val fallback = visionText.text.orEmpty()
+        return if (fallback.isBlank()) {
+            OcrZonedText("", "", "", "", "", hasZoneLayout = true)
+        } else {
+            OcrZonedText.fromRawText(fallback)
+        }
+    }
+    return CardOcrMatcher.partitionObservations(lines, isRectified = isRectified)
+}
 
 private data class PreparedOcrBitmap(
     val bitmap: Bitmap,
@@ -381,7 +421,7 @@ private object CardFramePreprocessor {
 @OptIn(ExperimentalGetImage::class)
 @Composable
 fun CardOcrScannerDialog(
-    onMatchOcrText: suspend (rawText: String, isPhotoPick: Boolean) -> OcrMatchResult,
+    onMatchOcrZoned: suspend (zoned: OcrZonedText, isPhotoPick: Boolean) -> OcrMatchResult,
     onCardRecognized: (PrintRow) -> Unit,
     onSearchQueryRecognized: (String) -> Unit,
     onDismiss: () -> Unit,
@@ -430,30 +470,27 @@ fun CardOcrScannerDialog(
         sharedNameStreakCount = 0
     }
 
-    fun appendAndMergeFrames(rawText: String, upsideDown: Boolean): Pair<String, Int> {
+    fun appendAndMergeFrames(zoned: OcrZonedText, upsideDown: Boolean): Pair<OcrZonedText, Int> {
         val now = SystemClock.elapsedRealtime()
         val windowMs = 1400L
         val buffer = if (upsideDown) invertedFrames else uprightFrames
         buffer.removeAll { now - it.elapsedMs > windowMs }
-        buffer.add(BufferedOcrFrame(elapsedMs = now, text = rawText))
+        buffer.add(BufferedOcrFrame(elapsedMs = now, zoned = zoned))
         while (buffer.size > 4) {
             buffer.removeAt(0)
         }
-        val seen = LinkedHashSet<String>()
-        for (frame in buffer) {
-            for (line in frame.text.lineSequence()) {
-                val trimmed = line.trim()
-                if (trimmed.isNotEmpty()) seen += trimmed
-            }
-        }
-        return Pair(seen.joinToString("\n"), buffer.size)
+        return Pair(CardOcrMatcher.mergeZonedFrames(buffer.map { it.zoned }), buffer.size)
     }
 
     fun pickStrongerMatch(a: OcrMatchResult, b: OcrMatchResult): OcrMatchResult {
         if (a.autoMatched != null) return a
         if (b.autoMatched != null) return b
-        val aScore = a.candidates.firstOrNull()?.score ?: -1
-        val bScore = b.candidates.firstOrNull()?.score ?: -1
+        val aTop = a.candidates.firstOrNull()
+        val bTop = b.candidates.firstOrNull()
+        if ((bTop?.isAutoLockable == true) && (aTop?.isAutoLockable != true)) return b
+        if ((aTop?.isAutoLockable == true) && (bTop?.isAutoLockable != true)) return a
+        val aScore = aTop?.score ?: -1
+        val bScore = bTop?.score ?: -1
         return if (bScore > aScore) b else a
     }
 
@@ -534,12 +571,14 @@ fun CardOcrScannerDialog(
         statusText = "선택한 사진에서 카드 인식 중..."
         scope.launch {
             try {
-                // 1) 정방향 원본 인식
+                // 1) 정방향 원본 4영역 인식
                 val input0 = withContext(Dispatchers.IO) { InputImage.fromFilePath(context, uri) }
-                val raw0 = recognizer.process(input0).awaitNullable()?.text.orEmpty()
-                var bestResult = withContext(Dispatchers.IO) { onMatchOcrText(raw0, true) }
+                val vt0 = recognizer.process(input0).awaitNullable()
+                val effH0 = if (input0.rotationDegrees % 180 != 0) input0.width else input0.height
+                val zoned0 = extractZonedTextFromMlKit(vt0, imageHeightPx = effH0, isRectified = false)
+                var bestResult = withContext(Dispatchers.IO) { onMatchOcrZoned(zoned0, true) }
 
-                // 2) 미확정 시 기울어진 카드 원근 보정(0°) 및 상대 카드(180°) 재시도
+                // 2) 미확정 시 기울어진 카드 원근 보정(0°) 및 상대 카드(180°) 4영역 재시도
                 if (bestResult.autoMatched == null) {
                     val decoded = withContext(Dispatchers.IO) {
                         context.contentResolver.openInputStream(uri)?.use { stream ->
@@ -553,9 +592,10 @@ fun CardOcrScannerDialog(
                             }
                             if (rect0 != null) {
                                 try {
-                                    val t = recognizer.process(InputImage.fromBitmap(rect0, 0)).awaitNullable()?.text.orEmpty()
-                                    if (t.isNotBlank()) {
-                                        val res = withContext(Dispatchers.IO) { onMatchOcrText(t, true) }
+                                    val vt = recognizer.process(InputImage.fromBitmap(rect0, 0)).awaitNullable()
+                                    val z = extractZonedTextFromMlKit(vt, imageHeightPx = rect0.height, isRectified = true)
+                                    if (!z.isBlank) {
+                                        val res = withContext(Dispatchers.IO) { onMatchOcrZoned(z, true) }
                                         bestResult = pickStrongerMatch(bestResult, res)
                                     }
                                 } finally {
@@ -568,9 +608,10 @@ fun CardOcrScannerDialog(
                                     CardFramePreprocessor.rotate180(decoded)
                                 }
                                 try {
-                                    val t180 = recognizer.process(InputImage.fromBitmap(rot180, 0)).awaitNullable()?.text.orEmpty()
-                                    if (t180.isNotBlank()) {
-                                        val res180 = withContext(Dispatchers.IO) { onMatchOcrText(t180, true) }
+                                    val vt180 = recognizer.process(InputImage.fromBitmap(rot180, 0)).awaitNullable()
+                                    val z180 = extractZonedTextFromMlKit(vt180, imageHeightPx = rot180.height, isRectified = false)
+                                    if (!z180.isBlank) {
+                                        val res180 = withContext(Dispatchers.IO) { onMatchOcrZoned(z180, true) }
                                         bestResult = pickStrongerMatch(bestResult, res180)
                                     }
                                     if (bestResult.autoMatched == null) {
@@ -579,9 +620,10 @@ fun CardOcrScannerDialog(
                                         }
                                         if (rect180 != null) {
                                             try {
-                                                val tr180 = recognizer.process(InputImage.fromBitmap(rect180, 0)).awaitNullable()?.text.orEmpty()
-                                                if (tr180.isNotBlank()) {
-                                                    val resR180 = withContext(Dispatchers.IO) { onMatchOcrText(tr180, true) }
+                                                val vtr180 = recognizer.process(InputImage.fromBitmap(rect180, 0)).awaitNullable()
+                                                val zr180 = extractZonedTextFromMlKit(vtr180, imageHeightPx = rect180.height, isRectified = true)
+                                                if (!zr180.isBlank) {
+                                                    val resR180 = withContext(Dispatchers.IO) { onMatchOcrZoned(zr180, true) }
                                                     bestResult = pickStrongerMatch(bestResult, resR180)
                                                 }
                                             } finally {
@@ -606,11 +648,15 @@ fun CardOcrScannerDialog(
                     return@launch
                 }
                 if (bestResult.candidates.isNotEmpty()) {
+                    val top = bestResult.candidates[0]
                     val sharedName = sharedJapaneseNameOrNull(bestResult.candidates)
                     if (sharedName != null && bestResult.candidates.size > 1 && matchedOnce.compareAndSet(false, true)) {
                         onSearchQueryRecognized(sharedName)
-                    } else if (matchedOnce.compareAndSet(false, true)) {
-                        onCardRecognized(bestResult.candidates[0].row)
+                    } else if (top.isAutoLockable && matchedOnce.compareAndSet(false, true)) {
+                        onCardRecognized(top.row)
+                    } else {
+                        liveCandidates = bestResult.candidates
+                        statusText = "정확히 일치하지 않아 후보만 표시했습니다. 아래 후보를 선택하거나 선명한 사진을 선택해 주세요."
                     }
                 } else {
                     statusText = "카드를 인식하지 못했습니다. 일본어 카드명이나 카드번호가 선명한 사진을 선택해 주세요."
@@ -723,23 +769,28 @@ fun CardOcrScannerDialog(
                                                 if (prepared == null) {
                                                     return@setAnalyzer
                                                 }
+                                                val preparedHeight = prepared.bitmap.height
                                                 val inputImage = InputImage.fromBitmap(prepared.bitmap, 0)
                                                 recognizer.process(inputImage)
                                                     .addOnSuccessListener { visionText ->
-                                                        val raw = visionText.text.orEmpty()
-                                                        if (raw.isNotBlank() && !matchedOnce.get()) {
+                                                        val zoned = extractZonedTextFromMlKit(
+                                                            visionText = visionText,
+                                                            imageHeightPx = preparedHeight,
+                                                            isRectified = prepared.rectified,
+                                                        )
+                                                        if (!zoned.isBlank && !matchedOnce.get()) {
                                                             scope.launch {
                                                                 val singleResult = withContext(Dispatchers.IO) {
-                                                                    onMatchOcrText(raw, false)
+                                                                    onMatchOcrZoned(zoned, false)
                                                                 }
                                                                 if (matchedOnce.get()) return@launch
 
                                                                 var matchResult = singleResult
                                                                 if (matchResult.autoMatched == null) {
-                                                                    val (mergedText, frameCount) = appendAndMergeFrames(raw, upsideDown)
+                                                                    val (mergedZoned, frameCount) = appendAndMergeFrames(zoned, upsideDown)
                                                                     if (frameCount >= 2) {
                                                                         val mergedResult = withContext(Dispatchers.IO) {
-                                                                            onMatchOcrText(mergedText, false)
+                                                                            onMatchOcrZoned(mergedZoned, false)
                                                                         }
                                                                         if (matchedOnce.get()) return@launch
                                                                         matchResult = pickStrongerMatch(singleResult, mergedResult)
@@ -759,7 +810,7 @@ fun CardOcrScannerDialog(
                                                                     val top = matchResult.candidates[0]
                                                                     val second = matchResult.candidates.getOrNull(1)?.score ?: 0
                                                                     val margin = top.score - second
-                                                                    if (top.score >= 70 && margin >= 16) {
+                                                                    if (top.isAutoLockable && top.score >= 76 && margin >= 20) {
                                                                         sharedNameStreakKey = ""
                                                                         sharedNameStreakCount = 0
                                                                         if (streakPrintId == top.row.printId) {
@@ -795,13 +846,19 @@ fun CardOcrScannerDialog(
                                                                     }
                                                                     val topLabel = top.row.nameKo.ifBlank { top.row.nameJa }
                                                                     val modeTag = if (upsideDown) " [180°]" else if (prepared.rectified) " [보정]" else ""
-                                                                    statusText = "인식 중$modeTag: ${top.row.cardNumber} $topLabel"
+                                                                    statusText = if (top.isAutoLockable) {
+                                                                        "인식 중$modeTag: ${top.row.cardNumber} $topLabel"
+                                                                    } else {
+                                                                        "후보 확인$modeTag: ${top.row.cardNumber} $topLabel"
+                                                                    }
                                                                 }
                                                             }
                                                         }
                                                     }
                                                     .addOnCompleteListener {
-                                                        prepared.bitmap.recycle()
+                                                        if (!prepared.bitmap.isRecycled) {
+                                                            prepared.bitmap.recycle()
+                                                        }
                                                     }
                                             }
                                         }
@@ -996,8 +1053,75 @@ fun CardOcrScannerDialog(
                                     shape = RoundedCornerShape(22.dp),
                                 ),
                         ) {
+                            // 4영역(이름 / 이미지[제외] / 스킬명·텍스트 / 하단) 가이드 오버레이
+                            Column(modifier = Modifier.fillMaxSize()) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .weight(0.25f)
+                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                                    contentAlignment = Alignment.TopEnd,
+                                ) {
+                                    Text(
+                                        text = "이름 영역",
+                                        color = Color(0xFF7DD3FC).copy(alpha = 0.85f),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(Color.Black.copy(alpha = 0.35f))
+                                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                                    )
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(1.dp)
+                                        .background(Color.White.copy(alpha = 0.22f)),
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .weight(0.20f)
+                                        .background(Color.Black.copy(alpha = 0.08f))
+                                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                                    contentAlignment = Alignment.TopEnd,
+                                ) {
+                                    Text(
+                                        text = "이미지 (제외)",
+                                        color = Color.White.copy(alpha = 0.55f),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(Color.Black.copy(alpha = 0.28f))
+                                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                                    )
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(1.dp)
+                                        .background(Color.White.copy(alpha = 0.22f)),
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .weight(0.55f)
+                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                                    contentAlignment = Alignment.TopEnd,
+                                ) {
+                                    Text(
+                                        text = "스킬명 · 텍스트",
+                                        color = Color(0xFF7DD3FC).copy(alpha = 0.85f),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(Color.Black.copy(alpha = 0.35f))
+                                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                                    )
+                                }
+                            }
                             Text(
-                                text = "가이드 안 카드를 비추세요 · 180° 상대 카드/각도 보정 자동 지원",
+                                text = "영역에 맞춰 비추세요 · 180° 상대 카드/각도 보정 지원",
                                 color = Color.White.copy(alpha = 0.92f),
                                 style = MaterialTheme.typography.labelSmall,
                                 textAlign = TextAlign.Center,
