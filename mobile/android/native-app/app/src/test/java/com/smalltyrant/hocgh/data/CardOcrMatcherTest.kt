@@ -124,4 +124,76 @@ class CardOcrMatcherTest {
         assertNull(koreanOnly.autoMatched)
         assertTrue(koreanOnly.candidates.isEmpty())
     }
+
+    @Test
+    fun `hashtags do not hijack Holomen OCR into tag-named support cards and fuzzy kanji matches Raden`() {
+        val index = CardOcrMatcher.buildIndex(
+            listOf(
+                OcrCardCatalogRow(
+                    printId = 10L,
+                    cardNumber = "hBP04-020",
+                    nameJa = "儒烏風亭らでん",
+                    nameKo = "주우후테이 라덴",
+                    cardType = "ホロメン",
+                    jaText = "儒烏風亭らでん\nカードタイプ ホロメン\nタグ\n#DEV_IS #ReGLOSS #お酒\nHP 110\nBloomレベル\nDebut\nアーツ\n儒烏風亭一門は前座見習い！\u300020",
+                ),
+                OcrCardCatalogRow(
+                    printId = 11L,
+                    cardNumber = "hBP04-021",
+                    nameJa = "儒烏風亭らでん",
+                    nameKo = "주우후테이 라덴",
+                    cardType = "ホロメン",
+                    jaText = "儒烏風亭らでん\nカードタイプ ホロメン\nタグ\n#DEV_IS #ReGLOSS #お酒\nHP 90\nBloomレベル\nDebut",
+                ),
+                OcrCardCatalogRow(
+                    printId = 12L,
+                    cardNumber = "hBP04-022",
+                    nameJa = "儒烏風亭らでん",
+                    nameKo = "주우후테이 라덴",
+                    cardType = "ホロメン",
+                    jaText = "儒烏風亭らでん\nカードタイプ ホロメン\nタグ\n#DEV_IS #ReGLOSS #お酒\nHP 160\nBloomレベル\n1st",
+                ),
+                OcrCardCatalogRow(
+                    printId = 13L,
+                    cardNumber = "hPR-002",
+                    nameJa = "ReGLOSS",
+                    nameKo = "ReGLOSS",
+                    cardType = "サポート / イベント",
+                    jaText = "ReGLOSS\nカードタイプ サポート\n自分のデッキから、#ReGLOSSを持つホロメンを好きな枚数公開し、手札に加える。",
+                ),
+                OcrCardCatalogRow(
+                    printId = 14L,
+                    cardNumber = "hBP08-101",
+                    nameJa = "We are ReGLOSS",
+                    nameKo = "We are ReGLOSS",
+                    cardType = "サポート / イベント",
+                    jaText = "We are ReGLOSS\nカードタイプ サポート\n自分のデッキから、#ReGLOSSを持つホロメン2枚を公開し、手札に加える。LIMITED:ターンに1枚しか使えない。",
+                ),
+            ),
+        )
+
+        // 1) 태그 줄만 인식됐을 때 ReGLOSS / We are ReGLOSS 서포트 카드로 오인식되면 안 됨
+        val tagOnly = index.match("#DEV_IS #ReGLOSS #お酒", isPhotoPick = false)
+        assertNull(tagOnly.autoMatched)
+        assertTrue(tagOnly.candidates.isEmpty())
+
+        // 2) 라덴 한자 1글자 오인식(烏->鳥) + Debut + HP 110 + #ReGLOSS 태그 -> 라덴 hBP04-020이 1위
+        val radenMisread = index.match("Debut\n儒鳥風亭らでん\nHP 110\n#DEV_IS #ReGLOSS #お酒", isPhotoPick = false)
+        assertEquals("hBP04-020", radenMisread.candidates.firstOrNull()?.row?.cardNumber)
+
+        // 3) 라덴 히라가나 꼬리(らでん) + Debut + HP 110 -> 라덴 hBP04-020이 1위
+        val radenKana = index.match("Debut\nらでん\nHP 110\n#DEV_IS #ReGLOSS #お酒", isPhotoPick = false)
+        assertEquals("hBP04-020", radenKana.candidates.firstOrNull()?.row?.cardNumber)
+
+        // 4) 실제 서포트 카드 ReGLOSS / We are ReGLOSS 촬영 시에는 정상 인식
+        val realRegloss = index.match("サポート イベント\nReGLOSS\n#ReGLOSSを持つホロメンを好きな枚数公開し", isPhotoPick = false)
+        assertEquals("hPR-002", realRegloss.autoMatched?.cardNumber)
+
+        val realWeAre = index.match("サポート イベント LIMITED\nWe are ReGLOSS\n#ReGLOSSを持つホロメン2枚を公開し", isPhotoPick = false)
+        assertEquals("hBP08-101", realWeAre.autoMatched?.cardNumber)
+
+        // 5) fallback extractNameCandidates도 #태그 줄을 제외
+        val nameCands = CardOcrMatcher.extractNameCandidates("#DEV_IS #ReGLOSS #お酒\n儒烏風亭らでん")
+        assertEquals(listOf("儒烏風亭らでん"), nameCands)
+    }
 }

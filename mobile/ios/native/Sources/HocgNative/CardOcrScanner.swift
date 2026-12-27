@@ -41,6 +41,9 @@ final class CardOcrIndex: @unchecked Sendable {
         let life: String
         let stage: String
         let phrases: [PhraseWeight]
+        let tags: Set<String>
+        let isTagCollidingSupport: Bool
+        let uniqueKanaSuffix: String
     }
 
     private let entries: [IndexedEntry]
@@ -67,25 +70,111 @@ final class CardOcrIndex: @unchecked Sendable {
             }
         }
 
-        // 2단계: 일본어·영어 카드명 + 일본어 스킬/아츠/효과 고유 구절 + HP/LIFE/스테이지 다중 신호 매칭
-        let ocrBlob = CardOcrMatcher.normalizeOcrKey(trimmed)
+        // 2단계: #태그 토큰/줄을 이름·구절 매칭 대상에서 분리하고 보조 검증 신호로만 사용
+        var obsTags = Set<String>()
+        var cleanLines: [String] = []
+        var ocrLines = Set<String>()
+        for rawLine in trimmed.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty { continue }
+
+            let foundTags = CardOcrMatcher.extractHashtagKeys(from: line)
+            for tag in foundTags {
+                obsTags.insert(tag)
+            }
+
+            // '#'으로 시작하거나 다중 태그가 나열된 태그 줄은 카드명/구절 매칭에서 제외
+            if line.hasPrefix("#") || line.hasPrefix("＃") || foundTags.count >= 2 {
+                continue
+            }
+
+            let stripped = CardOcrMatcher.stripHashtagTokens(from: line)
+            let normStripped = CardOcrMatcher.normalizeOcrKey(stripped)
+            if !foundTags.isEmpty && normStripped.count < 4 {
+                continue
+            }
+            if !stripped.isEmpty {
+                cleanLines.append(stripped)
+                if normStripped.count >= 2 {
+                    ocrLines.insert(normStripped)
+                }
+            }
+        }
+
+        let nonTagText = cleanLines.joined(separator: "\n")
+        let ocrBlob = CardOcrMatcher.normalizeOcrKey(nonTagText)
         guard ocrBlob.count >= 2 else {
             return OcrMatchResult(autoMatched: nil, candidates: [])
         }
 
-        var ocrLines = Set<String>()
-        for line in trimmed.components(separatedBy: .newlines) {
-            let norm = CardOcrMatcher.normalizeOcrKey(line)
-            if norm.count >= 2 {
-                ocrLines.insert(norm)
+        let obsHp = CardOcrMatcher.extractHpValue(from: nonTagText)
+        let obsLife = CardOcrMatcher.extractLifeValue(from: nonTagText)
+        let obsStage = CardOcrMatcher.detectObservedStage(rawText: nonTagText, obsLife: obsLife)
+        let obsFamily = CardOcrMatcher.stageFamily(obsStage)
+
+        // 이름 유사도/부분일치 결과 캐시 (고유 normNameJa 기준 1회만 계산)
+        // 0=미일치, 1=고유 가나 접미사, 2=편집거리2(7자+), 3=편집거리1, 4=본문 포함, 5=라인 정확일치
+        var nameMatchCache: [String: Int] = [:]
+        func evaluateNameMatch(_ entry: IndexedEntry, phraseHits: Int) -> Int {
+            let nja = entry.normNameJa
+            guard !nja.isEmpty else { return 0 }
+
+            // 태그와 이름이 동일한 서포트 카드(ReGLOSS, 秘密結社holoX 등)는 단독 라인 정확일치만 인정
+            if entry.isTagCollidingSupport {
+                return ocrLines.contains(nja) ? 5 : 0
             }
+
+            let cached: Int
+            if let existing = nameMatchCache[nja] {
+                cached = existing
+            } else {
+                let computed: Int
+                if ocrLines.contains(nja) {
+                    computed = 5
+                } else if nja.count >= 4 && ocrBlob.contains(nja) {
+                    computed = 4
+                } else {
+                    var kind = 0
+                    if nja.count >= 4 {
+                        let maxDist = nja.count >= 7 ? 2 : 1
+                        var bestDist = maxDist + 1
+                        for line in ocrLines {
+                            if abs(line.count - nja.count) <= maxDist {
+                                let dist = CardOcrMatcher.levenshteinBounded(line, nja, maxDist: maxDist)
+                                if dist < bestDist {
+                                    bestDist = dist
+                                }
+                            }
+                        }
+                        if bestDist <= maxDist {
+                            kind = bestDist == 1 ? 3 : 2
+                        }
+                    }
+                    if kind == 0 && !entry.uniqueKanaSuffix.isEmpty {
+                        let suf = entry.uniqueKanaSuffix
+                        if ocrLines.contains(suf) || ocrBlob.contains(suf) {
+                            kind = 1
+                        }
+                    }
+                    computed = kind
+                }
+                nameMatchCache[nja] = computed
+                cached = computed
+            }
+
+            if cached == 0 && nja.count >= 2 && phraseHits > 0 && ocrBlob.contains(nja) {
+                return 4
+            }
+            return cached
         }
 
-        let obsHp = CardOcrMatcher.extractHpValue(from: trimmed)
-        let obsLife = CardOcrMatcher.extractLifeValue(from: trimmed)
-        let obsStage = CardOcrMatcher.detectObservedStage(rawText: trimmed, obsLife: obsLife)
+        struct ScoredInternal {
+            let row: PrintRow
+            let score: Int
+            let allowAuto: Bool
+        }
 
-        var scored: [OcrScoredCandidate] = []
+        var scored: [ScoredInternal] = []
         for entry in entries {
             var score = 0
             var phraseHits = 0
@@ -106,16 +195,9 @@ final class CardOcrIndex: @unchecked Sendable {
                 }
             }
 
-            var hasName = false
-            let nja = entry.normNameJa
-            let lineExactJa = !nja.isEmpty && ocrLines.contains(nja)
-            let blobJa = !nja.isEmpty && (
-                (nja.count >= 4 && ocrBlob.contains(nja))
-                    || (nja.count >= 2 && phraseHits > 0 && ocrBlob.contains(nja))
-            )
-
-            if lineExactJa || blobJa {
-                hasName = true
+            let nameMatchKind = evaluateNameMatch(entry, phraseHits: phraseHits)
+            let hasName = nameMatchKind > 0
+            if hasName {
                 let base: Int
                 if entry.nameJaFreq == 1 {
                     base = 92
@@ -124,18 +206,41 @@ final class CardOcrIndex: @unchecked Sendable {
                 } else {
                     base = 44
                 }
-                score += base + (lineExactJa ? 20 : 0)
+                switch nameMatchKind {
+                case 5:
+                    score += base + 20
+                case 4, 3:
+                    score += base
+                case 2:
+                    score += max(20, base - 8)
+                default:
+                    score += max(20, base - 10)
+                }
             }
 
             if !hasName && phraseHits == 0 {
                 continue
             }
 
+            // #태그는 주 신호(이름/구절)가 있을 때 보조 검증 가점으로만 반영
+            if !obsTags.isEmpty && !entry.tags.isEmpty {
+                var tagHits = 0
+                for t in obsTags where entry.tags.contains(t) {
+                    tagHits += 1
+                }
+                if tagHits > 0 {
+                    score += min(16, tagHits * 8)
+                }
+            }
+
+            // 카드 타입/스탯 모순 강력 감점
             if !obsHp.isEmpty {
                 if entry.hp == obsHp {
                     score += 20
                 } else if !entry.hp.isEmpty {
-                    score -= 12
+                    score -= 14
+                } else {
+                    score -= 45
                 }
             }
 
@@ -143,7 +248,9 @@ final class CardOcrIndex: @unchecked Sendable {
                 if entry.life == obsLife {
                     score += 18
                 } else if !entry.life.isEmpty {
-                    score -= 10
+                    score -= 12
+                } else {
+                    score -= 45
                 }
             }
 
@@ -151,12 +258,23 @@ final class CardOcrIndex: @unchecked Sendable {
                 if entry.stage == obsStage {
                     score += 14
                 } else if !entry.stage.isEmpty {
-                    score -= 10
+                    let entryFamily = CardOcrMatcher.stageFamily(entry.stage)
+                    if !obsFamily.isEmpty && !entryFamily.isEmpty && obsFamily != entryFamily {
+                        score -= 40
+                    } else {
+                        score -= 12
+                    }
                 }
             }
 
+            let hasSupportEvidence = obsStage == "support" || phraseHits > 0
+            if entry.isTagCollidingSupport && !hasSupportEvidence {
+                score -= 45
+            }
+
             if score >= 52 {
-                scored.append(OcrScoredCandidate(row: entry.row, score: score))
+                let allowAuto = !entry.isTagCollidingSupport || hasSupportEvidence
+                scored.append(ScoredInternal(row: entry.row, score: score, allowAuto: allowAuto))
             }
         }
 
@@ -167,13 +285,14 @@ final class CardOcrIndex: @unchecked Sendable {
             return lhs.row.cardNumber < rhs.row.cardNumber
         }
 
-        let topCandidates = Array(scored.prefix(3))
+        let topInternal = Array(scored.prefix(3))
+        let topCandidates = topInternal.map { OcrScoredCandidate(row: $0.row, score: $0.score) }
         var autoMatched: PrintRow?
-        if let top = topCandidates.first {
-            let secondScore = topCandidates.count > 1 ? topCandidates[1].score : 0
+        if let top = topInternal.first, top.allowAuto {
+            let secondScore = topInternal.count > 1 ? topInternal[1].score : 0
             let margin = top.score - secondScore
             if isPhotoPick {
-                if (top.score >= 80 && margin >= 16) || (topCandidates.count == 1 && top.score >= 56) {
+                if (top.score >= 80 && margin >= 16) || (topInternal.count == 1 && top.score >= 56) {
                     autoMatched = top.row
                 }
             } else {
@@ -227,6 +346,14 @@ enum CardOcrMatcher {
     private static let word1stRegex = try! NSRegularExpression(
         pattern: #"\b1st\b"#,
         options: [.caseInsensitive]
+    )
+    private static let hashtagTokenRegex = try! NSRegularExpression(
+        pattern: #"[#＃][^\s#＃\u3000]+"#,
+        options: []
+    )
+    private static let kanaSuffixRegex = try! NSRegularExpression(
+        pattern: #"[\u3041-\u3096\u30A1-\u30FAー]{3,}$"#,
+        options: []
     )
 
     private static let noiseLines: Set<String> = [
@@ -431,6 +558,85 @@ enum CardOcrMatcher {
         return out
     }
 
+    static func extractHashtagKeys(from text: String) -> [String] {
+        let ns = text as NSString
+        let range = NSRange(location: 0, length: ns.length)
+        var out: [String] = []
+        for match in hashtagTokenRegex.matches(in: text, options: [], range: range) {
+            let key = normalizeOcrKey(ns.substring(with: match.range))
+            if key.count >= 2 {
+                out.append(key)
+            }
+        }
+        return out
+    }
+
+    static func stripHashtagTokens(from text: String) -> String {
+        let ns = text as NSString
+        let range = NSRange(location: 0, length: ns.length)
+        return hashtagTokenRegex
+            .stringByReplacingMatches(in: text, options: [], range: range, withTemplate: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func stageFamily(_ stage: String) -> String {
+        switch stage {
+        case "debut", "1st", "2nd", "buzz":
+            return "holomen"
+        default:
+            return stage
+        }
+    }
+
+    static func levenshteinBounded(_ a: String, _ b: String, maxDist: Int) -> Int {
+        let aChars = Array(a)
+        let bChars = Array(b)
+        let m = aChars.count
+        let n = bChars.count
+        if abs(m - n) > maxDist { return maxDist + 1 }
+        if aChars == bChars { return 0 }
+        var prev = Array(0...n)
+        var curr = Array(repeating: 0, count: n + 1)
+        for i in 1...m {
+            curr[0] = i
+            var rowMin = i
+            let ca = aChars[i - 1]
+            for j in 1...n {
+                let cost = ca == bChars[j - 1] ? 0 : 1
+                let v = min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost)
+                curr[j] = v
+                if v < rowMin { rowMin = v }
+            }
+            if rowMin > maxDist { return maxDist + 1 }
+            swap(&prev, &curr)
+        }
+        return prev[n]
+    }
+
+    private static func extractCardTags(from jaText: String) -> Set<String> {
+        guard !jaText.isEmpty else { return [] }
+        var tags = Set<String>()
+        for rawLine in jaText.components(separatedBy: .newlines) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("#") || trimmed.hasPrefix("＃") {
+                for key in extractHashtagKeys(from: trimmed) {
+                    tags.insert(key)
+                }
+            }
+        }
+        return tags
+    }
+
+    private static func extractKanaSuffix(from normNameJa: String) -> String {
+        let ns = normNameJa as NSString
+        let range = NSRange(location: 0, length: ns.length)
+        guard let match = kanaSuffixRegex.firstMatch(in: normNameJa, options: [], range: range) else {
+            return ""
+        }
+        let suf = ns.substring(with: match.range)
+        return suf.count < normNameJa.count ? suf : ""
+    }
+
     static func buildIndex(rows: [OcrCardCatalogRow]) -> CardOcrIndex {
         struct Prepared {
             let row: PrintRow
@@ -439,11 +645,15 @@ enum CardOcrMatcher {
             let life: String
             let stage: String
             let phrases: [String]
+            let tags: Set<String>
         }
 
         var nameJaFreq: [String: Int] = [:]
         var phraseFreq: [String: Int] = [:]
+        var tagDocFreq: [String: Int] = [:]
         var byCardNumber: [String: PrintRow] = [:]
+        var distinctNames = Set<String>()
+        var candidateSuffixes: [String: String] = [:]
         var prepared: [Prepared] = []
         prepared.reserveCapacity(rows.count)
 
@@ -460,16 +670,31 @@ enum CardOcrMatcher {
             }
 
             let nja = normalizeOcrKey(item.nameJa)
-            if !nja.isEmpty { nameJaFreq[nja, default: 0] += 1 }
+            if !nja.isEmpty {
+                nameJaFreq[nja, default: 0] += 1
+                distinctNames.insert(nja)
+            }
 
             let phrases = extractCardPhrases(normNameJa: nja, jaText: item.jaText)
             for p in phrases {
                 phraseFreq[p, default: 0] += 1
             }
 
+            let tags = extractCardTags(from: item.jaText)
+            for t in tags {
+                tagDocFreq[t, default: 0] += 1
+            }
+
             let hp = extractHpValue(from: item.jaText)
             let life = extractLifeValue(from: item.jaText)
             let stage = detectCardStage(cardNumber: cardNo, cardType: item.cardType, jaText: item.jaText)
+
+            if !nja.isEmpty && stage != "support" && stage != "yell" && candidateSuffixes[nja] == nil {
+                let suf = extractKanaSuffix(from: nja)
+                if !suf.isEmpty {
+                    candidateSuffixes[nja] = suf
+                }
+            }
 
             prepared.append(
                 Prepared(
@@ -478,9 +703,27 @@ enum CardOcrMatcher {
                     hp: hp,
                     life: life,
                     stage: stage,
-                    phrases: phrases
+                    phrases: phrases,
+                    tags: tags
                 )
             )
+        }
+
+        // 태그로 3장 이상 쓰이는 키와 이름 충돌하는 서포트 카드 자동 식별
+        var knownTagKeys = Set<String>()
+        for (tagKey, freq) in tagDocFreq where freq >= 3 {
+            knownTagKeys.insert(tagKey)
+        }
+
+        // 다른 카드 이름의 부분문자열과 겹치지 않는 고유 가나 접미사만 허용 (예: 儒烏風亭らでん -> らでん)
+        var uniqueSuffixByName: [String: String] = [:]
+        for (ownerName, suf) in candidateSuffixes {
+            let hasConflict = distinctNames.contains { other in
+                other != ownerName && other.contains(suf)
+            }
+            if !hasConflict {
+                uniqueSuffixByName[ownerName] = suf
+            }
         }
 
         var entries: [CardOcrIndex.IndexedEntry] = []
@@ -490,6 +733,8 @@ enum CardOcrMatcher {
                 let freq = phraseFreq[phrase] ?? 999
                 return freq <= 18 ? CardOcrIndex.PhraseWeight(phrase: phrase, docFreq: freq) : nil
             }
+            let isTagSupport = p.stage == "support" && knownTagKeys.contains(p.normNameJa)
+            let uniqSuf = (p.stage != "support" && p.stage != "yell") ? (uniqueSuffixByName[p.normNameJa] ?? "") : ""
             entries.append(
                 CardOcrIndex.IndexedEntry(
                     row: p.row,
@@ -498,7 +743,10 @@ enum CardOcrMatcher {
                     hp: p.hp,
                     life: p.life,
                     stage: p.stage,
-                    phrases: kept
+                    phrases: kept,
+                    tags: p.tags,
+                    isTagCollidingSupport: isTagSupport,
+                    uniqueKanaSuffix: uniqSuf
                 )
             )
         }
@@ -576,7 +824,11 @@ enum CardOcrMatcher {
         var out: [String] = []
         let stripSet = CharacterSet(charactersIn: "【】[]「」『』<>|")
         for line in rawText.components(separatedBy: .newlines) {
-            let stripped = line.components(separatedBy: stripSet).joined(separator: " ")
+            let trimmedRaw = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmedRaw.isEmpty || trimmedRaw.contains("#") || trimmedRaw.contains("＃") {
+                continue
+            }
+            let stripped = trimmedRaw.components(separatedBy: stripSet).joined(separator: " ")
             let cleaned = stripped
                 .components(separatedBy: .whitespacesAndNewlines)
                 .filter { !$0.isEmpty }
