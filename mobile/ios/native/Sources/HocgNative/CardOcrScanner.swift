@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreImage
 import PhotosUI
 import SwiftUI
 import UIKit
@@ -879,18 +880,103 @@ enum CardOcrMatcher {
     }
 }
 
-// MARK: - Vision OCR 유틸리티 (일본어·영어 전용)
+// MARK: - Vision OCR 유틸리티 (일본어·영어 전용 · ROI 크롭 · 180° 상대 카드 · 원근 보정)
 
 private enum VisionTextRecognizer {
+    private static let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+    // 중앙 카드 가이드 프레임 기준 ROI (Vision bottom-left 정규화 좌표, 0°/180° 대칭)
+    private static let portraitGuideROI = CGRect(x: 0.08, y: 0.14, width: 0.84, height: 0.72)
+
+    static func rotated180(_ orientation: CGImagePropertyOrientation) -> CGImagePropertyOrientation {
+        switch orientation {
+        case .up: return .down
+        case .down: return .up
+        case .left: return .right
+        case .right: return .left
+        case .upMirrored: return .downMirrored
+        case .downMirrored: return .upMirrored
+        case .leftMirrored: return .rightMirrored
+        case .rightMirrored: return .leftMirrored
+        @unknown default: return .down
+        }
+    }
+
+    static func rectifyCardImage(from orientedImage: CIImage, roi: CGRect?) -> CGImage? {
+        let extent = orientedImage.extent
+        guard extent.width >= 160, extent.height >= 160 else { return nil }
+
+        let rectRequest = VNDetectRectanglesRequest()
+        rectRequest.minimumAspectRatio = 0.45
+        rectRequest.maximumAspectRatio = 0.88
+        rectRequest.minimumSize = 0.16
+        rectRequest.maximumObservations = 1
+        rectRequest.minimumConfidence = 0.55
+        rectRequest.quadratureTolerance = 38.0
+        if let roi {
+            rectRequest.regionOfInterest = roi
+        }
+
+        let handler = VNImageRequestHandler(ciImage: orientedImage, orientation: .up, options: [:])
+        do {
+            try handler.perform([rectRequest])
+        } catch {
+            return nil
+        }
+
+        guard let obs = rectRequest.results?.first else { return nil }
+
+        // 정규화 좌표를 CIImage 픽셀 좌표로 변환 후 상단/하단·좌/우 정렬하여 뒤틀림 방지
+        let rawPoints: [CGPoint] = [obs.topLeft, obs.topRight, obs.bottomRight, obs.bottomLeft].map { pt in
+            CGPoint(
+                x: extent.origin.x + pt.x * extent.width,
+                y: extent.origin.y + pt.y * extent.height
+            )
+        }
+        let sortedByY = rawPoints.sorted { $0.y > $1.y }
+        let topPair = sortedByY.prefix(2).sorted { $0.x < $1.x }
+        let bottomPair = sortedByY.suffix(2).sorted { $0.x < $1.x }
+        guard topPair.count == 2, bottomPair.count == 2 else { return nil }
+
+        let tl = topPair[0]
+        let tr = topPair[1]
+        let bl = bottomPair[0]
+        let br = bottomPair[1]
+
+        guard let perspective = CIFilter(name: "CIPerspectiveCorrection") else { return nil }
+        perspective.setValue(orientedImage, forKey: kCIInputImageKey)
+        perspective.setValue(CIVector(cgPoint: tl), forKey: "inputTopLeft")
+        perspective.setValue(CIVector(cgPoint: tr), forKey: "inputTopRight")
+        perspective.setValue(CIVector(cgPoint: br), forKey: "inputBottomRight")
+        perspective.setValue(CIVector(cgPoint: bl), forKey: "inputBottomLeft")
+
+        guard var corrected = perspective.outputImage else { return nil }
+        guard corrected.extent.width >= 120, corrected.extent.height >= 160 else { return nil }
+
+        // 슬리브/호일 빛 반사 환경에서 글자 대비 보강
+        if let contrast = CIFilter(name: "CIColorControls") {
+            contrast.setValue(corrected, forKey: kCIInputImageKey)
+            contrast.setValue(1.12, forKey: kCIInputContrastKey)
+            if let enhanced = contrast.outputImage {
+                corrected = enhanced
+            }
+        }
+
+        return ciContext.createCGImage(corrected, from: corrected.extent)
+    }
+
     static func recognizeText(
         cgImage: CGImage,
         useLanguageCorrection: Bool,
-        orientation: CGImagePropertyOrientation = .up
+        orientation: CGImagePropertyOrientation = .up,
+        regionOfInterest: CGRect? = nil
     ) -> String {
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
         request.usesLanguageCorrection = useLanguageCorrection
         request.recognitionLanguages = ["ja-JP", "en-US"]
+        if let roi = regionOfInterest {
+            request.regionOfInterest = roi
+        }
         let handler = VNImageRequestHandler(cgImage: cgImage, orientation: orientation, options: [:])
         do {
             try handler.perform([request])
@@ -903,40 +989,70 @@ private enum VisionTextRecognizer {
             .joined(separator: "\n")
     }
 
-    static func recognizeText(pixelBuffer: CVPixelBuffer) -> String {
+    static func recognizeText(pixelBuffer: CVPixelBuffer, upsideDown: Bool) -> (text: String, rectified: Bool) {
+        let orientation: CGImagePropertyOrientation = upsideDown ? .left : .right
+
+        // 1) 기울어진 카드 사각형이 감지되면 원근 보정(정면 펴기) 후 OCR 수행
+        let orientedCI = CIImage(cvPixelBuffer: pixelBuffer).oriented(orientation)
+        if let rectifiedImage = rectifyCardImage(from: orientedCI, roi: portraitGuideROI) {
+            let rectifiedText = recognizeText(
+                cgImage: rectifiedImage,
+                useLanguageCorrection: false,
+                orientation: .up
+            )
+            if !rectifiedText.isEmpty {
+                return (rectifiedText, true)
+            }
+        }
+
+        // 2) 사각형 미감지 시 중앙 카드 가이드 ROI 영역만 크롭해 OCR 수행 (주변 카드 간섭 차단)
         let request = VNRecognizeTextRequest()
         // Apple Vision의 .fast 모드는 라틴 문자만 지원하므로 일본어(ja-JP)·영어(en-US) 실시간 인식에 .accurate 사용
         request.recognitionLevel = .accurate
         request.usesLanguageCorrection = false
         request.recognitionLanguages = ["ja-JP", "en-US"]
-        let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: .right, options: [:])
+        request.regionOfInterest = portraitGuideROI
+        let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: orientation, options: [:])
         do {
             try handler.perform([request])
         } catch {
-            return ""
+            return ("", false)
         }
         let observations = request.results ?? []
-        return observations
+        let text = observations
             .compactMap { $0.topCandidates(1).first?.string }
             .joined(separator: "\n")
+        return (text, false)
     }
 }
 
-// MARK: - 실시간 카메라 컨트롤러 (초점/노출 조정 지원)
+// MARK: - 실시간 카메라 컨트롤러 (초점/노출 조정 + 0°/180° 상대 카드 지원)
 
 private final class CardCameraController: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     let session = AVCaptureSession()
     @Published var cameraAvailable = false
     @Published var permissionDenied = false
     @Published var torchEnabled = false
+    @Published var opponentMode = false
 
-    var onFrameText: ((String) -> Void)?
+    var onFrameResult: ((String, Bool, Bool) -> Void)?
     private let sessionQueue = DispatchQueue(label: "com.smalltyrant.hocgh.ocr.camera")
     private let analysisQueue = DispatchQueue(label: "com.smalltyrant.hocgh.ocr.vision", qos: .userInitiated)
     private var lastAnalysisTime: CFTimeInterval = 0
     private var isAnalyzing = false
     private var isConfigured = false
+    private var _opponentMode = false
+    private var autoFlipToggle = false
     private var videoDevice: AVCaptureDevice?
+
+    func toggleOpponentMode() {
+        let next = !opponentMode
+        opponentMode = next
+        analysisQueue.async { [weak self] in
+            self?._opponentMode = next
+            self?.autoFlipToggle = false
+        }
+    }
 
     func start() {
         switch AVCaptureDevice.authorizationStatus(for: .video) {
@@ -1062,6 +1178,9 @@ private final class CardCameraController: NSObject, ObservableObject, AVCaptureV
                     if device.isExposureModeSupported(.continuousAutoExposure) {
                         device.exposureMode = .continuousAutoExposure
                     }
+                    // 슬리브/호일 카드의 조명 반사(과노출)를 줄이기 위해 노출을 소폭 낮춤
+                    let targetBias = min(max(Float(-0.35), device.minExposureTargetBias), device.maxExposureTargetBias)
+                    device.setExposureTargetBias(targetBias, completionHandler: nil)
                     device.unlockForConfiguration()
                 } catch {}
 
@@ -1097,12 +1216,19 @@ private final class CardCameraController: NSObject, ObservableObject, AVCaptureV
 
         isAnalyzing = true
         lastAnalysisTime = now
-        let text = VisionTextRecognizer.recognizeText(pixelBuffer: pixelBuffer)
+        let upsideDown: Bool
+        if _opponentMode {
+            upsideDown = true
+        } else {
+            upsideDown = autoFlipToggle
+            autoFlipToggle.toggle()
+        }
+        let outcome = VisionTextRecognizer.recognizeText(pixelBuffer: pixelBuffer, upsideDown: upsideDown)
         isAnalyzing = false
 
-        if !text.isEmpty {
+        if !outcome.text.isEmpty {
             DispatchQueue.main.async { [weak self] in
-                self?.onFrameText?(text)
+                self?.onFrameResult?(outcome.text, upsideDown, outcome.rectified)
             }
         }
     }
@@ -1160,10 +1286,17 @@ struct CardOcrScannerSheet: View {
     let onSearchQueryRecognized: (String) -> Void
     let onDismiss: () -> Void
 
+    private struct BufferedOcrFrame {
+        let uptime: TimeInterval
+        let text: String
+    }
+
     @StateObject private var camera = CardCameraController()
     @State private var selectedPhotoItem: PhotosPickerItem?
-    @State private var statusText = "일본어 카드명·스킬명 또는 영문 카드번호를 비추면 바로 검색으로 이동합니다"
+    @State private var statusText = "내 카드·상대 카드(180°) 자동 인식 · 각도 보정 지원"
     @State private var liveCandidates: [OcrScoredCandidate] = []
+    @State private var uprightFrames: [BufferedOcrFrame] = []
+    @State private var invertedFrames: [BufferedOcrFrame] = []
     @State private var streakPrintId: Int64 = -1
     @State private var streakCount: Int = 0
     @State private var sharedNameStreakKey: String = ""
@@ -1172,6 +1305,52 @@ struct CardOcrScannerSheet: View {
     @State private var focusClearTask: Task<Void, Never>?
     @State private var isProcessing = false
     @State private var didMatch = false
+
+    private func resetRecognitionBuffers() {
+        uprightFrames.removeAll()
+        invertedFrames.removeAll()
+        streakPrintId = -1
+        streakCount = 0
+        sharedNameStreakKey = ""
+        sharedNameStreakCount = 0
+    }
+
+    private func appendAndMergeFrames(rawText: String, upsideDown: Bool) -> (merged: String, count: Int) {
+        let now = ProcessInfo.processInfo.systemUptime
+        let window: TimeInterval = 1.4
+        var buffer = upsideDown ? invertedFrames : uprightFrames
+        buffer.removeAll { now - $0.uptime > window }
+        buffer.append(BufferedOcrFrame(uptime: now, text: rawText))
+        if buffer.count > 4 {
+            buffer.removeFirst(buffer.count - 4)
+        }
+        if upsideDown {
+            invertedFrames = buffer
+        } else {
+            uprightFrames = buffer
+        }
+
+        var seenLines = Set<String>()
+        var lines: [String] = []
+        for frame in buffer {
+            for rawLine in frame.text.components(separatedBy: .newlines) {
+                let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.isEmpty { continue }
+                if seenLines.insert(trimmed).inserted {
+                    lines.append(trimmed)
+                }
+            }
+        }
+        return (lines.joined(separator: "\n"), buffer.count)
+    }
+
+    private func pickStrongerMatch(_ a: OcrMatchResult, _ b: OcrMatchResult) -> OcrMatchResult {
+        if a.autoMatched != nil { return a }
+        if b.autoMatched != nil { return b }
+        let aScore = a.candidates.first?.score ?? -1
+        let bScore = b.candidates.first?.score ?? -1
+        return bScore > aScore ? b : a
+    }
 
     var body: some View {
         ZStack {
@@ -1183,6 +1362,7 @@ struct CardOcrScannerSheet: View {
                     onTapDevicePoint: { devicePt, viewPt in
                         camera.focus(at: devicePt)
                         showFocusRing(at: viewPt)
+                        resetRecognitionBuffers()
                     }
                 )
                 .ignoresSafeArea()
@@ -1214,6 +1394,26 @@ struct CardOcrScannerSheet: View {
                     Spacer()
 
                     if camera.cameraAvailable {
+                        Button {
+                            camera.toggleOpponentMode()
+                            resetRecognitionBuffers()
+                            statusText = camera.opponentMode
+                                ? "상대 카드(180°) 고정 모드 · 카드를 프레임에 맞춰주세요"
+                                : "자동(0°/180°) 모드 · 내 카드와 상대 카드 모두 인식합니다"
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "arrow.up.arrow.down")
+                                    .font(.caption.weight(.bold))
+                                Text(camera.opponentMode ? "180°" : "자동")
+                                    .font(.caption2.weight(.bold))
+                            }
+                            .foregroundColor(camera.opponentMode ? .cyan : .white)
+                            .padding(.horizontal, 10)
+                            .frame(height: 40)
+                            .background(camera.opponentMode ? focusGlassCapsule : scannerGlassCapsule)
+                        }
+                        .accessibilityLabel(camera.opponentMode ? "상대 카드 180도 모드 해제" : "상대 카드 180도 모드 켜기")
+
                         Button {
                             camera.toggleTorch()
                         } label: {
@@ -1249,7 +1449,7 @@ struct CardOcrScannerSheet: View {
                             .aspectRatio(63.0 / 88.0, contentMode: .fit)
                             .padding(.horizontal, 26)
                             .overlay(alignment: .bottom) {
-                                Text("일본어 카드명·스킬명·카드번호 자동 인식 (화면 탭 초점)")
+                                Text("가이드 안 카드를 비추세요 · 180° 상대 카드/각도 보정 자동 지원")
                                     .font(.caption2.weight(.semibold))
                                     .foregroundColor(.white)
                                     .multilineTextAlignment(.center)
@@ -1347,6 +1547,7 @@ struct CardOcrScannerSheet: View {
                     if camera.cameraAvailable {
                         Button {
                             camera.focus(at: CGPoint(x: 0.5, y: 0.5))
+                            resetRecognitionBuffers()
                             statusText = "초점을 맞췄습니다 · 카드를 프레임에 맞춰주세요"
                         } label: {
                             HStack(spacing: 7) {
@@ -1371,11 +1572,21 @@ struct CardOcrScannerSheet: View {
             .padding(.horizontal, 16)
         }
         .onAppear {
-            camera.onFrameText = { rawText in
+            camera.onFrameResult = { rawText, upsideDown, rectified in
                 guard !didMatch, !isProcessing else { return }
                 Task {
-                    let result = await onMatchOcrText(rawText, false)
+                    let singleResult = await onMatchOcrText(rawText, false)
                     guard !didMatch else { return }
+
+                    var result = singleResult
+                    if result.autoMatched == nil {
+                        let merged = appendAndMergeFrames(rawText: rawText, upsideDown: upsideDown)
+                        if merged.count >= 2 {
+                            let mergedResult = await onMatchOcrText(merged.merged, false)
+                            guard !didMatch else { return }
+                            result = pickStrongerMatch(singleResult, mergedResult)
+                        }
+                    }
 
                     if let auto = result.autoMatched {
                         didMatch = true
@@ -1427,7 +1638,8 @@ struct CardOcrScannerSheet: View {
                             }
                         }
                         let topLabel = !top.row.nameKo.isEmpty ? top.row.nameKo : top.row.nameJa
-                        statusText = "인식 중: \(top.row.cardNumber) \(topLabel)"
+                        let modeTag = upsideDown ? " [180°]" : (rectified ? " [보정]" : "")
+                        statusText = "인식 중\(modeTag): \(top.row.cardNumber) \(topLabel)"
                     }
                 }
             }
@@ -1515,10 +1727,41 @@ struct CardOcrScannerSheet: View {
                 return
             }
             let orientation = cgImageOrientation(from: image.imageOrientation)
-            let rawText = await Task.detached(priority: .userInitiated) {
+            let invertedOrientation = VisionTextRecognizer.rotated180(orientation)
+
+            // 1) 정방향 원본 인식
+            let rawText0 = await Task.detached(priority: .userInitiated) {
                 VisionTextRecognizer.recognizeText(cgImage: cgImage, useLanguageCorrection: true, orientation: orientation)
             }.value
-            let result = await onMatchOcrText(rawText, true)
+            var bestResult = await onMatchOcrText(rawText0, true)
+
+            // 2) 미확정 시 기울어진 카드 원근 보정(0°) 및 상대 카드(180°) 재시도
+            if bestResult.autoMatched == nil {
+                let extraTexts = await Task.detached(priority: .userInitiated) { () -> [String] in
+                    var out: [String] = []
+                    let oriented0 = CIImage(cgImage: cgImage).oriented(orientation)
+                    if let rect0 = VisionTextRecognizer.rectifyCardImage(from: oriented0, roi: nil) {
+                        let t = VisionTextRecognizer.recognizeText(cgImage: rect0, useLanguageCorrection: true, orientation: .up)
+                        if !t.isEmpty { out.append(t) }
+                    }
+                    let t180 = VisionTextRecognizer.recognizeText(cgImage: cgImage, useLanguageCorrection: true, orientation: invertedOrientation)
+                    if !t180.isEmpty { out.append(t180) }
+                    let oriented180 = CIImage(cgImage: cgImage).oriented(invertedOrientation)
+                    if let rect180 = VisionTextRecognizer.rectifyCardImage(from: oriented180, roi: nil) {
+                        let t = VisionTextRecognizer.recognizeText(cgImage: rect180, useLanguageCorrection: true, orientation: .up)
+                        if !t.isEmpty { out.append(t) }
+                    }
+                    return out
+                }.value
+
+                for extra in extraTexts {
+                    let res = await onMatchOcrText(extra, true)
+                    bestResult = pickStrongerMatch(bestResult, res)
+                    if bestResult.autoMatched != nil { break }
+                }
+            }
+
+            let result = bestResult
             isProcessing = false
             if let matched = result.autoMatched, !didMatch {
                 didMatch = true

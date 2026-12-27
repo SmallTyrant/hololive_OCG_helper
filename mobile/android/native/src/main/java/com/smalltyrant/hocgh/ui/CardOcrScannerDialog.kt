@@ -3,6 +3,13 @@ package com.smalltyrant.hocgh.ui
 import android.Manifest
 import android.annotation.SuppressLint
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
+import android.graphics.Matrix
+import android.graphics.Paint
 import android.net.Uri
 import android.os.SystemClock
 import android.util.Size
@@ -50,6 +57,7 @@ import androidx.compose.material.icons.filled.DocumentScanner
 import androidx.compose.material.icons.filled.FlashOff
 import androidx.compose.material.icons.filled.FlashOn
 import androidx.compose.material.icons.filled.PhotoLibrary
+import androidx.compose.material.icons.filled.SwapVert
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -95,12 +103,279 @@ import com.smalltyrant.hocgh.model.PrintRow
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.resume
+import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
+
+private data class BufferedOcrFrame(
+    val elapsedMs: Long,
+    val text: String,
+)
+
+private data class PreparedOcrBitmap(
+    val bitmap: Bitmap,
+    val rectified: Boolean,
+)
+
+private suspend fun <T> com.google.android.gms.tasks.Task<T>.awaitNullable(): T? =
+    suspendCancellableCoroutine { cont ->
+        addOnSuccessListener { value ->
+            if (cont.isActive) cont.resume(value)
+        }
+        addOnFailureListener {
+            if (cont.isActive) cont.resume(null)
+        }
+        addOnCanceledListener {
+            if (cont.isActive) cont.resume(null)
+        }
+    }
+
+/**
+ * 중앙 가이드 ROI 크롭 + 0°/180° 회전 + 경량 사각형 검출 기반 원근 보정(사다리꼴 펴기).
+ */
+private object CardFramePreprocessor {
+    fun prepareCameraFrame(
+        rawSensorBitmap: Bitmap,
+        sensorRotationDegrees: Int,
+        upsideDown: Boolean,
+    ): PreparedOcrBitmap {
+        val w = rawSensorBitmap.width
+        val h = rawSensorBitmap.height
+        val rotated = (sensorRotationDegrees % 180) != 0
+
+        // 세로 가이드 프레임(가로 84%, 세로 76%)을 센서 좌표계에 매핑하여 주변 카드 간섭 제거
+        val xFracStart = if (rotated) 0.12f else 0.08f
+        val xFracSpan = if (rotated) 0.76f else 0.84f
+        val yFracStart = if (rotated) 0.08f else 0.12f
+        val yFracSpan = if (rotated) 0.84f else 0.76f
+
+        val sx = (w * xFracStart).roundToInt().coerceIn(0, (w - 2).coerceAtLeast(0))
+        val sy = (h * yFracStart).roundToInt().coerceIn(0, (h - 2).coerceAtLeast(0))
+        val sw = (w * xFracSpan).roundToInt().coerceIn(2, w - sx)
+        val sh = (h * yFracSpan).roundToInt().coerceIn(2, h - sy)
+
+        val effectiveRot = ((sensorRotationDegrees + if (upsideDown) 180 else 0) % 360 + 360) % 360
+        val rotMatrix = Matrix().apply {
+            if (effectiveRot != 0) postRotate(effectiveRot.toFloat())
+        }
+        val roiBmp = Bitmap.createBitmap(rawSensorBitmap, sx, sy, sw, sh, rotMatrix, true)
+        val rectified = tryRectifyCard(roiBmp)
+        return if (rectified != null) {
+            if (rectified !== roiBmp) roiBmp.recycle()
+            PreparedOcrBitmap(bitmap = rectified, rectified = true)
+        } else {
+            PreparedOcrBitmap(bitmap = roiBmp, rectified = false)
+        }
+    }
+
+    fun rotate180(source: Bitmap): Bitmap {
+        val m = Matrix().apply { postRotate(180f) }
+        return Bitmap.createBitmap(source, 0, 0, source.width, source.height, m, true)
+    }
+
+    fun tryRectifyCard(source: Bitmap): Bitmap? {
+        val srcW = source.width
+        val srcH = source.height
+        if (srcW < 180 || srcH < 220) return null
+
+        val smallW = 160
+        val smallH = ((srcH.toFloat() / srcW.toFloat()) * smallW).roundToInt().coerceIn(110, 260)
+        val small = Bitmap.createScaledBitmap(source, smallW, smallH, true)
+        val pixels = IntArray(smallW * smallH)
+        small.getPixels(pixels, 0, smallW, 0, 0, smallW, smallH)
+        if (small !== source) small.recycle()
+
+        val luma = IntArray(smallW * smallH) { idx ->
+            val p = pixels[idx]
+            val r = (p shr 16) and 0xFF
+            val g = (p shr 8) and 0xFF
+            val b = p and 0xFF
+            (r * 77 + g * 150 + b * 29) shr 8
+        }
+
+        val edgeThreshold = 26
+        val leftPts = ArrayList<Pair<Float, Float>>(9)
+        val rightPts = ArrayList<Pair<Float, Float>>(9)
+        val topPts = ArrayList<Pair<Float, Float>>(9)
+        val bottomPts = ArrayList<Pair<Float, Float>>(9)
+
+        // 좌/우 카드 테두리 스캔 (세로 중앙 22%~78%)
+        for (k in 0..8) {
+            val y = (smallH * (0.22f + 0.07f * k)).roundToInt().coerceIn(2, smallH - 3)
+            val rowOff = y * smallW
+            val maxX = (smallW * 0.42f).roundToInt()
+            for (x in 3..maxX) {
+                if (abs(luma[rowOff + x + 1] - luma[rowOff + x - 1]) >= edgeThreshold) {
+                    leftPts += Pair(x.toFloat(), y.toFloat())
+                    break
+                }
+            }
+            val minRightX = (smallW * 0.58f).roundToInt()
+            for (x in (smallW - 4) downTo minRightX) {
+                if (abs(luma[rowOff + x + 1] - luma[rowOff + x - 1]) >= edgeThreshold) {
+                    rightPts += Pair(x.toFloat(), y.toFloat())
+                    break
+                }
+            }
+        }
+
+        // 상/하 카드 테두리 스캔 (가로 중앙 22%~78%)
+        for (k in 0..8) {
+            val x = (smallW * (0.22f + 0.07f * k)).roundToInt().coerceIn(2, smallW - 3)
+            val maxY = (smallH * 0.42f).roundToInt()
+            for (y in 3..maxY) {
+                if (abs(luma[(y + 1) * smallW + x] - luma[(y - 1) * smallW + x]) >= edgeThreshold) {
+                    topPts += Pair(x.toFloat(), y.toFloat())
+                    break
+                }
+            }
+            val minBottomY = (smallH * 0.58f).roundToInt()
+            for (y in (smallH - 4) downTo minBottomY) {
+                if (abs(luma[(y + 1) * smallW + x] - luma[(y - 1) * smallW + x]) >= edgeThreshold) {
+                    bottomPts += Pair(x.toFloat(), y.toFloat())
+                    break
+                }
+            }
+        }
+
+        if (leftPts.size < 5 || rightPts.size < 5 || topPts.size < 5 || bottomPts.size < 5) {
+            return null
+        }
+
+        // 좌/우 직선: x = a*y + b, 상/하 직선: y = c*x + d (이상치 제거 적합)
+        val leftLine = fitRobustLine(leftPts.map { Pair(it.second, it.first) }) ?: return null
+        val rightLine = fitRobustLine(rightPts.map { Pair(it.second, it.first) }) ?: return null
+        val topLine = fitRobustLine(topPts) ?: return null
+        val bottomLine = fitRobustLine(bottomPts) ?: return null
+
+        val tl = intersectVerticalHorizontal(leftLine, topLine) ?: return null
+        val tr = intersectVerticalHorizontal(rightLine, topLine) ?: return null
+        val br = intersectVerticalHorizontal(rightLine, bottomLine) ?: return null
+        val bl = intersectVerticalHorizontal(leftLine, bottomLine) ?: return null
+
+        val marginX = smallW * 0.08f
+        val marginY = smallH * 0.08f
+        for (pt in listOf(tl, tr, br, bl)) {
+            if (pt.first < -marginX || pt.first > smallW + marginX || pt.second < -marginY || pt.second > smallH + marginY) {
+                return null
+            }
+        }
+
+        val topW = hypot((tr.first - tl.first).toDouble(), (tr.second - tl.second).toDouble()).toFloat()
+        val botW = hypot((br.first - bl.first).toDouble(), (br.second - bl.second).toDouble()).toFloat()
+        val leftH = hypot((bl.first - tl.first).toDouble(), (bl.second - tl.second).toDouble()).toFloat()
+        val rightH = hypot((br.first - tr.first).toDouble(), (br.second - tr.second).toDouble()).toFloat()
+        if (topW < smallW * 0.30f || botW < smallW * 0.30f || leftH < smallH * 0.30f || rightH < smallH * 0.30f) {
+            return null
+        }
+
+        val avgW = (topW + botW) * 0.5f
+        val avgH = (leftH + rightH) * 0.5f
+        val aspect = avgW / avgH
+        if (aspect < 0.45f || aspect > 0.95f) return null
+
+        // 이미 반듯하게 정면으로 꽉 찬 카드라면 불필요한 리샘플링을 피함
+        val hasPerspectiveOrTilt =
+            abs(topW - botW) > smallW * 0.04f ||
+                abs(leftH - rightH) > smallH * 0.04f ||
+                abs(tl.second - tr.second) > smallH * 0.03f ||
+                abs(tl.first - bl.first) > smallW * 0.03f ||
+                (avgW * avgH) < (smallW * smallH * 0.78f)
+        if (!hasPerspectiveOrTilt) return null
+
+        val scaleX = srcW.toFloat() / smallW.toFloat()
+        val scaleY = srcH.toFloat() / smallH.toFloat()
+        val srcPts = floatArrayOf(
+            tl.first * scaleX, tl.second * scaleY,
+            tr.first * scaleX, tr.second * scaleY,
+            br.first * scaleX, br.second * scaleY,
+            bl.first * scaleX, bl.second * scaleY,
+        )
+        val outW = 630
+        val outH = 880
+        val dstPts = floatArrayOf(
+            0f, 0f,
+            outW.toFloat(), 0f,
+            outW.toFloat(), outH.toFloat(),
+            0f, outH.toFloat(),
+        )
+
+        val polyMatrix = Matrix()
+        if (!polyMatrix.setPolyToPoly(srcPts, 0, dstPts, 0, 4)) return null
+
+        val out = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(out)
+        val contrast = 1.12f
+        val translate = (-0.5f * contrast + 0.5f) * 255f
+        val cm = ColorMatrix(
+            floatArrayOf(
+                contrast, 0f, 0f, 0f, translate,
+                0f, contrast, 0f, 0f, translate,
+                0f, 0f, contrast, 0f, translate,
+                0f, 0f, 0f, 1f, 0f,
+            ),
+        )
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+            colorFilter = ColorMatrixColorFilter(cm)
+        }
+        canvas.drawBitmap(source, polyMatrix, paint)
+        return out
+    }
+
+    // y = slope * x + intercept (1차 적합 후 잔차 상위 이상치 25% 제거 재적합)
+    private fun fitRobustLine(points: List<Pair<Float, Float>>): Pair<Float, Float>? {
+        val first = fitLeastSquares(points) ?: return null
+        val residuals = points.map { pt ->
+            val pred = first.first * pt.first + first.second
+            Pair(pt, abs(pt.second - pred))
+        }.sortedBy { it.second }
+        val keepCount = (residuals.size * 3 / 4).coerceAtLeast(4)
+        val inliers = residuals.take(keepCount)
+        if (inliers.last().second > 12f) return null
+        return fitLeastSquares(inliers.map { it.first })
+    }
+
+    private fun fitLeastSquares(points: List<Pair<Float, Float>>): Pair<Float, Float>? {
+        if (points.size < 2) return null
+        var sumX = 0.0
+        var sumY = 0.0
+        var sumXX = 0.0
+        var sumXY = 0.0
+        for ((x, y) in points) {
+            sumX += x
+            sumY += y
+            sumXX += x * x
+            sumXY += x * y
+        }
+        val n = points.size.toDouble()
+        val denom = n * sumXX - sumX * sumX
+        if (abs(denom) < 1e-6) return null
+        val slope = (n * sumXY - sumX * sumY) / denom
+        val intercept = (sumY - slope * sumX) / n
+        if (abs(slope) > 0.65) return null
+        return Pair(slope.toFloat(), intercept.toFloat())
+    }
+
+    // vertical: x = a*y + b, horizontal: y = c*x + d
+    private fun intersectVerticalHorizontal(
+        vertical: Pair<Float, Float>,
+        horizontal: Pair<Float, Float>,
+    ): Pair<Float, Float>? {
+        val (a, b) = vertical
+        val (c, d) = horizontal
+        val denom = 1f - a * c
+        if (abs(denom) < 1e-4f) return null
+        val y = (c * b + d) / denom
+        val x = a * y + b
+        return Pair(x, y)
+    }
+}
 
 @SuppressLint("ClickableViewAccessibility")
 @OptIn(ExperimentalGetImage::class)
@@ -122,6 +397,9 @@ fun CardOcrScannerDialog(
         )
     }
     var torchEnabled by remember { mutableStateOf(false) }
+    var opponentMode by remember { mutableStateOf(false) }
+    val opponentModeRef = remember { AtomicBoolean(false) }
+    val autoFlipToggle = remember { AtomicBoolean(false) }
     var boundCamera by remember { mutableStateOf<Camera?>(null) }
     var previewViewRef by remember { mutableStateOf<PreviewView?>(null) }
 
@@ -129,9 +407,11 @@ fun CardOcrScannerDialog(
     var focusTriggerToken by remember { mutableIntStateOf(0) }
 
     var statusText by remember {
-        mutableStateOf("일본어 카드명·스킬명 또는 영문 카드번호를 비추면 바로 검색으로 이동합니다")
+        mutableStateOf("내 카드·상대 카드(180°) 자동 인식 · 각도 보정 지원")
     }
     var liveCandidates by remember { mutableStateOf<List<OcrScoredCandidate>>(emptyList()) }
+    val uprightFrames = remember { ArrayList<BufferedOcrFrame>(4) }
+    val invertedFrames = remember { ArrayList<BufferedOcrFrame>(4) }
     var streakPrintId by remember { mutableLongStateOf(-1L) }
     var streakCount by remember { mutableIntStateOf(0) }
     var sharedNameStreakKey by remember { mutableStateOf("") }
@@ -140,6 +420,42 @@ fun CardOcrScannerDialog(
     var busyProcessing by remember { mutableStateOf(false) }
     var lastAnalyzeTimeMs by remember { mutableLongStateOf(0L) }
     val matchedOnce = remember { AtomicBoolean(false) }
+
+    fun resetRecognitionBuffers() {
+        uprightFrames.clear()
+        invertedFrames.clear()
+        streakPrintId = -1L
+        streakCount = 0
+        sharedNameStreakKey = ""
+        sharedNameStreakCount = 0
+    }
+
+    fun appendAndMergeFrames(rawText: String, upsideDown: Boolean): Pair<String, Int> {
+        val now = SystemClock.elapsedRealtime()
+        val windowMs = 1400L
+        val buffer = if (upsideDown) invertedFrames else uprightFrames
+        buffer.removeAll { now - it.elapsedMs > windowMs }
+        buffer.add(BufferedOcrFrame(elapsedMs = now, text = rawText))
+        while (buffer.size > 4) {
+            buffer.removeAt(0)
+        }
+        val seen = LinkedHashSet<String>()
+        for (frame in buffer) {
+            for (line in frame.text.lineSequence()) {
+                val trimmed = line.trim()
+                if (trimmed.isNotEmpty()) seen += trimmed
+            }
+        }
+        return Pair(seen.joinToString("\n"), buffer.size)
+    }
+
+    fun pickStrongerMatch(a: OcrMatchResult, b: OcrMatchResult): OcrMatchResult {
+        if (a.autoMatched != null) return a
+        if (b.autoMatched != null) return b
+        val aScore = a.candidates.firstOrNull()?.score ?: -1
+        val bScore = b.candidates.firstOrNull()?.score ?: -1
+        return if (bScore > aScore) b else a
+    }
 
     val recognizer = remember {
         TextRecognition.getClient(JapaneseTextRecognizerOptions.Builder().build())
@@ -184,6 +500,7 @@ fun CardOcrScannerDialog(
         val pv = previewViewRef ?: return
         if (pv.width <= 0 || pv.height <= 0) return
         triggerFocusAt(pv.width / 2f, pv.height / 2f, showRingInView = true)
+        resetRecognitionBuffers()
         statusText = "초점을 맞췄습니다 · 카드를 프레임에 맞춰주세요"
     }
 
@@ -215,40 +532,93 @@ fun CardOcrScannerDialog(
         if (busyProcessing || matchedOnce.get()) return
         busyProcessing = true
         statusText = "선택한 사진에서 카드 인식 중..."
-        runCatching {
-            val image = InputImage.fromFilePath(context, uri)
-            recognizer.process(image)
-                .addOnSuccessListener { visionText ->
-                    val raw = visionText.text.orEmpty()
-                    scope.launch {
-                        val result = withContext(Dispatchers.IO) {
-                            onMatchOcrText(raw, true)
+        scope.launch {
+            try {
+                // 1) 정방향 원본 인식
+                val input0 = withContext(Dispatchers.IO) { InputImage.fromFilePath(context, uri) }
+                val raw0 = recognizer.process(input0).awaitNullable()?.text.orEmpty()
+                var bestResult = withContext(Dispatchers.IO) { onMatchOcrText(raw0, true) }
+
+                // 2) 미확정 시 기울어진 카드 원근 보정(0°) 및 상대 카드(180°) 재시도
+                if (bestResult.autoMatched == null) {
+                    val decoded = withContext(Dispatchers.IO) {
+                        context.contentResolver.openInputStream(uri)?.use { stream ->
+                            BitmapFactory.decodeStream(stream)
                         }
-                        busyProcessing = false
-                        val direct = result.autoMatched
-                        if (direct != null && matchedOnce.compareAndSet(false, true)) {
-                            onCardRecognized(direct)
-                            return@launch
-                        }
-                        if (result.candidates.isNotEmpty()) {
-                            val sharedName = sharedJapaneseNameOrNull(result.candidates)
-                            if (sharedName != null && result.candidates.size > 1 && matchedOnce.compareAndSet(false, true)) {
-                                onSearchQueryRecognized(sharedName)
-                            } else if (matchedOnce.compareAndSet(false, true)) {
-                                onCardRecognized(result.candidates[0].row)
+                    }
+                    if (decoded != null) {
+                        try {
+                            val rect0 = withContext(Dispatchers.Default) {
+                                CardFramePreprocessor.tryRectifyCard(decoded)
                             }
-                        } else {
-                            statusText = "카드를 인식하지 못했습니다. 일본어 카드명이나 카드번호가 선명한 사진을 선택해 주세요."
+                            if (rect0 != null) {
+                                try {
+                                    val t = recognizer.process(InputImage.fromBitmap(rect0, 0)).awaitNullable()?.text.orEmpty()
+                                    if (t.isNotBlank()) {
+                                        val res = withContext(Dispatchers.IO) { onMatchOcrText(t, true) }
+                                        bestResult = pickStrongerMatch(bestResult, res)
+                                    }
+                                } finally {
+                                    if (rect0 !== decoded) rect0.recycle()
+                                }
+                            }
+
+                            if (bestResult.autoMatched == null) {
+                                val rot180 = withContext(Dispatchers.Default) {
+                                    CardFramePreprocessor.rotate180(decoded)
+                                }
+                                try {
+                                    val t180 = recognizer.process(InputImage.fromBitmap(rot180, 0)).awaitNullable()?.text.orEmpty()
+                                    if (t180.isNotBlank()) {
+                                        val res180 = withContext(Dispatchers.IO) { onMatchOcrText(t180, true) }
+                                        bestResult = pickStrongerMatch(bestResult, res180)
+                                    }
+                                    if (bestResult.autoMatched == null) {
+                                        val rect180 = withContext(Dispatchers.Default) {
+                                            CardFramePreprocessor.tryRectifyCard(rot180)
+                                        }
+                                        if (rect180 != null) {
+                                            try {
+                                                val tr180 = recognizer.process(InputImage.fromBitmap(rect180, 0)).awaitNullable()?.text.orEmpty()
+                                                if (tr180.isNotBlank()) {
+                                                    val resR180 = withContext(Dispatchers.IO) { onMatchOcrText(tr180, true) }
+                                                    bestResult = pickStrongerMatch(bestResult, resR180)
+                                                }
+                                            } finally {
+                                                if (rect180 !== rot180) rect180.recycle()
+                                            }
+                                        }
+                                    }
+                                } finally {
+                                    if (rot180 !== decoded) rot180.recycle()
+                                }
+                            }
+                        } finally {
+                            decoded.recycle()
                         }
                     }
                 }
-                .addOnFailureListener {
-                    busyProcessing = false
-                    statusText = "사진 OCR 분석에 실패했습니다."
+
+                busyProcessing = false
+                val direct = bestResult.autoMatched
+                if (direct != null && matchedOnce.compareAndSet(false, true)) {
+                    onCardRecognized(direct)
+                    return@launch
                 }
-        }.onFailure {
-            busyProcessing = false
-            statusText = "사진을 불러오지 못했습니다."
+                if (bestResult.candidates.isNotEmpty()) {
+                    val sharedName = sharedJapaneseNameOrNull(bestResult.candidates)
+                    if (sharedName != null && bestResult.candidates.size > 1 && matchedOnce.compareAndSet(false, true)) {
+                        onSearchQueryRecognized(sharedName)
+                    } else if (matchedOnce.compareAndSet(false, true)) {
+                        onCardRecognized(bestResult.candidates[0].row)
+                    }
+                } else {
+                    statusText = "카드를 인식하지 못했습니다. 일본어 카드명이나 카드번호가 선명한 사진을 선택해 주세요."
+                }
+            } catch (_: Throwable) {
+                busyProcessing = false
+                statusText = "사진 OCR 분석에 실패했습니다."
+            }
         }
     }
 
@@ -295,6 +665,7 @@ fun CardOcrScannerDialog(
                                     val moved = hypot((event.x - downX).toDouble(), (event.y - downY).toDouble())
                                     if (moved <= touchSlop) {
                                         triggerFocusAt(event.x, event.y, showRingInView = true)
+                                        resetRecognitionBuffers()
                                         view.performClick()
                                     }
                                 }
@@ -329,25 +700,51 @@ fun CardOcrScannerDialog(
                                                     imageProxy.close()
                                                     return@setAnalyzer
                                                 }
-                                                val mediaImage = imageProxy.image
-                                                if (mediaImage == null) {
-                                                    imageProxy.close()
+                                                lastAnalyzeTimeMs = now
+                                                val upsideDown = if (opponentModeRef.get()) {
+                                                    true
+                                                } else {
+                                                    autoFlipToggle.getAndSet(!autoFlipToggle.get())
+                                                }
+                                                val sensorRot = imageProxy.imageInfo.rotationDegrees
+                                                val prepared = runCatching {
+                                                    val rawBmp = imageProxy.toBitmap()
+                                                    try {
+                                                        CardFramePreprocessor.prepareCameraFrame(
+                                                            rawSensorBitmap = rawBmp,
+                                                            sensorRotationDegrees = sensorRot,
+                                                            upsideDown = upsideDown,
+                                                        )
+                                                    } finally {
+                                                        rawBmp.recycle()
+                                                    }
+                                                }.getOrNull()
+                                                imageProxy.close()
+                                                if (prepared == null) {
                                                     return@setAnalyzer
                                                 }
-                                                lastAnalyzeTimeMs = now
-                                                val inputImage = InputImage.fromMediaImage(
-                                                    mediaImage,
-                                                    imageProxy.imageInfo.rotationDegrees,
-                                                )
+                                                val inputImage = InputImage.fromBitmap(prepared.bitmap, 0)
                                                 recognizer.process(inputImage)
                                                     .addOnSuccessListener { visionText ->
                                                         val raw = visionText.text.orEmpty()
                                                         if (raw.isNotBlank() && !matchedOnce.get()) {
                                                             scope.launch {
-                                                                val matchResult = withContext(Dispatchers.IO) {
+                                                                val singleResult = withContext(Dispatchers.IO) {
                                                                     onMatchOcrText(raw, false)
                                                                 }
                                                                 if (matchedOnce.get()) return@launch
+
+                                                                var matchResult = singleResult
+                                                                if (matchResult.autoMatched == null) {
+                                                                    val (mergedText, frameCount) = appendAndMergeFrames(raw, upsideDown)
+                                                                    if (frameCount >= 2) {
+                                                                        val mergedResult = withContext(Dispatchers.IO) {
+                                                                            onMatchOcrText(mergedText, false)
+                                                                        }
+                                                                        if (matchedOnce.get()) return@launch
+                                                                        matchResult = pickStrongerMatch(singleResult, mergedResult)
+                                                                    }
+                                                                }
 
                                                                 val auto = matchResult.autoMatched
                                                                 if (auto != null) {
@@ -397,23 +794,34 @@ fun CardOcrScannerDialog(
                                                                         }
                                                                     }
                                                                     val topLabel = top.row.nameKo.ifBlank { top.row.nameJa }
-                                                                    statusText = "인식 중: ${top.row.cardNumber} $topLabel"
+                                                                    val modeTag = if (upsideDown) " [180°]" else if (prepared.rectified) " [보정]" else ""
+                                                                    statusText = "인식 중$modeTag: ${top.row.cardNumber} $topLabel"
                                                                 }
                                                             }
                                                         }
                                                     }
                                                     .addOnCompleteListener {
-                                                        imageProxy.close()
+                                                        prepared.bitmap.recycle()
                                                     }
                                             }
                                         }
                                     cameraProvider.unbindAll()
-                                    boundCamera = cameraProvider.bindToLifecycle(
+                                    val cam = cameraProvider.bindToLifecycle(
                                         lifecycleOwner,
                                         CameraSelector.DEFAULT_BACK_CAMERA,
                                         preview,
                                         analyzer,
                                     )
+                                    boundCamera = cam
+                                    // 슬리브/호일 카드의 조명 반사(과노출)를 줄이기 위해 노출 보정을 한 단계 낮춤
+                                    val expState = cam.cameraInfo.exposureState
+                                    if (expState.isExposureCompensationSupported) {
+                                        val idx = (-1).coerceIn(
+                                            expState.exposureCompensationRange.lower,
+                                            expState.exposureCompensationRange.upper,
+                                        )
+                                        cam.cameraControl.setExposureCompensationIndex(idx)
+                                    }
                                 }.onFailure {
                                     statusText = "카메라를 시작하지 못했습니다. 좌측 '사진 불러오기'를 이용해 주세요."
                                 }
@@ -483,8 +891,48 @@ fun CardOcrScannerDialog(
                         }
                     }
 
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                         if (hasCameraPermission) {
+                            Surface(
+                                onClick = {
+                                    val next = !opponentMode
+                                    opponentMode = next
+                                    opponentModeRef.set(next)
+                                    autoFlipToggle.set(false)
+                                    resetRecognitionBuffers()
+                                    statusText = if (next) {
+                                        "상대 카드(180°) 고정 모드 · 카드를 프레임에 맞춰주세요"
+                                    } else {
+                                        "자동(0°/180°) 모드 · 내 카드와 상대 카드 모두 인식합니다"
+                                    }
+                                },
+                                shape = RoundedCornerShape(20.dp),
+                                color = Color.Black.copy(alpha = 0.56f),
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (opponentMode) Color(0xFF7DD3FC).copy(alpha = 0.85f) else Color.White.copy(alpha = 0.28f),
+                                ),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.SwapVert,
+                                        contentDescription = if (opponentMode) "상대 카드 180도 모드 해제" else "상대 카드 180도 모드 켜기",
+                                        tint = if (opponentMode) Color(0xFF7DD3FC) else Color.White,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Text(
+                                        text = if (opponentMode) "180°" else "자동",
+                                        color = if (opponentMode) Color(0xFF7DD3FC) else Color.White,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                }
+                            }
+
                             IconButton(
                                 onClick = {
                                     val next = !torchEnabled
@@ -549,7 +997,7 @@ fun CardOcrScannerDialog(
                                 ),
                         ) {
                             Text(
-                                text = "일본어 카드명·스킬명·카드번호 자동 인식 (화면 탭 초점)",
+                                text = "가이드 안 카드를 비추세요 · 180° 상대 카드/각도 보정 자동 지원",
                                 color = Color.White.copy(alpha = 0.92f),
                                 style = MaterialTheme.typography.labelSmall,
                                 textAlign = TextAlign.Center,
