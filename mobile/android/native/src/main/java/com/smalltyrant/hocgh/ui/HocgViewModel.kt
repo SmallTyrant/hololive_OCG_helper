@@ -16,7 +16,6 @@ import com.smalltyrant.hocgh.data.CardOcrMatcher
 import com.smalltyrant.hocgh.data.DbRepository
 import com.smalltyrant.hocgh.data.OcrMatchResult
 import com.smalltyrant.hocgh.data.OcrScoredCandidate
-import com.smalltyrant.hocgh.data.OcrZonedText
 import com.smalltyrant.hocgh.data.formatIsoDateOrNull
 import com.smalltyrant.hocgh.data.ImageRepository
 import com.smalltyrant.hocgh.data.ReleaseApkInfo
@@ -141,42 +140,27 @@ class HocgViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     suspend fun matchOcrText(rawText: String, isPhotoPick: Boolean): OcrMatchResult {
-        return matchOcrZoned(OcrZonedText.fromRawText(rawText), isPhotoPick = isPhotoPick)
-    }
-
-    suspend fun matchOcrZoned(zoned: OcrZonedText, isPhotoPick: Boolean): OcrMatchResult {
         return withContext(Dispatchers.IO) {
             if (dbRepository.needsDbUpdate()) {
                 return@withContext OcrMatchResult(autoMatched = null, candidates = emptyList())
             }
             val index = dbRepository.loadOcrIndex()
             if (index != null) {
-                val indexedResult = index.match(zoned = zoned, isPhotoPick = isPhotoPick)
+                val indexedResult = index.match(rawText = rawText, isPhotoPick = isPhotoPick)
                 if (indexedResult.autoMatched != null || indexedResult.candidates.isNotEmpty()) {
                     return@withContext indexedResult
                 }
             }
-            // 폴백 검색도 카드번호는 rawText에서, 이름 검색은 이름 영역에서만 허용
-            val numberOnly = CardOcrMatcher.resolveCard(
-                rawText = zoned.rawText,
-                allowNameFallback = false,
+            val fallback = CardOcrMatcher.resolveCard(
+                rawText = rawText,
+                allowNameFallback = isPhotoPick,
                 exactLookup = { q -> dbRepository.queryExact(q, limit = 10) },
                 suggestLookup = { q -> dbRepository.querySuggest(q, limit = 10) },
             )
-            val fallback = numberOnly ?: if (isPhotoPick && zoned.nameZoneText.isNotBlank()) {
-                CardOcrMatcher.resolveCard(
-                    rawText = zoned.nameZoneText,
-                    allowNameFallback = true,
-                    exactLookup = { q -> dbRepository.queryExact(q, limit = 10) },
-                    suggestLookup = { q -> dbRepository.querySuggest(q, limit = 10) },
-                )
-            } else {
-                null
-            }
             if (fallback != null) {
                 OcrMatchResult(
                     autoMatched = fallback,
-                    candidates = listOf(OcrScoredCandidate(row = fallback, score = 100, isAutoLockable = true)),
+                    candidates = listOf(OcrScoredCandidate(row = fallback, score = 100)),
                 )
             } else {
                 OcrMatchResult(autoMatched = null, candidates = emptyList())

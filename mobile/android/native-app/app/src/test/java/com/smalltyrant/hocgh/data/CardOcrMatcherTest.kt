@@ -198,7 +198,7 @@ class CardOcrMatcherTest {
     }
 
     @Test
-    fun `4-zone separation ignores artwork zone, prevents effect-only auto-lock, and isolates card name to top zone`() {
+    fun `unzoned matching handles top-art event support cards, ignores quoted cross-card refs, and blocks single-effect false jumps`() {
         val index = CardOcrMatcher.buildIndex(
             listOf(
                 OcrCardCatalogRow(
@@ -225,55 +225,31 @@ class CardOcrMatcherTest {
                     cardType = "サポート / アイテム",
                     jaText = "自分のデッキから、Debutホロメン1枚を公開し、ステージに出す。そしてデッキをシャッフルする。",
                 ),
+                OcrCardCatalogRow(
+                    printId = 23L,
+                    cardNumber = "hBP02-084",
+                    nameJa = "みっころね24",
+                    nameKo = "밋코로네24",
+                    cardType = "サポート / イベント",
+                    jaText = "自分のデッキを2枚引く。その後、サイコロを1回振り、出た目が奇数の時、さらに1枚引く。LIMITED：ターンに1枚しか使えない。",
+                ),
             ),
         )
 
-        // 1) 이미지 영역(y: 0.25~0.45)에만 카드명이 찍혀도 완전히 무시되어 오인식되지 않음
-        val artworkOnly = CardOcrMatcher.partitionObservations(
-            listOf(
-                OcrObservedLine("ふつうのパソコン", minY = 0.28, maxY = 0.36),
-                OcrObservedLine("儒烏風亭らでん", minY = 0.36, maxY = 0.42),
-            ),
-            isRectified = true,
-        )
-        val artworkRes = index.match(artworkOnly, isPhotoPick = false)
-        assertNull(artworkRes.autoMatched)
-        assertTrue(artworkRes.candidates.isEmpty())
+        // 1) 상단 일러스트·중단 타이틀 구조의 이벤트/서포트 카드도 영역 제한 없이 즉시 확정
+        val eventCard = index.match("みっころね24\n自分のデッキを2枚引く。LIMITED：ターンに1枚しか使えない。", isPhotoPick = false)
+        assertEquals("hBP02-084", eventCard.autoMatched?.cardNumber)
 
-        // 2) 효과 본문 영역에 다른 카드명(〈儒烏風亭らでん〉)이 나와도 상단 이름 영역의 星街すいせい가 정확히 매칭됨
-        val crossName = CardOcrMatcher.partitionObservations(
-            listOf(
-                OcrObservedLine("Debut 星街すいせい HP 100", minY = 0.04, maxY = 0.12),
-                OcrObservedLine("彗星のごとく 30", minY = 0.56, maxY = 0.62),
-                OcrObservedLine("自分の推しホロメンが〈儒烏風亭らでん〉なら、デッキを1枚引く。", minY = 0.65, maxY = 0.78),
-            ),
-            isRectified = true,
+        // 2) 효과 본문 내 〈타 카드명〉 언급 및 '自分の推しホロメン' 문구가 있어도 본래 카드(星街すいせい)로 정확히 확정
+        val crossRef = index.match(
+            "Debut 星街すいせい HP 100\n彗星のごとく 30\n自分の推しホロメンが〈儒烏風亭らでん〉なら、デッキを1枚引く。",
+            isPhotoPick = false,
         )
-        val crossRes = index.match(crossName, isPhotoPick = false)
-        assertEquals("hBP01-076", crossRes.autoMatched?.cardNumber)
+        assertEquals("hBP01-076", crossRef.autoMatched?.cardNumber)
 
-        // 3) 효과 본문 텍스트만 단독 일치(이름·스킬명 미일치) 시 절대 자동 확정되지 않음
-        val effectOnly = CardOcrMatcher.partitionObservations(
-            listOf(
-                OcrObservedLine("自分のデッキから、Debutホロメン1枚を公開し、ステージに出す。", minY = 0.60, maxY = 0.76),
-            ),
-            isRectified = true,
-        )
-        val effectOnlyRes = index.match(effectOnly, isPhotoPick = false)
-        assertNull(effectOnlyRes.autoMatched)
-        assertTrue(effectOnlyRes.candidates.all { !it.isAutoLockable })
-
-        // 4) 이름 영역 + 스킬 이름 영역 일치 + 이미지 영역 노이즈 -> 정확히 라덴 hBP04-020 확정
-        val fullRaden = CardOcrMatcher.partitionObservations(
-            listOf(
-                OcrObservedLine("Debut 儒烏風亭らでん HP 110", minY = 0.05, maxY = 0.13),
-                OcrObservedLine("ふつうのパソコン", minY = 0.30, maxY = 0.40),
-                OcrObservedLine("儒烏風亭一門は前座見習い！ 20", minY = 0.58, maxY = 0.66),
-                OcrObservedLine("#DEV_IS #ReGLOSS #お酒", minY = 0.90, maxY = 0.96),
-            ),
-            isRectified = true,
-        )
-        val radenRes = index.match(fullRaden, isPhotoPick = false)
-        assertEquals("hBP04-020", radenRes.autoMatched?.cardNumber)
+        // 3) 이름·스킬명 없이 단일 효과 문장 1개만 잡힌 경우 멋대로 자동 확정되지 않음
+        val singleClauseOnly = index.match("自分のデッキから、Debutホロメン1枚を公開し", isPhotoPick = false)
+        assertNull(singleClauseOnly.autoMatched)
+        assertTrue(singleClauseOnly.candidates.all { !it.isAutoLockable })
     }
 }
