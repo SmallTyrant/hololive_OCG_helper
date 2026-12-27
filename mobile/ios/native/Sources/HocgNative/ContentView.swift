@@ -1540,8 +1540,8 @@ struct ContentView: View {
     }
 
     private func pickCard(_ printId: Int64) {
-        searchDropdownOpen = false
         dismissKeyboard()
+        searchDropdownOpen = false
         recordRecentCard(printId: printId)
         viewModel.onSelectPrint(printId)
     }
@@ -1579,12 +1579,21 @@ struct ContentView: View {
                         text: Binding(
                             get: { viewModel.state.searchQuery },
                             set: { next in
+                                let currentNormalized = viewModel.state.searchQuery.precomposedStringWithCanonicalMapping
+                                let nextNormalized = next.precomposedStringWithCanonicalMapping
+                                guard currentNormalized != nextNormalized else { return }
+                                let prevTrimmed = currentNormalized.trimmingCharacters(in: .whitespacesAndNewlines)
+                                let nextTrimmed = nextNormalized.trimmingCharacters(in: .whitespacesAndNewlines)
                                 viewModel.onSearchQueryChanged(next)
-                                searchDropdownOpen = !next.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                if prevTrimmed != nextTrimmed || nextTrimmed.isEmpty {
+                                    searchDropdownOpen = !nextTrimmed.isEmpty
+                                }
                             }
                         )
                     )
                     .textFieldStyle(.plain)
+                    .autocorrectionDisabled(true)
+                    .textInputAutocapitalization(.never)
                     .disabled(viewModel.state.updateRunning)
 
                     if !viewModel.state.searchQuery.isEmpty {
@@ -1863,32 +1872,37 @@ struct ContentView: View {
                                     return row.nameJa.isEmpty ? (row.nameKo.isEmpty ? "(이름 없음)" : DatabaseRepository.cleanDisplayName(row.nameKo)) : row.nameJa
                                 }
                             }()
-                            HStack(spacing: 0) {
-                                Rectangle()
-                                    .fill(isSelected ? AndroidPalette.primary : Color.clear)
-                                    .frame(width: 3)
-                                    .clipShape(UnevenRoundedRectangle(topLeadingRadius: 8, bottomLeadingRadius: 8))
-                                HStack(spacing: 6) {
-                                    if !row.cardNumber.isEmpty {
-                                        Text(row.cardNumber)
-                                            .font(.caption2)
-                                            .foregroundColor(AndroidPalette.onSecondaryContainer)
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 2)
-                                            .background(AndroidPalette.secondaryContainer, in: RoundedRectangle(cornerRadius: 8))
+                            Button {
+                                pickCard(row.printId)
+                            } label: {
+                                HStack(spacing: 0) {
+                                    Rectangle()
+                                        .fill(isSelected ? AndroidPalette.primary : Color.clear)
+                                        .frame(width: 3)
+                                        .clipShape(UnevenRoundedRectangle(topLeadingRadius: 8, bottomLeadingRadius: 8))
+                                    HStack(spacing: 6) {
+                                        if !row.cardNumber.isEmpty {
+                                            Text(row.cardNumber)
+                                                .font(.caption2)
+                                                .foregroundColor(AndroidPalette.onSecondaryContainer)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 2)
+                                                .background(AndroidPalette.secondaryContainer, in: RoundedRectangle(cornerRadius: 8))
+                                        }
+                                        Text(displayName)
+                                            .font(.body)
+                                            .fontWeight(isSelected ? .semibold : .regular)
+                                            .foregroundColor(.primary)
+                                            .lineLimit(1)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
                                     }
-                                    Text(displayName)
-                                        .font(.body)
-                                        .fontWeight(isSelected ? .semibold : .regular)
-                                        .lineLimit(1)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 9)
                                 }
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 9)
+                                .background(isSelected ? AndroidPalette.secondaryContainer : Color.clear, in: RoundedRectangle(cornerRadius: 8))
+                                .contentShape(Rectangle())
                             }
-                            .background(isSelected ? AndroidPalette.secondaryContainer : Color.clear, in: RoundedRectangle(cornerRadius: 8))
-                            .contentShape(Rectangle())
-                            .onTapGesture { pickCard(row.printId) }
+                            .buttonStyle(.plain)
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)

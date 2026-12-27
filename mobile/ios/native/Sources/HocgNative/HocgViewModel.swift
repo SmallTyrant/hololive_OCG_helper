@@ -50,7 +50,15 @@ final class HocgViewModel: ObservableObject {
     }
 
     func onSearchQueryChanged(_ query: String) {
+        let currentNormalized = state.searchQuery.precomposedStringWithCanonicalMapping
+        let nextNormalized = query.precomposedStringWithCanonicalMapping
+        guard currentNormalized != nextNormalized else { return }
+        let prevTrimmed = currentNormalized.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nextTrimmed = nextNormalized.trimmingCharacters(in: .whitespacesAndNewlines)
         state.searchQuery = query
+        if prevTrimmed == nextTrimmed && !nextTrimmed.isEmpty {
+            return
+        }
         refreshList()
     }
 
@@ -61,6 +69,7 @@ final class HocgViewModel: ObservableObject {
     }
 
     func onSelectPrint(_ printId: Int64) {
+        searchTask?.cancel()
         if state.selectedPrintId == printId, state.detailLoading {
             return
         }
@@ -467,17 +476,18 @@ final class HocgViewModel: ObservableObject {
     }
 
     private func showDetail(_ printId: Int64) {
+        searchTask?.cancel()
         detailTask?.cancel()
+        state.selectedPrintId = printId
+        state.selectedCardNumber = ""
+        state.selectedImageUrl = ""
+        state.selectedFallbackImageUrl = ""
+        state.selectedRarity = ""
+        state.selectedIllustrations = []
+        state.detailKoText = ""
+        state.detailJaText = ""
+        state.detailLoading = true
         detailTask = Task {
-            state.selectedPrintId = printId
-            state.selectedCardNumber = ""
-            state.selectedImageUrl = ""
-            state.selectedFallbackImageUrl = ""
-            state.selectedRarity = ""
-            state.selectedIllustrations = []
-            state.detailKoText = ""
-            state.detailJaText = ""
-            state.detailLoading = true
             let snapshot = await runIO {
                 self.dbRepository.loadCardSnapshot(printId: printId)
             }
