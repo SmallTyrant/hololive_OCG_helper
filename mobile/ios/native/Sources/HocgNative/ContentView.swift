@@ -271,14 +271,15 @@ struct ContentView: View {
     @State private var deckSearchTask: Task<Void, Never>?
     @State private var showingDeckImportSheet = false
     @State private var deckImportText = ""
-    @State private var deckImportMode: DeckImportMode = .holoDuel
-    @State private var selectedBushiServer: DeckCodeConverter.BushiServer = .japan
-    @State private var bushiExportTargetDeck: SavedDeckState?
-    @State private var exportFileItem: ExportFileItem?
+    @State private var deckImportMode: DeckImportMode = .bushiroadGl
+    @State private var selectedBushiServer: DeckCodeConverter.BushiServer = .globalJp
+    @State private var actionTargetDeck: SavedDeckState?
 
-    private enum DeckImportMode: String, CaseIterable {
-        case holoDuel = "홀로듀얼"
-        case bushiroad = "부시나비"
+    private enum DeckImportMode: String, CaseIterable, Identifiable {
+        case bushiroadGl = "부시나비GL"
+        case bushiroadJp = "부시나비JP"
+
+        var id: String { rawValue }
     }
 
     private enum DeckCardFilter: String, CaseIterable, Identifiable {
@@ -355,11 +356,6 @@ struct ContentView: View {
         var id: UUID
         var title: String
         var entries: [DeckEntryState]
-    }
-
-    private struct ExportFileItem: Identifiable {
-        let id = UUID()
-        let url: URL
     }
 
     private func isYellCardNumber(_ cardNumber: String) -> Bool {
@@ -721,20 +717,13 @@ struct ContentView: View {
         savedDecks = resolved
     }
 
-    private func mergeImportedDecks(_ records: [SavedDeckRecord]) async -> Int {
-        guard !records.isEmpty else { return 0 }
-        let cards = await viewModel.searchDeckCards("", limit: 5000)
-        let importedStates = resolveDeckStates(from: records, cards: cards)
-        guard !importedStates.isEmpty else { return 0 }
-        let previous = savedDecks
-        for deck in importedStates {
-            if let idx = savedDecks.firstIndex(where: { $0.id == deck.id }) {
-                savedDecks[idx] = deck
-            } else {
-                savedDecks.append(deck)
-            }
+    private var effectiveImportBushiServer: DeckCodeConverter.BushiServer {
+        switch deckImportMode {
+        case .bushiroadJp:
+            return .japan
+        case .bushiroadGl:
+            return selectedBushiServer == .globalEn ? .globalEn : .globalJp
         }
-        return persistSavedDecks(revertingTo: previous) ? importedStates.count : 0
     }
 
     private func importDeckLibraryFromText() {
@@ -744,57 +733,19 @@ struct ContentView: View {
             return
         }
 
-        switch deckImportMode {
-        case .holoDuel:
-            importHoloDuelCode(raw)
-        case .bushiroad:
-            importBushiroadCode(raw)
-        }
+        importBushiroadCode(raw, server: effectiveImportBushiServer)
     }
 
-    private func importHoloDuelCode(_ raw: String) {
-        // 1) HoloDuel Base64 시도
-        if let holoDuelDeck = DeckCodeConverter.importHoloDuel(raw) {
-            showingDeckImportSheet = false
-            deckImportText = ""
-            Task {
-                let merged = await mergeHoloDuelDeck(holoDuelDeck)
-                if merged {
-                    showDeckToast("홀로듀얼 덱 가져오기가 완료되었습니다.")
-                } else {
-                    showDeckToast("카드 정보를 찾을 수 없습니다.")
-                }
-            }
-            return
-        }
-        // 2) 폴백: 기존 앱 JSON 형식
-        guard let data = raw.data(using: .utf8) else {
-            showDeckToast("코드 형식이 올바르지 않습니다.")
-            return
-        }
-        let imported = deckStorage.importData(data)
-        guard !imported.isEmpty else {
-            showDeckToast("가져올 수 있는 덱이 없습니다.")
-            return
-        }
-        showingDeckImportSheet = false
-        deckImportText = ""
-        Task {
-            let merged = await mergeImportedDecks(imported)
-            showDeckToast(merged > 0 ? "덱 가져오기가 완료되었습니다." : "가져온 코드에서 유효한 덱을 찾지 못했습니다.")
-        }
-    }
-
-    private func importBushiroadCode(_ raw: String) {
+    private func importBushiroadCode(_ raw: String, server: DeckCodeConverter.BushiServer) {
         showingDeckImportSheet = false
         deckImportText = ""
         Task {
             await MainActor.run { showDeckToast("부시나비에서 덱 정보를 불러오는 중...") }
             do {
-                let bushiDeck = try await DeckCodeConverter.fetchBushiDeck(codeOrURL: raw, server: selectedBushiServer)
+                let bushiDeck = try await DeckCodeConverter.fetchBushiDeck(codeOrURL: raw, server: server)
                 let merged = await mergeBushiDeck(bushiDeck)
                 await MainActor.run {
-                    showDeckToast(merged ? "부시나비 덱 가져오기가 완료되었습니다." : "카드 정보를 찾을 수 없습니다.")
+                    showDeckToast(merged ? "덱 불러오기 성공" : "카드 정보를 찾을 수 없습니다.")
                 }
             } catch {
                 await MainActor.run {
@@ -802,142 +753,6 @@ struct ContentView: View {
                 }
             }
         }
-    }
-
-    private func convertDeckCodeFromText() {
-        let raw = deckImportText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !raw.isEmpty else {
-            showDeckToast("변환할 코드가 비어 있습니다.")
-            return
-        }
-
-        Task {
-            switch deckImportMode {
-            case .holoDuel:
-                await convertHoloDuelToBushiroad(raw)
-            case .bushiroad:
-                await convertBushiroadToHoloDuel(raw)
-            }
-        }
-    }
-
-    private func convertHoloDuelToBushiroad(_ raw: String) async {
-        guard let holoDuelDeck = DeckCodeConverter.importHoloDuel(raw) else {
-            await MainActor.run {
-                showDeckToast("홀로듀얼 코드 형식이 올바르지 않습니다.")
-            }
-            return
-        }
-
-        let allCards = await viewModel.searchDeckCards("", limit: 5000)
-        let byCardNumber = Dictionary(allCards.map { ($0.cardNumber.uppercased(), $0) }, uniquingKeysWith: { first, _ in first })
-
-        var entries: [(cardNumber: String, qty: Int, card: DeckCardCandidate)] = []
-        if let card = byCardNumber[holoDuelDeck.oshiCardNumber.uppercased()] {
-            entries.append((card.cardNumber, 1, card))
-        }
-        for (cn, qty) in holoDuelDeck.deckEntries {
-            if let card = byCardNumber[cn.uppercased()] {
-                entries.append((card.cardNumber, qty, card))
-            }
-        }
-        for (cn, qty) in holoDuelDeck.cheerEntries {
-            if let card = byCardNumber[cn.uppercased()] {
-                entries.append((card.cardNumber, qty, card))
-            }
-        }
-
-        guard !entries.isEmpty else {
-            await MainActor.run {
-                showDeckToast("카드 정보를 찾을 수 없습니다.")
-            }
-            return
-        }
-
-        let targetServer = selectedBushiServer
-        await MainActor.run { showDeckToast("부시나비(\(targetServer.label)) 코드로 변환 중...") }
-        do {
-            let url = try await DeckCodeConverter.publishBushiDeck(
-                entries: entries,
-                title: "변환 덱",
-                server: targetServer,
-                manageIdLookup: { printId in viewModel.getManageIdJp(printId: printId) },
-                manageIdEnLookup: { cn, rarity in viewModel.getManageIdEn(cardNumber: cn, rarity: rarity) }
-            )
-            await MainActor.run {
-                UIPasteboard.general.string = url
-                showDeckToast("부시나비(\(targetServer.label)) URL이 클립보드에 복사되었습니다.")
-                showingDeckImportSheet = false
-                deckImportText = ""
-            }
-        } catch {
-            await MainActor.run {
-                showDeckToast("변환 실패: \(error.localizedDescription)")
-            }
-        }
-    }
-
-    private func convertBushiroadToHoloDuel(_ raw: String) async {
-        await MainActor.run { showDeckToast("홀로듀얼 코드로 변환 중...") }
-        do {
-            let bushiDeck = try await DeckCodeConverter.fetchBushiDeck(codeOrURL: raw, server: selectedBushiServer)
-            let allCards = await viewModel.searchDeckCards("", limit: 5000)
-            let byCardNumber = Dictionary(allCards.map { ($0.cardNumber.uppercased(), $0) }, uniquingKeysWith: { first, _ in first })
-            let entries: [(cardNumber: String, qty: Int, card: DeckCardCandidate)] =
-                (bushiDeck.pList + bushiDeck.list + bushiDeck.subList).compactMap { bc in
-                    guard let card = byCardNumber[bc.cardNumber.uppercased()] else { return nil }
-                    return (card.cardNumber, bc.num, card)
-                }
-
-            guard let code = DeckCodeConverter.exportHoloDuel(entries: entries) else {
-                await MainActor.run {
-                    showDeckToast("변환 실패: 오시 카드가 없습니다.")
-                }
-                return
-            }
-
-            await MainActor.run {
-                UIPasteboard.general.string = code
-                showDeckToast("홀로듀얼 코드가 클립보드에 복사되었습니다.")
-                showingDeckImportSheet = false
-                deckImportText = ""
-            }
-        } catch {
-            await MainActor.run {
-                showDeckToast("변환 실패: \(error.localizedDescription)")
-            }
-        }
-    }
-
-    private func mergeHoloDuelDeck(_ holoDuelDeck: DeckCodeConverter.HoloDuelDeck) async -> Bool {
-        let allCards = await viewModel.searchDeckCards("", limit: 5000)
-        let byCardNumber = Dictionary(allCards.map { ($0.cardNumber.uppercased(), $0) }, uniquingKeysWith: { first, _ in first })
-
-        var entries: [DeckEntryState] = []
-
-        // 오시
-        if let card = byCardNumber[holoDuelDeck.oshiCardNumber.uppercased()] {
-            entries.append(DeckEntryState(id: card.printId, card: card, qty: 1, maxPerCard: maxPerCard(card)))
-        }
-        // 메인덱
-        for (cn, qty) in holoDuelDeck.deckEntries {
-            if let card = byCardNumber[cn.uppercased()] {
-                entries.append(DeckEntryState(id: card.printId, card: card, qty: qty, maxPerCard: maxPerCard(card)))
-            }
-        }
-        // 치어덱
-        for (cn, qty) in holoDuelDeck.cheerEntries {
-            if let card = byCardNumber[cn.uppercased()] {
-                entries.append(DeckEntryState(id: card.printId, card: card, qty: qty, maxPerCard: maxPerCard(card)))
-            }
-        }
-
-        guard !entries.isEmpty else { return false }
-
-        let previous = savedDecks
-        let newDeck = SavedDeckState(id: UUID(), title: "가져온 덱", entries: entries)
-        savedDecks.append(newDeck)
-        return persistSavedDecks(revertingTo: previous)
     }
 
     private func mergeBushiDeck(_ bushiDeck: DeckCodeConverter.BushiDeck) async -> Bool {
@@ -958,45 +773,6 @@ struct ContentView: View {
         let newDeck = SavedDeckState(id: UUID(), title: title, entries: entries)
         savedDecks.append(newDeck)
         return persistSavedDecks(revertingTo: previous)
-    }
-
-    // MARK: - 홀로듀얼 코드 내보내기
-    private func exportHoloDuelCodeToClipboard(_ deck: SavedDeckState) {
-        let entries = deck.entries.map { (cardNumber: $0.card.cardNumber, qty: $0.qty, card: $0.card) }
-        guard let code = DeckCodeConverter.exportHoloDuel(entries: entries) else {
-            showDeckToast("오시 카드가 없습니다. 덱을 확인해 주세요.")
-            return
-        }
-        UIPasteboard.general.string = code
-        showDeckToast("홀로듀얼 코드가 클립보드에 복사되었습니다.")
-    }
-
-    private func exportHoloDeltaCodeToClipboard(_ deck: SavedDeckState) {
-        let entries = deck.entries.map { (cardNumber: $0.card.cardNumber, qty: $0.qty, card: $0.card.withRarity($0.selectedRarity)) }
-        guard let code = DeckCodeConverter.exportHoloDelta(entries: entries, title: deck.title) else {
-            showDeckToast("오시 카드가 없습니다. 덱을 확인해 주세요.")
-            return
-        }
-        let safeName = sanitizeDeckFilename(deck.title)
-        let fileURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("deck_\(safeName)_\(Int(Date().timeIntervalSince1970)).json")
-
-        do {
-            try code.write(to: fileURL, atomically: true, encoding: .utf8)
-            exportFileItem = ExportFileItem(url: fileURL)
-            showDeckToast("홀로델타 .json 파일 저장 위치를 선택해 주세요.")
-        } catch {
-            showDeckToast("홀로델타 .json 파일 생성에 실패했습니다.")
-        }
-    }
-
-    private func sanitizeDeckFilename(_ raw: String) -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return "deck" }
-        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "._-가-힣"))
-        let mapped = trimmed.unicodeScalars.map { allowed.contains($0) ? Character($0) : "_" }
-        let value = String(mapped)
-        return value.isEmpty ? "deck" : value
     }
 
     // MARK: - 부시나비 코드 내보내기 (비동기, DeckLog 업로드 — 일본/글로벌 서버 선택 지원)
@@ -1046,7 +822,7 @@ struct ContentView: View {
             }
             let saved = await saveDeckImageToGallery(image)
             await MainActor.run {
-                showDeckToast(saved ? "덱 이미지가 갤러리에 저장되었습니다." : "갤러리 저장 권한이 없거나 저장에 실패했습니다.")
+                showDeckToast(saved ? "덱 이미지(JPG)가 갤러리에 저장되었습니다." : "갤러리 저장 권한이 없거나 저장에 실패했습니다.")
             }
         }
     }
@@ -1068,9 +844,15 @@ struct ContentView: View {
         guard status == .authorized || status == .limited else {
             return false
         }
+        guard let jpegData = image.jpegData(compressionQuality: 0.92) else {
+            return false
+        }
         return await withCheckedContinuation { continuation in
             PHPhotoLibrary.shared().performChanges({
-                PHAssetChangeRequest.creationRequestForAsset(from: image)
+                let request = PHAssetCreationRequest.forAsset()
+                let options = PHAssetResourceCreationOptions()
+                options.uniformTypeIdentifier = UTType.jpeg.identifier
+                request.addResource(with: .photo, data: jpegData, options: options)
             }) { success, _ in
                 continuation.resume(returning: success)
             }
@@ -1119,65 +901,56 @@ struct ContentView: View {
         let entries = deck.entries
         guard !entries.isEmpty, entries.count <= AppConfig.DeckRules.maxSavedDeckEntries else { return nil }
 
+        // 맨 위: 오시 카드 → 그 아래: 일반 덱 카드 → 스킬(서포트) 카드 → 옐 카드 순
         let oshiEntries = entries.filter { isOshi($0.card) }
+        let normalEntries = entries.filter { !isOshi($0.card) && !isYell($0.card) && !isSupportCard($0.card) }
+        let skillEntries = entries.filter { !isOshi($0.card) && !isYell($0.card) && isSupportCard($0.card) }
         let yellEntries = entries.filter { !isOshi($0.card) && isYell($0.card) }
-        // 오시 홀로멤 → 옐 → 홀로멤 → 서포트 순 정렬
-        func mainSortOrder(_ card: DeckCardCandidate) -> Int {
-            let ct = card.cardType.lowercased()
-            if ct.contains("홀로멤") || ct.contains("holomem") || ct.contains("ホロメン") { return 0 }
-            return 1 // 서포트
+
+        struct ExportSection {
+            let title: String
+            let accentColor: UIColor
+            let items: [DeckEntryState]
         }
-        let mainEntries = entries
-            .filter { !isOshi($0.card) && !isYell($0.card) }
-            .sorted { mainSortOrder($0.card) < mainSortOrder($1.card) }
 
-        let mainColumns = 5
-        let sideColumns = 2
-        let cardWidth: CGFloat = 140
-        let cardHeight: CGFloat = 196
-        let gridSpacing: CGFloat = 12
-        let padding: CGFloat = 18
-        let sideGap: CGFloat = 16
-        let titleHeight: CGFloat = 44
-        let sectionLabelHeight: CGFloat = 24
-        let sectionSubLabelHeight: CGFloat = 24
-        let sectionSpacing: CGFloat = 16
-        let separatorHeight: CGFloat = 1
-        let minEmptySectionHeight: CGFloat = 36
+        let sections: [ExportSection] = [
+            ExportSection(title: "오시 카드", accentColor: UIColor(red: 124/255, green: 58/255, blue: 237/255, alpha: 1), items: oshiEntries),
+            ExportSection(title: "일반 덱 카드", accentColor: UIColor(red: 37/255, green: 99/255, blue: 235/255, alpha: 1), items: normalEntries),
+            ExportSection(title: "스킬 카드", accentColor: UIColor(red: 13/255, green: 148/255, blue: 136/255, alpha: 1), items: skillEntries),
+            ExportSection(title: "옐 카드", accentColor: UIColor(red: 217/255, green: 119/255, blue: 6/255, alpha: 1), items: yellEntries),
+        ]
 
-        let canvasWidth = padding * 2 + CGFloat(mainColumns) * cardWidth + CGFloat(mainColumns - 1) * gridSpacing
-        let contentWidth = canvasWidth - padding * 2
-        let sideWidth = (contentWidth - sideGap) / 2
-        let sideGridWidth = CGFloat(sideColumns) * cardWidth + CGFloat(sideColumns - 1) * gridSpacing
-        let sideGridOffset = max(0, (sideWidth - sideGridWidth) / 2)
+        let columns = 5
+        let cardWidth: CGFloat = 150
+        let cardHeight: CGFloat = 210
+        let cardGap: CGFloat = 12
+        let outerPadding: CGFloat = 22
+        let panelPadding: CGFloat = 16
+        let headerHeight: CGFloat = 64
+        let sectionHeaderHeight: CGFloat = 34
+        let sectionHeaderGap: CGFloat = 12
+        let sectionGap: CGFloat = 16
+        let emptySectionHeight: CGFloat = 44
 
-        let oshiRows = Int(ceil(Double(oshiEntries.count) / Double(sideColumns)))
-        let yellRows = Int(ceil(Double(yellEntries.count) / Double(sideColumns)))
-        let sideRows = max(oshiRows, yellRows)
-        let sideGridHeight = sideRows > 0
-            ? CGFloat(sideRows) * cardHeight + CGFloat(max(0, sideRows - 1)) * gridSpacing
-            : minEmptySectionHeight
+        let gridWidth = CGFloat(columns) * cardWidth + CGFloat(columns - 1) * cardGap
+        let panelWidth = gridWidth + panelPadding * 2
+        let canvasWidth = panelWidth + outerPadding * 2
 
-        let mainRows = Int(ceil(Double(mainEntries.count) / Double(mainColumns)))
-        let mainGridHeight = mainRows > 0
-            ? CGFloat(mainRows) * cardHeight + CGFloat(max(0, mainRows - 1)) * gridSpacing
-            : minEmptySectionHeight
+        func sectionBodyHeight(_ items: [DeckEntryState]) -> CGFloat {
+            guard !items.isEmpty else { return emptySectionHeight }
+            let rows = Int(ceil(Double(items.count) / Double(columns)))
+            return CGFloat(rows) * cardHeight + CGFloat(max(0, rows - 1)) * cardGap
+        }
 
-        let canvasHeight = padding +
-            titleHeight +
-            sectionSpacing +
-            sectionLabelHeight +
-            sectionSubLabelHeight +
-            sectionSpacing +
-            sideGridHeight +
-            sectionSpacing +
-            separatorHeight +
-            sectionSpacing +
-            sectionLabelHeight +
-            sectionSpacing +
-            mainGridHeight +
-            padding
-        guard canvasWidth * canvasHeight * 4 <= 32 * 1024 * 1024 else { return nil }
+        func sectionPanelHeight(_ items: [DeckEntryState]) -> CGFloat {
+            panelPadding + sectionHeaderHeight + sectionHeaderGap + sectionBodyHeight(items) + panelPadding
+        }
+
+        let totalSectionsHeight = sections.reduce(CGFloat(0)) { $0 + sectionPanelHeight($1.items) }
+            + CGFloat(max(0, sections.count - 1)) * sectionGap
+        let canvasHeight = outerPadding + headerHeight + sectionGap + totalSectionsHeight + outerPadding
+        guard canvasWidth * canvasHeight * 4 <= 48 * 1024 * 1024 else { return nil }
+
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         format.opaque = true
@@ -1185,32 +958,36 @@ struct ContentView: View {
 
         return renderer.image { context in
             let cg = context.cgContext
-            UIColor.white.setFill()
+            UIColor(red: 244/255, green: 246/255, blue: 250/255, alpha: 1).setFill()
             context.fill(CGRect(x: 0, y: 0, width: canvasWidth, height: canvasHeight))
 
             let title = deck.title.isEmpty ? "덱" : deck.title
             let titleAttrs: [NSAttributedString.Key: Any] = [
-                .font: UIFont.boldSystemFont(ofSize: 28),
-                .foregroundColor: UIColor.black,
+                .font: UIFont.systemFont(ofSize: 28, weight: .bold),
+                .foregroundColor: UIColor.white,
+            ]
+            let summaryAttrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 17, weight: .bold),
+                .foregroundColor: UIColor(red: 203/255, green: 213/255, blue: 225/255, alpha: 1),
             ]
             let sectionAttrs: [NSAttributedString.Key: Any] = [
-                .font: UIFont.systemFont(ofSize: 20, weight: .bold),
-                .foregroundColor: UIColor.black,
+                .font: UIFont.systemFont(ofSize: 21, weight: .bold),
+                .foregroundColor: UIColor(red: 15/255, green: 23/255, blue: 42/255, alpha: 1),
             ]
-            let subSectionAttrs: [NSAttributedString.Key: Any] = [
-                .font: UIFont.systemFont(ofSize: 16, weight: .semibold),
-                .foregroundColor: UIColor.darkGray,
+            let countAttrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 16, weight: .bold),
+                .foregroundColor: UIColor.white,
             ]
             let emptyAttrs: [NSAttributedString.Key: Any] = [
                 .font: UIFont.systemFont(ofSize: 16, weight: .medium),
-                .foregroundColor: UIColor.gray,
+                .foregroundColor: UIColor(red: 148/255, green: 163/255, blue: 184/255, alpha: 1),
             ]
             let fallbackAttrs: [NSAttributedString.Key: Any] = [
-                .font: UIFont.systemFont(ofSize: 12, weight: .medium),
-                .foregroundColor: UIColor.secondaryLabel,
+                .font: UIFont.systemFont(ofSize: 14, weight: .medium),
+                .foregroundColor: UIColor(red: 71/255, green: 85/255, blue: 105/255, alpha: 1),
             ]
             let qtyAttrs: [NSAttributedString.Key: Any] = [
-                .font: UIFont.boldSystemFont(ofSize: 16),
+                .font: UIFont.systemFont(ofSize: 17, weight: .bold),
                 .foregroundColor: UIColor.white,
             ]
 
@@ -1226,142 +1003,135 @@ struct ContentView: View {
             }
 
             func drawCard(_ entry: DeckEntryState, in frame: CGRect) {
+                let clipPath = UIBezierPath(roundedRect: frame, cornerRadius: 10)
+                cg.saveGState()
+                clipPath.addClip()
                 if let image = images[entry.card.printId] {
                     image.draw(in: frame)
                 } else {
-                    UIColor.secondarySystemFill.setFill()
-                    UIBezierPath(roundedRect: frame, cornerRadius: 10).fill()
+                    UIColor(red: 226/255, green: 232/255, blue: 240/255, alpha: 1).setFill()
+                    UIBezierPath(rect: frame).fill()
                     (entry.card.cardNumber as NSString).draw(
-                        in: frame.insetBy(dx: 6, dy: 6),
+                        in: frame.insetBy(dx: 8, dy: 8),
                         withAttributes: fallbackAttrs
                     )
                 }
+                cg.restoreGState()
 
-                let qtyText = "\(entry.qty)"
+                UIColor(red: 226/255, green: 232/255, blue: 240/255, alpha: 1).setStroke()
+                clipPath.lineWidth = 1.5
+                clipPath.stroke()
+
+                let qtyText = "×\(entry.qty)"
                 let qtySize = (qtyText as NSString).size(withAttributes: qtyAttrs)
-                let badgeW = max(28, qtySize.width + 14)
-                let badgeH: CGFloat = 24
+                let badgeW = max(38, qtySize.width + 16)
+                let badgeH: CGFloat = 26
                 let badgeRect = CGRect(
                     x: frame.maxX - badgeW - 6,
                     y: frame.minY + 6,
                     width: badgeW,
                     height: badgeH
                 )
-                UIColor.black.withAlphaComponent(0.8).setFill()
-                UIBezierPath(roundedRect: badgeRect, cornerRadius: badgeH / 2).fill()
-                let textRect = CGRect(
-                    x: badgeRect.midX - qtySize.width / 2,
-                    y: badgeRect.midY - qtySize.height / 2,
-                    width: qtySize.width,
-                    height: qtySize.height
-                )
-                (qtyText as NSString).draw(in: textRect, withAttributes: qtyAttrs)
+                let badgePath = UIBezierPath(roundedRect: badgeRect, cornerRadius: badgeH / 2)
+                UIColor(red: 15/255, green: 23/255, blue: 42/255, alpha: 0.88).setFill()
+                badgePath.fill()
+                UIColor.white.withAlphaComponent(0.45).setStroke()
+                badgePath.lineWidth = 1.5
+                badgePath.stroke()
+                drawCenteredText(qtyText, in: badgeRect, attrs: qtyAttrs)
             }
 
-            (title as NSString).draw(
-                in: CGRect(x: padding, y: padding, width: canvasWidth - padding * 2, height: titleHeight),
-                withAttributes: titleAttrs
-            )
+            // 상단 다크 헤더
+            let headerRect = CGRect(x: outerPadding, y: outerPadding, width: panelWidth, height: headerHeight)
+            UIColor(red: 20/255, green: 23/255, blue: 31/255, alpha: 1).setFill()
+            UIBezierPath(roundedRect: headerRect, cornerRadius: 14).fill()
 
-            let leftSectionX = padding
-            let rightSectionX = padding + sideWidth + sideGap
-            let splitX = padding + sideWidth + sideGap / 2
-
-            var currentY = padding + titleHeight + sectionSpacing
-            let sideLabelTop = currentY
-
-            drawCenteredText(
-                "오시",
-                in: CGRect(x: leftSectionX, y: currentY, width: sideWidth, height: sectionLabelHeight),
-                attrs: sectionAttrs
+            let oshiCount = totalQuantity(oshiEntries)
+            let normalCount = totalQuantity(normalEntries)
+            let skillCount = totalQuantity(skillEntries)
+            let yellCount = totalQuantity(yellEntries)
+            let summaryText = "오시 \(oshiCount) · 일반 \(normalCount) · 스킬 \(skillCount) · 옐 \(yellCount)"
+            let summarySize = (summaryText as NSString).size(withAttributes: summaryAttrs)
+            let summaryRect = CGRect(
+                x: headerRect.maxX - 18 - summarySize.width,
+                y: headerRect.midY - summarySize.height / 2,
+                width: summarySize.width,
+                height: summarySize.height
             )
-            drawCenteredText(
-                "옐",
-                in: CGRect(x: rightSectionX, y: currentY, width: sideWidth, height: sectionLabelHeight),
-                attrs: sectionAttrs
-            )
-            currentY += sectionLabelHeight
+            (summaryText as NSString).draw(in: summaryRect, withAttributes: summaryAttrs)
 
-            drawCenteredText(
-                "오시 카드",
-                in: CGRect(x: leftSectionX, y: currentY, width: sideWidth, height: sectionSubLabelHeight),
-                attrs: subSectionAttrs
+            let titleSize = (title as NSString).size(withAttributes: titleAttrs)
+            let titleMaxW = max(120, summaryRect.minX - headerRect.minX - 30)
+            let titleRect = CGRect(
+                x: headerRect.minX + 18,
+                y: headerRect.midY - titleSize.height / 2,
+                width: min(titleSize.width, titleMaxW),
+                height: titleSize.height
             )
-            drawCenteredText(
-                "옐 카드",
-                in: CGRect(x: rightSectionX, y: currentY, width: sideWidth, height: sectionSubLabelHeight),
-                attrs: subSectionAttrs
-            )
-            currentY += sectionSubLabelHeight + sectionSpacing
+            (title as NSString).draw(in: titleRect, withAttributes: titleAttrs)
 
-            let sideCardsTop = currentY
-            if oshiEntries.isEmpty {
-                drawCenteredText(
-                    "카드 없음",
-                    in: CGRect(x: leftSectionX, y: sideCardsTop, width: sideWidth, height: sideGridHeight),
-                    attrs: emptyAttrs
+            var currentY = outerPadding + headerHeight + sectionGap
+            for section in sections {
+                let panelH = sectionPanelHeight(section.items)
+                let panelRect = CGRect(x: outerPadding, y: currentY, width: panelWidth, height: panelH)
+                let panelPath = UIBezierPath(roundedRect: panelRect, cornerRadius: 14)
+                UIColor.white.setFill()
+                panelPath.fill()
+                UIColor(red: 220/255, green: 227/255, blue: 238/255, alpha: 1).setStroke()
+                panelPath.lineWidth = 1.5
+                panelPath.stroke()
+
+                // 섹션 헤더: 컬러 바 + 제목 + 매수 배지
+                let headerTop = currentY + panelPadding
+                let barRect = CGRect(
+                    x: outerPadding + panelPadding,
+                    y: headerTop + 5,
+                    width: 6,
+                    height: sectionHeaderHeight - 10
                 )
-            } else {
-                for (index, entry) in oshiEntries.enumerated() {
-                    let row = index / sideColumns
-                    let col = index % sideColumns
-                    let x = leftSectionX + sideGridOffset + CGFloat(col) * (cardWidth + gridSpacing)
-                    let y = sideCardsTop + CGFloat(row) * (cardHeight + gridSpacing)
-                    drawCard(entry, in: CGRect(x: x, y: y, width: cardWidth, height: cardHeight))
-                }
-            }
+                section.accentColor.setFill()
+                UIBezierPath(roundedRect: barRect, cornerRadius: 3).fill()
 
-            if yellEntries.isEmpty {
-                drawCenteredText(
-                    "카드 없음",
-                    in: CGRect(x: rightSectionX, y: sideCardsTop, width: sideWidth, height: sideGridHeight),
-                    attrs: emptyAttrs
+                let sectionTitleSize = (section.title as NSString).size(withAttributes: sectionAttrs)
+                let sectionTitleRect = CGRect(
+                    x: barRect.maxX + 10,
+                    y: headerTop + (sectionHeaderHeight - sectionTitleSize.height) / 2,
+                    width: sectionTitleSize.width,
+                    height: sectionTitleSize.height
                 )
-            } else {
-                for (index, entry) in yellEntries.enumerated() {
-                    let row = index / sideColumns
-                    let col = index % sideColumns
-                    let x = rightSectionX + sideGridOffset + CGFloat(col) * (cardWidth + gridSpacing)
-                    let y = sideCardsTop + CGFloat(row) * (cardHeight + gridSpacing)
-                    drawCard(entry, in: CGRect(x: x, y: y, width: cardWidth, height: cardHeight))
-                }
-            }
+                (section.title as NSString).draw(in: sectionTitleRect, withAttributes: sectionAttrs)
 
-            let sideBottom = sideCardsTop + sideGridHeight
-            cg.setStrokeColor(UIColor(white: 0.82, alpha: 1).cgColor)
-            cg.setLineWidth(1)
-            cg.move(to: CGPoint(x: splitX, y: sideLabelTop))
-            cg.addLine(to: CGPoint(x: splitX, y: sideBottom))
-            cg.strokePath()
-
-            currentY = sideBottom + sectionSpacing
-            cg.setStrokeColor(UIColor(white: 0.82, alpha: 1).cgColor)
-            cg.setLineWidth(separatorHeight)
-            cg.move(to: CGPoint(x: padding, y: currentY))
-            cg.addLine(to: CGPoint(x: canvasWidth - padding, y: currentY))
-            cg.strokePath()
-
-            currentY += sectionSpacing
-            ("덱 카드" as NSString).draw(
-                in: CGRect(x: padding, y: currentY, width: contentWidth, height: sectionLabelHeight),
-                withAttributes: sectionAttrs
-            )
-            currentY += sectionLabelHeight + sectionSpacing
-
-            if mainEntries.isEmpty {
-                drawCenteredText(
-                    "카드 없음",
-                    in: CGRect(x: padding, y: currentY, width: contentWidth, height: mainGridHeight),
-                    attrs: emptyAttrs
+                let countLabel = "\(totalQuantity(section.items))장"
+                let countSize = (countLabel as NSString).size(withAttributes: countAttrs)
+                let countW = max(52, countSize.width + 20)
+                let countH: CGFloat = 26
+                let countRect = CGRect(
+                    x: panelRect.maxX - panelPadding - countW,
+                    y: headerTop + (sectionHeaderHeight - countH) / 2,
+                    width: countW,
+                    height: countH
                 )
-            } else {
-                for (index, entry) in mainEntries.enumerated() {
-                    let row = index / mainColumns
-                    let col = index % mainColumns
-                    let x = padding + CGFloat(col) * (cardWidth + gridSpacing)
-                    let y = currentY + CGFloat(row) * (cardHeight + gridSpacing)
-                    drawCard(entry, in: CGRect(x: x, y: y, width: cardWidth, height: cardHeight))
+                section.accentColor.setFill()
+                UIBezierPath(roundedRect: countRect, cornerRadius: countH / 2).fill()
+                drawCenteredText(countLabel, in: countRect, attrs: countAttrs)
+
+                // 카드 그리드
+                let cardsTop = headerTop + sectionHeaderHeight + sectionHeaderGap
+                let gridLeft = outerPadding + panelPadding
+                if section.items.isEmpty {
+                    let emptyRect = CGRect(x: gridLeft, y: cardsTop, width: gridWidth, height: emptySectionHeight)
+                    drawCenteredText("카드 없음", in: emptyRect, attrs: emptyAttrs)
+                } else {
+                    for (index, entry) in section.items.enumerated() {
+                        let row = index / columns
+                        let col = index % columns
+                        let x = gridLeft + CGFloat(col) * (cardWidth + cardGap)
+                        let y = cardsTop + CGFloat(row) * (cardHeight + cardGap)
+                        drawCard(entry, in: CGRect(x: x, y: y, width: cardWidth, height: cardHeight))
+                    }
                 }
+
+                currentY += panelH + sectionGap
             }
         }
     }
@@ -1542,17 +1312,10 @@ struct ContentView: View {
             .sheet(isPresented: $showingDeckImportSheet) {
                 NavigationStack {
                     VStack(alignment: .leading, spacing: 12) {
-                        Picker("가져오기 방식", selection: $deckImportMode) {
-                            ForEach(DeckImportMode.allCases, id: \.self) { mode in
-                                Text(mode.rawValue).tag(mode)
-                            }
-                        }
-                        .pickerStyle(.segmented)
-
                         Text(
-                            deckImportMode == .holoDuel
-                            ? "홀로듀얼 덱 코드(Base64)를 붙여넣어 주세요."
-                            : "부시나비 URL 또는 코드를 붙여넣어 주세요.\n예: 6ADJR (URL 전체 입력 불필요)"
+                            deckImportMode == .bushiroadGl
+                            ? "부시나비 글로벌 URL 또는 코드를 붙여넣어 주세요.\n예: 6ADJR (URL 입력 시 서버 자동 감지)"
+                            : "부시나비 일본 URL 또는 코드를 붙여넣어 주세요.\n예: 6ADJR (URL 전체 입력 불필요)"
                         )
                             .font(.subheadline)
                             .foregroundColor(.secondary)
@@ -1566,29 +1329,31 @@ struct ContentView: View {
                                     .stroke(Color.secondary.opacity(0.35), lineWidth: 1)
                             )
 
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(deckImportMode == .holoDuel ? "변환 대상 부시나비 서버" : "부시나비 서버 (URL 입력 시 자동 감지)")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                            Picker("부시나비 서버", selection: $selectedBushiServer) {
-                                Text("일본").tag(DeckCodeConverter.BushiServer.japan)
-                                Text("글로벌(일판)").tag(DeckCodeConverter.BushiServer.globalJp)
-                                Text("글로벌(영판)").tag(DeckCodeConverter.BushiServer.globalEn)
+                        if deckImportMode == .bushiroadGl {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("글로벌 카드 언어 (URL 입력 시 자동 감지)")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                                Picker(
+                                    "글로벌 카드 언어",
+                                    selection: Binding(
+                                        get: { selectedBushiServer == .globalEn ? DeckCodeConverter.BushiServer.globalEn : DeckCodeConverter.BushiServer.globalJp },
+                                        set: { selectedBushiServer = $0 }
+                                    )
+                                ) {
+                                    Text("글로벌(일판)").tag(DeckCodeConverter.BushiServer.globalJp)
+                                    Text("글로벌(영판)").tag(DeckCodeConverter.BushiServer.globalEn)
+                                }
+                                .pickerStyle(.segmented)
                             }
-                            .pickerStyle(.segmented)
                         }
-
-                        Button(
-                            deckImportMode == .holoDuel
-                            ? "부시나비 코드로 변환"
-                            : "홀로듀얼 코드로 변환"
-                        ) {
-                            convertDeckCodeFromText()
-                        }
-                        .buttonStyle(.borderedProminent)
                     }
                     .padding(14)
-                    .navigationTitle("덱 가져오기")
+                    .navigationTitle(
+                        deckImportMode == .bushiroadGl
+                        ? "부시나비GL 코드 가져오기"
+                        : "부시나비JP 코드 가져오기"
+                    )
                     .navigationBarTitleDisplayMode(.inline)
                     .toolbar {
                         ToolbarItem(placement: .cancellationAction) {
@@ -1597,38 +1362,44 @@ struct ContentView: View {
                             }
                         }
                         ToolbarItem(placement: .confirmationAction) {
-                            Button("가져오기") {
+                            Button("불러오기") {
                                 importDeckLibraryFromText()
                             }
                         }
                     }
                 }
             }
-            .confirmationDialog(
-                "부시나비 서버 선택",
-                isPresented: Binding(
-                    get: { bushiExportTargetDeck != nil },
-                    set: { if !$0 { bushiExportTargetDeck = nil } }
-                ),
-                titleVisibility: .visible
-            ) {
-                if let targetDeck = bushiExportTargetDeck {
-                    ForEach(DeckCodeConverter.BushiServer.allCases) { server in
-                        Button("\(server.label) (\(server.subtitle))") {
-                            selectedBushiServer = server
-                            bushiExportTargetDeck = nil
-                            exportBushiroadCodeToClipboard(targetDeck, server: server)
+            .sheet(item: $actionTargetDeck) { targetDeck in
+                DeckActionSheet(
+                    title: targetDeck.title,
+                    totalCards: totalQuantity(targetDeck.entries),
+                    onRename: {
+                        actionTargetDeck = nil
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                            startRenameDeck(targetDeck)
                         }
+                    },
+                    onExportBushiGl: {
+                        selectedBushiServer = .globalJp
+                        actionTargetDeck = nil
+                        exportBushiroadCodeToClipboard(targetDeck, server: .globalJp)
+                    },
+                    onExportBushiJp: {
+                        selectedBushiServer = .japan
+                        actionTargetDeck = nil
+                        exportBushiroadCodeToClipboard(targetDeck, server: .japan)
+                    },
+                    onExportImage: {
+                        actionTargetDeck = nil
+                        exportDeckImage(targetDeck)
+                    },
+                    onDelete: {
+                        actionTargetDeck = nil
+                        removeDeck(targetDeck.id)
                     }
-                }
-                Button("취소", role: .cancel) {
-                    bushiExportTargetDeck = nil
-                }
-            } message: {
-                Text("내보낼 부시나비(DeckLog) 서버를 선택해 주세요.")
-            }
-            .sheet(item: $exportFileItem) { item in
-                ActivityShareSheet(activityItems: [item.url])
+                )
+                .presentationDetents([.height(430), .medium])
+                .presentationDragIndicator(.visible)
             }
             // 레어리티 선택 시트
             .sheet(item: $pendingCardForRarity) { card in
@@ -2894,6 +2665,7 @@ struct ContentView: View {
 
     private func deckListLayout(metrics: ResponsiveMetrics) -> some View {
         VStack(spacing: metrics.sectionSpacing) {
+            // 1행: 좌측 취소 유지 + 중앙 '덱 목록'
             ZStack {
                 HStack(spacing: 8) {
                     ModernActionButton("취소", compact: true) {
@@ -2907,29 +2679,51 @@ struct ContentView: View {
                             activeTab = .search
                         }
                     }
-                    ModernActionButton("가져오기", compact: true) {
-                        deckImportText = ""
-                        showingDeckImportSheet = true
-                    }
                     Spacer()
-                    ModernIconButton(systemName: "plus", accessibilityLabel: "덱 추가") {
-                        deckTitle = "새 덱"
-                        deckEntries = []
-                        editingDeckID = nil
-                        openDeckBuilder()
-                    }
                 }
-                Text("덱 리스트")
+                Text("덱 목록")
                     .font(.headline.weight(.bold))
                     .frame(maxWidth: .infinity, alignment: .center)
                     .allowsHitTesting(false)
+            }
+            // 2행: '가져오기' 텍스트 + [부시나비GL] [부시나비JP] + 우측 끝 [+] 버튼
+            HStack(spacing: 6) {
+                Text("가져오기")
+                    .font(.caption.weight(.bold))
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+                ForEach(DeckImportMode.allCases) { mode in
+                    ModernActionButton(mode.rawValue, compact: true) {
+                        deckImportMode = mode
+                        selectedBushiServer = mode == .bushiroadJp ? .japan : .globalJp
+                        deckImportText = ""
+                        showingDeckImportSheet = true
+                    }
+                }
+                Spacer(minLength: 4)
+                ModernIconButton(systemName: "plus", accessibilityLabel: "새 덱 추가") {
+                    deckTitle = "새 덱"
+                    deckEntries = []
+                    editingDeckID = nil
+                    openDeckBuilder()
+                }
             }
             ScrollView {
                 LazyVStack(spacing: 8) {
                     ForEach(savedDecks) { deck in
                         HStack(spacing: 10) {
                             VStack(alignment: .leading, spacing: 6) {
-                                Text(deck.title).bold()
+                                HStack(spacing: 6) {
+                                    Text(deck.title)
+                                        .font(.subheadline.weight(.bold))
+                                        .lineLimit(1)
+                                    Text("\(totalQuantity(deck.entries))장")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundColor(AndroidPalette.primary)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(AndroidPalette.primary.opacity(0.14), in: Capsule())
+                                }
                                 ScrollView(.horizontal, showsIndicators: false) {
                                     HStack(spacing: 8) {
                                         ForEach(deck.entries.prefix(8)) { entry in
@@ -2951,38 +2745,23 @@ struct ContentView: View {
                                 openDeckBuilder()
                             }
                             Spacer()
-                            Menu {
-                                Button("이름 수정") {
-                                    startRenameDeck(deck)
-                                }
-                                Menu("코드로 내보내기") {
-                                    Button("홀로듀얼 코드") {
-                                        exportHoloDuelCodeToClipboard(deck)
-                                    }
-                                    Button("홀로델타 .json 파일") {
-                                        exportHoloDeltaCodeToClipboard(deck)
-                                    }
-                                    Button("부시나비 코드") {
-                                        bushiExportTargetDeck = deck
-                                    }
-                                }
-                                Button("이미지로 내보내기") {
-                                    exportDeckImage(deck)
-                                }
-                                Button("삭제", role: .destructive) {
-                                    removeDeck(deck.id)
-                                }
+                            Button {
+                                actionTargetDeck = deck
                             } label: {
                                 Image(systemName: "ellipsis.circle")
+                                    .font(.system(size: 22))
                                     .foregroundColor(AndroidPalette.primary)
                                     .padding(.vertical, 8)
                                     .padding(.leading, 8)
+                                    .contentShape(Rectangle())
                             }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("\(deck.title) 메뉴")
                         }
                         .padding(10)
-                        .background(Color(.secondarySystemBackground).opacity(0.45), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .background(Color(.secondarySystemBackground).opacity(0.45), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                         .overlay(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
                                 .stroke(Color(.separator).opacity(0.6), lineWidth: 1)
                         )
                     }
@@ -3883,14 +3662,120 @@ private struct ModernIconButton: View {
     }
 }
 
-private struct ActivityShareSheet: UIViewControllerRepresentable {
-    let activityItems: [Any]
+// MARK: - 저장된 덱 액션 시트 (Android DeckActionBottomSheet와 동일 구성)
 
-    func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: activityItems, applicationActivities: nil)
+private struct DeckActionSheet: View {
+    let title: String
+    let totalCards: Int
+    let onRename: () -> Void
+    let onExportBushiGl: () -> Void
+    let onExportBushiJp: () -> Void
+    let onExportImage: () -> Void
+    let onDelete: () -> Void
+
+    private let sheetBackground = Color(red: 20/255, green: 23/255, blue: 31/255)
+    private let accentBlue = Color(red: 140/255, green: 200/255, blue: 255/255)
+    private let dangerRed = Color(red: 255/255, green: 107/255, blue: 107/255)
+
+    var body: some View {
+        ZStack {
+            sheetBackground.ignoresSafeArea()
+
+            ScrollView(showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(alignment: .center, spacing: 8) {
+                        Text(title)
+                            .font(.headline.weight(.bold))
+                            .foregroundColor(.white)
+                            .lineLimit(1)
+                        Spacer()
+                        Text("\(totalCards)장")
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(accentBlue)
+                    }
+                    .padding(.top, 10)
+                    .padding(.bottom, 2)
+
+                    actionRow(
+                        systemImage: "pencil",
+                        title: "덱 이름 수정",
+                        subtitle: "저장된 덱 제목 변경",
+                        tint: .white,
+                        action: onRename
+                    )
+                    actionRow(
+                        systemImage: "globe",
+                        title: "부시나비GL",
+                        subtitle: "글로벌 서버 덱 코드(URL) 내보내기",
+                        tint: accentBlue,
+                        action: onExportBushiGl
+                    )
+                    actionRow(
+                        systemImage: "link",
+                        title: "부시나비JP",
+                        subtitle: "일본 서버 덱 코드(URL) 내보내기",
+                        tint: accentBlue,
+                        action: onExportBushiJp
+                    )
+                    actionRow(
+                        systemImage: "photo",
+                        title: "이미지 내보내기",
+                        subtitle: "오시·일반·스킬·옐 4단 JPG 카드시트 저장",
+                        tint: .white,
+                        action: onExportImage
+                    )
+                    actionRow(
+                        systemImage: "trash",
+                        title: "삭제",
+                        subtitle: "덱 목록에서 영구 삭제",
+                        tint: dangerRed,
+                        bgColor: dangerRed.opacity(0.14),
+                        borderColor: dangerRed.opacity(0.35),
+                        action: onDelete
+                    )
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 12)
+            }
+        }
     }
 
-    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+    private func actionRow(
+        systemImage: String,
+        title: String,
+        subtitle: String,
+        tint: Color,
+        bgColor: Color = Color.white.opacity(0.08),
+        borderColor: Color = Color.white.opacity(0.14),
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 12) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundColor(tint)
+                    .frame(width: 24)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(tint)
+                    Text(subtitle)
+                        .font(.caption2)
+                        .foregroundColor(tint.opacity(0.68))
+                }
+                Spacer()
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+            .background(bgColor, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .stroke(borderColor, lineWidth: 1)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
 }
 
 private final class DeckThumbnailCache {
