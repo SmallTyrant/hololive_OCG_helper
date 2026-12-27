@@ -1,5 +1,4 @@
 import AVFoundation
-import CoreImage
 import PhotosUI
 import SwiftUI
 import UIKit
@@ -19,6 +18,13 @@ struct OcrCardCatalogRow {
 struct OcrScoredCandidate: Identifiable {
     let row: PrintRow
     let score: Int
+    let isAutoLockable: Bool
+
+    init(row: PrintRow, score: Int, isAutoLockable: Bool = true) {
+        self.row = row
+        self.score = score
+        self.isAutoLockable = isAutoLockable
+    }
 
     var id: Int64 { row.printId }
 }
@@ -41,7 +47,8 @@ final class CardOcrIndex: @unchecked Sendable {
         let hp: String
         let life: String
         let stage: String
-        let phrases: [PhraseWeight]
+        let skillNames: [PhraseWeight]
+        let effectPhrases: [PhraseWeight]
         let tags: Set<String>
         let isTagCollidingSupport: Bool
         let uniqueKanaSuffix: String
@@ -66,61 +73,38 @@ final class CardOcrIndex: @unchecked Sendable {
             if let hit = byCardNumber[candidate.uppercased()] {
                 return OcrMatchResult(
                     autoMatched: hit,
-                    candidates: [OcrScoredCandidate(row: hit, score: 1000)]
+                    candidates: [OcrScoredCandidate(row: hit, score: 1000, isAutoLockable: true)]
                 )
             }
         }
 
-        // 2단계: #태그 토큰/줄을 이름·구절 매칭 대상에서 분리하고 보조 검증 신호로만 사용
+        // 2단계: 영역 구분 없이 전체 화면에서 인식 (상단 일러스트 이벤트/서포트 카드 포함 모든 레이아웃 대응)
         var obsTags = Set<String>()
-        var cleanLines: [String] = []
-        var ocrLines = Set<String>()
         for rawLine in trimmed.components(separatedBy: .newlines) {
-            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-            if line.isEmpty { continue }
-
-            let foundTags = CardOcrMatcher.extractHashtagKeys(from: line)
-            for tag in foundTags {
+            for tag in CardOcrMatcher.extractHashtagKeys(from: rawLine) {
                 obsTags.insert(tag)
-            }
-
-            // '#'으로 시작하거나 다중 태그가 나열된 태그 줄은 카드명/구절 매칭에서 제외
-            if line.hasPrefix("#") || line.hasPrefix("＃") || foundTags.count >= 2 {
-                continue
-            }
-
-            let stripped = CardOcrMatcher.stripHashtagTokens(from: line)
-            let normStripped = CardOcrMatcher.normalizeOcrKey(stripped)
-            if !foundTags.isEmpty && normStripped.count < 4 {
-                continue
-            }
-            if !stripped.isEmpty {
-                cleanLines.append(stripped)
-                if normStripped.count >= 2 {
-                    ocrLines.insert(normStripped)
-                }
             }
         }
 
-        let nonTagText = cleanLines.joined(separator: "\n")
-        let ocrBlob = CardOcrMatcher.normalizeOcrKey(nonTagText)
+        let cleaned = CardOcrMatcher.cleanNonTagZoneText(trimmed)
+        let ocrBlob = CardOcrMatcher.normalizeOcrKey(cleaned.text)
         guard ocrBlob.count >= 2 else {
             return OcrMatchResult(autoMatched: nil, candidates: [])
         }
+        // 효과 본문의 〈타 카드명〉 언급이 카드명 부분일치로 오인식되지 않도록 꺾쇠 참조만 제거한 이름 전용 blob 생성
+        let nameBlob = CardOcrMatcher.normalizeOcrKey(CardOcrMatcher.stripQuotedCardRefs(cleaned.text))
+        let ocrLines = cleaned.normLines
 
-        let obsHp = CardOcrMatcher.extractHpValue(from: nonTagText)
-        let obsLife = CardOcrMatcher.extractLifeValue(from: nonTagText)
-        let obsStage = CardOcrMatcher.detectObservedStage(rawText: nonTagText, obsLife: obsLife)
+        let obsHp = CardOcrMatcher.extractHpValue(from: cleaned.text)
+        let obsLife = CardOcrMatcher.extractLifeValue(from: cleaned.text)
+        let obsStage = CardOcrMatcher.detectObservedStage(rawText: cleaned.text, obsLife: obsLife, obsHp: obsHp)
         let obsFamily = CardOcrMatcher.stageFamily(obsStage)
 
-        // 이름 유사도/부분일치 결과 캐시 (고유 normNameJa 기준 1회만 계산)
-        // 0=미일치, 1=고유 가나 접미사, 2=편집거리2(7자+), 3=편집거리1, 4=본문 포함, 5=라인 정확일치
         var nameMatchCache: [String: Int] = [:]
         func evaluateNameMatch(_ entry: IndexedEntry, phraseHits: Int) -> Int {
             let nja = entry.normNameJa
             guard !nja.isEmpty else { return 0 }
 
-            // 태그와 이름이 동일한 서포트 카드(ReGLOSS, 秘密結社holoX 등)는 단독 라인 정확일치만 인정
             if entry.isTagCollidingSupport {
                 return ocrLines.contains(nja) ? 5 : 0
             }
@@ -132,7 +116,7 @@ final class CardOcrIndex: @unchecked Sendable {
                 let computed: Int
                 if ocrLines.contains(nja) {
                     computed = 5
-                } else if nja.count >= 4 && ocrBlob.contains(nja) {
+                } else if nja.count >= 4 && nameBlob.contains(nja) {
                     computed = 4
                 } else {
                     var kind = 0
@@ -153,7 +137,7 @@ final class CardOcrIndex: @unchecked Sendable {
                     }
                     if kind == 0 && !entry.uniqueKanaSuffix.isEmpty {
                         let suf = entry.uniqueKanaSuffix
-                        if ocrLines.contains(suf) || ocrBlob.contains(suf) {
+                        if ocrLines.contains(suf) || nameBlob.contains(suf) {
                             kind = 1
                         }
                     }
@@ -163,40 +147,67 @@ final class CardOcrIndex: @unchecked Sendable {
                 cached = computed
             }
 
-            if cached == 0 && nja.count >= 2 && phraseHits > 0 && ocrBlob.contains(nja) {
+            if cached == 0 && nja.count >= 2 && phraseHits > 0 && nameBlob.contains(nja) {
                 return 4
             }
             return cached
         }
 
-        struct ScoredInternal {
-            let row: PrintRow
-            let score: Int
-            let allowAuto: Bool
-        }
-
-        var scored: [ScoredInternal] = []
+        var scored: [OcrScoredCandidate] = []
         for entry in entries {
             var score = 0
-            var phraseHits = 0
+            var skillHits = 0
+            var effectHits = 0
+            var effectScore = 0
 
-            for pw in entry.phrases {
-                if ocrBlob.contains(pw.phrase) {
-                    phraseHits += 1
-                    let lenBonus = min(14, max(0, pw.phrase.count - 4) * 2)
-                    if pw.docFreq == 1 {
-                        score += 60 + lenBonus
-                    } else if pw.docFreq <= 3 {
-                        score += 44 + lenBonus
-                    } else if pw.docFreq <= 8 {
-                        score += 28
+            for sk in entry.skillNames {
+                let matchedSkill = ocrLines.contains(sk.phrase)
+                    || (sk.phrase.count >= 3 && ocrBlob.contains(sk.phrase))
+                if matchedSkill {
+                    skillHits += 1
+                    let lenBonus = min(14, max(0, sk.phrase.count - 4) * 2)
+                    if sk.docFreq == 1 {
+                        score += 64 + lenBonus
+                    } else if sk.docFreq <= 3 {
+                        score += 48 + lenBonus
+                    } else if sk.docFreq <= 8 {
+                        score += 30
                     } else {
-                        score += 15
+                        score += 16
                     }
                 }
             }
 
-            let nameMatchKind = evaluateNameMatch(entry, phraseHits: phraseHits)
+            let isSupportCard = entry.stage == "support"
+            for ef in entry.effectPhrases {
+                if ocrBlob.contains(ef.phrase) {
+                    effectHits += 1
+                    if isSupportCard {
+                        if ef.docFreq == 1 {
+                            effectScore += 46
+                        } else if ef.docFreq <= 3 {
+                            effectScore += 34
+                        } else if ef.docFreq <= 8 {
+                            effectScore += 22
+                        } else {
+                            effectScore += 12
+                        }
+                    } else {
+                        if ef.docFreq == 1 {
+                            effectScore += 28
+                        } else if ef.docFreq <= 3 {
+                            effectScore += 18
+                        } else if ef.docFreq <= 8 {
+                            effectScore += 12
+                        } else {
+                            effectScore += 6
+                        }
+                    }
+                }
+            }
+            score += min(isSupportCard ? 76 : 52, effectScore)
+
+            let nameMatchKind = evaluateNameMatch(entry, phraseHits: skillHits + effectHits)
             let hasName = nameMatchKind > 0
             if hasName {
                 let base: Int
@@ -219,12 +230,11 @@ final class CardOcrIndex: @unchecked Sendable {
                 }
             }
 
-            if !hasName && phraseHits == 0 {
+            if !hasName && skillHits == 0 && effectHits == 0 {
                 continue
             }
 
-            // #태그는 주 신호(이름/구절)가 있을 때 보조 검증 가점으로만 반영
-            if !obsTags.isEmpty && !entry.tags.isEmpty {
+            if (hasName || skillHits > 0) && !obsTags.isEmpty && !entry.tags.isEmpty {
                 var tagHits = 0
                 for t in obsTags where entry.tags.contains(t) {
                     tagHits += 1
@@ -234,27 +244,33 @@ final class CardOcrIndex: @unchecked Sendable {
                 }
             }
 
-            // 카드 타입/스탯 모순 강력 감점
+            var hpContradicted = false
             if !obsHp.isEmpty {
                 if entry.hp == obsHp {
                     score += 20
                 } else if !entry.hp.isEmpty {
                     score -= 14
+                    hpContradicted = true
                 } else {
                     score -= 45
+                    hpContradicted = true
                 }
             }
 
+            var lifeContradicted = false
             if !obsLife.isEmpty {
                 if entry.life == obsLife {
                     score += 18
                 } else if !entry.life.isEmpty {
                     score -= 12
+                    lifeContradicted = true
                 } else {
                     score -= 45
+                    lifeContradicted = true
                 }
             }
 
+            var stageFamilyContradicted = false
             if !obsStage.isEmpty {
                 if entry.stage == obsStage {
                     score += 14
@@ -262,20 +278,36 @@ final class CardOcrIndex: @unchecked Sendable {
                     let entryFamily = CardOcrMatcher.stageFamily(entry.stage)
                     if !obsFamily.isEmpty && !entryFamily.isEmpty && obsFamily != entryFamily {
                         score -= 40
+                        stageFamilyContradicted = true
                     } else {
                         score -= 12
                     }
                 }
             }
 
-            let hasSupportEvidence = obsStage == "support" || phraseHits > 0
+            let hasSupportEvidence = obsStage == "support" || effectHits > 0 || skillHits > 0
             if entry.isTagCollidingSupport && !hasSupportEvidence {
                 score -= 45
             }
 
+            // 이름·스킬명 없이 단일 효과 문구 1개만 우연히 걸린 경우에는 멋대로 자동 이동하지 않도록 방어
+            let isAutoLockable: Bool
+            if hpContradicted || lifeContradicted || stageFamilyContradicted {
+                isAutoLockable = false
+            } else if entry.isTagCollidingSupport && !hasSupportEvidence {
+                isAutoLockable = false
+            } else if hasName || skillHits > 0 {
+                isAutoLockable = true
+            } else if isSupportCard && effectHits >= 2 {
+                isAutoLockable = true
+            } else if effectHits >= 3 {
+                isAutoLockable = true
+            } else {
+                isAutoLockable = false
+            }
+
             if score >= 52 {
-                let allowAuto = !entry.isTagCollidingSupport || hasSupportEvidence
-                scored.append(ScoredInternal(row: entry.row, score: score, allowAuto: allowAuto))
+                scored.append(OcrScoredCandidate(row: entry.row, score: score, isAutoLockable: isAutoLockable))
             }
         }
 
@@ -286,14 +318,13 @@ final class CardOcrIndex: @unchecked Sendable {
             return lhs.row.cardNumber < rhs.row.cardNumber
         }
 
-        let topInternal = Array(scored.prefix(3))
-        let topCandidates = topInternal.map { OcrScoredCandidate(row: $0.row, score: $0.score) }
+        let topCandidates = Array(scored.prefix(3))
         var autoMatched: PrintRow?
-        if let top = topInternal.first, top.allowAuto {
-            let secondScore = topInternal.count > 1 ? topInternal[1].score : 0
+        if let top = topCandidates.first, top.isAutoLockable {
+            let secondScore = topCandidates.count > 1 ? topCandidates[1].score : 0
             let margin = top.score - secondScore
             if isPhotoPick {
-                if (top.score >= 80 && margin >= 16) || (topInternal.count == 1 && top.score >= 56) {
+                if (top.score >= 80 && margin >= 16) || (topCandidates.count == 1 && top.score >= 56) {
                     autoMatched = top.row
                 }
             } else {
@@ -333,12 +364,16 @@ enum CardOcrMatcher {
         options: []
     )
     private static let hpRegex = try! NSRegularExpression(
-        pattern: #"(?:HP|ＨＰ)\s*[:：]?\s*([0-9０-９]{2,3})"#,
+        pattern: #"(?<!残り)(?:HP|ＨＰ)\s*[:：]?\s*([0-9０-９]{2,3})(?!\s*回復)"#,
         options: [.caseInsensitive]
     )
     private static let lifeRegex = try! NSRegularExpression(
         pattern: #"(?:LIFE|ＬＩＦＥ)\s*[:：]?\s*([0-9０-９]{1,2})"#,
         options: [.caseInsensitive]
+    )
+    private static let quotedCardRefRegex = try! NSRegularExpression(
+        pattern: #"[〈《][^〉》]+[〉》]"#,
+        options: []
     )
     private static let word2ndRegex = try! NSRegularExpression(
         pattern: #"\b2nd\b"#,
@@ -361,6 +396,15 @@ enum CardOcrMatcher {
         "hp", "life", "debut", "1st", "2nd", "buzz", "spot", "limited",
         "hololive", "official", "card", "game", "cover", "corp",
         "推しホロメン", "ホロメン", "サポート", "エール", "アイテム", "スタッフ", "イベント", "ツール", "マスコット", "ファン",
+    ]
+    private static let skillSectionHeaders: Set<String> = [
+        "推しスキル",
+        "SP推しスキル",
+        "推しステージスキル",
+        "コラボエフェクト",
+        "ブルームエフェクト",
+        "ギフト",
+        "アーツ",
     ]
     private static let skipPhraseLinePrefixes: [String] = [
         "カードタイプ",
@@ -458,15 +502,22 @@ enum CardOcrMatcher {
         return normalizeOcrKey(ns.substring(with: match.range(at: 1)))
     }
 
-    static func detectObservedStage(rawText: String, obsLife: String) -> String {
+    static func detectObservedStage(rawText: String, obsLife: String, obsHp: String = "") -> String {
         let low = rawText.lowercased()
-        if rawText.contains("推し") || !obsLife.isEmpty {
+        let hasHolomenBloom = low.contains("buzz") || low.contains("2nd") || low.contains("1st") || low.contains("debut")
+        let cleanedOshiCheck = rawText
+            .replacingOccurrences(of: "自分の推し", with: "")
+            .replacingOccurrences(of: "相手の推し", with: "")
+        if !obsLife.isEmpty {
             return "oshi"
         }
-        if rawText.contains("サポート") || low.contains("limited") {
+        if cleanedOshiCheck.contains("推し") && !hasHolomenBloom && obsHp.isEmpty {
+            return "oshi"
+        }
+        if rawText.contains("サポート") || (low.contains("limited") && !hasHolomenBloom && obsHp.isEmpty) {
             return "support"
         }
-        if rawText.contains("エール") && !rawText.contains("ホロメン") {
+        if rawText.contains("エール") && !rawText.contains("ホロメン") && !hasHolomenBloom && obsHp.isEmpty {
             return "yell"
         }
         if low.contains("buzz") { return "buzz" }
@@ -474,6 +525,12 @@ enum CardOcrMatcher {
         if low.contains("1st") { return "1st" }
         if low.contains("debut") { return "debut" }
         return ""
+    }
+
+    static func stripQuotedCardRefs(_ text: String) -> String {
+        let ns = text as NSString
+        let range = NSRange(location: 0, length: ns.length)
+        return quotedCardRefRegex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: " ")
     }
 
     private static func detectCardStage(cardNumber: String, cardType: String, jaText: String) -> String {
@@ -496,19 +553,89 @@ enum CardOcrMatcher {
         return ""
     }
 
-    private static func extractCardPhrases(
+    static func cleanNonTagZoneText(_ zoneText: String) -> (text: String, normLines: Set<String>) {
+        let trimmedZone = zoneText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedZone.isEmpty else { return ("", []) }
+        var cleanLines: [String] = []
+        var normLines = Set<String>()
+        for rawLine in trimmedZone.components(separatedBy: .newlines) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { continue }
+            let foundTags = extractHashtagKeys(from: trimmed)
+            if trimmed.hasPrefix("#") || trimmed.hasPrefix("＃") || foundTags.count >= 2 {
+                continue
+            }
+            let stripped = stripHashtagTokens(from: trimmed)
+            let normStripped = normalizeOcrKey(stripped)
+            if !foundTags.isEmpty && normStripped.count < 4 {
+                continue
+            }
+            if !stripped.isEmpty {
+                cleanLines.append(stripped)
+                if normStripped.count >= 2 {
+                    normLines.insert(normStripped)
+                }
+                let sRange = NSRange(location: 0, length: (stripped as NSString).length)
+                let withoutDamage = artsDamageSuffixRegex
+                    .stringByReplacingMatches(in: stripped, options: [], range: sRange, withTemplate: "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if withoutDamage != stripped {
+                    let normTitle = normalizeOcrKey(withoutDamage)
+                    if normTitle.count >= 2 {
+                        normLines.insert(normTitle)
+                    }
+                }
+            }
+        }
+        return (cleanLines.joined(separator: "\n"), normLines)
+    }
+
+    private static func extractSkillsAndEffects(
         normNameJa: String,
         jaText: String
-    ) -> [String] {
-        guard !jaText.isEmpty else { return [] }
-        var seen = Set<String>()
-        var out: [String] = []
+    ) -> (skills: [String], effects: [String]) {
+        guard !jaText.isEmpty else { return ([], []) }
+        var seenSkills = Set<String>()
+        var seenEffects = Set<String>()
+        var skills: [String] = []
+        var effects: [String] = []
+        var expectSkillTitle = false
         let clauseSeparators = CharacterSet(charactersIn: "。、■")
 
         for rawLine in jaText.components(separatedBy: .newlines) {
             let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-            if line.isEmpty || line.hasPrefix("#") { continue }
-            if skipPhraseLinePrefixes.contains(where: { line.hasPrefix($0) }) { continue }
+            if line.isEmpty || line.hasPrefix("#") || line.hasPrefix("＃") { continue }
+            if skillSectionHeaders.contains(line) {
+                expectSkillTitle = true
+                continue
+            }
+            if line.hasPrefix("[ホロパワー") || line.hasPrefix("ホロパワー") {
+                continue
+            }
+            if skipPhraseLinePrefixes.contains(where: { line.hasPrefix($0) }) {
+                expectSkillTitle = false
+                continue
+            }
+
+            if expectSkillTitle {
+                expectSkillTitle = false
+                let lRange = NSRange(location: 0, length: (line as NSString).length)
+                let noDamage = artsDamageSuffixRegex
+                    .stringByReplacingMatches(in: line, options: [], range: lRange, withTemplate: "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let dRange = NSRange(location: 0, length: (noDamage as NSString).length)
+                let cleanedTitle = leadingBracketTagRegex
+                    .stringByReplacingMatches(in: noDamage, options: [], range: dRange, withTemplate: "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let key = normalizeOcrKey(cleanedTitle)
+                if !key.isEmpty && !boilerplatePhraseKeys.contains(key) && key != normNameJa
+                    && !key.allSatisfy(\.isNumber) && key.count >= 2 && key.count <= 28 {
+                    if seenSkills.insert(key).inserted {
+                        skills.append(key)
+                    }
+                }
+                continue
+            }
 
             let lineRange = NSRange(location: 0, length: (line as NSString).length)
             let lineNoTag = leadingBracketTagRegex
@@ -516,12 +643,7 @@ enum CardOcrMatcher {
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             if lineNoTag.isEmpty { continue }
 
-            let noTagRange = NSRange(location: 0, length: (lineNoTag as NSString).length)
-            let artsTitle = artsDamageSuffixRegex
-                .stringByReplacingMatches(in: lineNoTag, options: [], range: noTagRange, withTemplate: "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-
-            var rawCandidates: [String] = [artsTitle]
+            var rawCandidates: [String] = [lineNoTag]
             if lineNoTag.contains("。") || lineNoTag.contains("、") || lineNoTag.contains("■") {
                 for clause in lineNoTag.components(separatedBy: clauseSeparators) {
                     let stripped = clause.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -542,21 +664,13 @@ enum CardOcrMatcher {
                 }
                 if key.allSatisfy(\.isNumber) { continue }
 
-                let clipped: String
-                if key.count >= 3 && key.count <= 24 {
-                    clipped = key
-                } else if key.count > 24 {
-                    clipped = String(key.prefix(16))
-                } else {
-                    continue
-                }
-
-                if seen.insert(clipped).inserted {
-                    out.append(clipped)
+                let clipped = key.count > 24 ? String(key.prefix(18)) : key
+                if clipped.count >= 4 && !seenSkills.contains(clipped) && seenEffects.insert(clipped).inserted {
+                    effects.append(clipped)
                 }
             }
         }
-        return out
+        return (skills, effects)
     }
 
     static func extractHashtagKeys(from text: String) -> [String] {
@@ -645,12 +759,14 @@ enum CardOcrMatcher {
             let hp: String
             let life: String
             let stage: String
-            let phrases: [String]
+            let skills: [String]
+            let effects: [String]
             let tags: Set<String>
         }
 
         var nameJaFreq: [String: Int] = [:]
-        var phraseFreq: [String: Int] = [:]
+        var skillFreq: [String: Int] = [:]
+        var effectFreq: [String: Int] = [:]
         var tagDocFreq: [String: Int] = [:]
         var byCardNumber: [String: PrintRow] = [:]
         var distinctNames = Set<String>()
@@ -676,9 +792,12 @@ enum CardOcrMatcher {
                 distinctNames.insert(nja)
             }
 
-            let phrases = extractCardPhrases(normNameJa: nja, jaText: item.jaText)
-            for p in phrases {
-                phraseFreq[p, default: 0] += 1
+            let extracted = extractSkillsAndEffects(normNameJa: nja, jaText: item.jaText)
+            for s in extracted.skills {
+                skillFreq[s, default: 0] += 1
+            }
+            for e in extracted.effects {
+                effectFreq[e, default: 0] += 1
             }
 
             let tags = extractCardTags(from: item.jaText)
@@ -704,7 +823,8 @@ enum CardOcrMatcher {
                     hp: hp,
                     life: life,
                     stage: stage,
-                    phrases: phrases,
+                    skills: extracted.skills,
+                    effects: extracted.effects,
                     tags: tags
                 )
             )
@@ -730,9 +850,13 @@ enum CardOcrMatcher {
         var entries: [CardOcrIndex.IndexedEntry] = []
         entries.reserveCapacity(prepared.count)
         for p in prepared {
-            let kept = p.phrases.compactMap { phrase -> CardOcrIndex.PhraseWeight? in
-                let freq = phraseFreq[phrase] ?? 999
-                return freq <= 18 ? CardOcrIndex.PhraseWeight(phrase: phrase, docFreq: freq) : nil
+            let keptSkills = p.skills.compactMap { skill -> CardOcrIndex.PhraseWeight? in
+                let freq = skillFreq[skill] ?? 999
+                return freq <= 18 ? CardOcrIndex.PhraseWeight(phrase: skill, docFreq: freq) : nil
+            }
+            let keptEffects = p.effects.compactMap { ef -> CardOcrIndex.PhraseWeight? in
+                let freq = effectFreq[ef] ?? 999
+                return freq <= 18 ? CardOcrIndex.PhraseWeight(phrase: ef, docFreq: freq) : nil
             }
             let isTagSupport = p.stage == "support" && knownTagKeys.contains(p.normNameJa)
             let uniqSuf = (p.stage != "support" && p.stage != "yell") ? (uniqueSuffixByName[p.normNameJa] ?? "") : ""
@@ -744,7 +868,8 @@ enum CardOcrMatcher {
                     hp: p.hp,
                     life: p.life,
                     stage: p.stage,
-                    phrases: kept,
+                    skillNames: keptSkills,
+                    effectPhrases: keptEffects,
                     tags: p.tags,
                     isTagCollidingSupport: isTagSupport,
                     uniqueKanaSuffix: uniqSuf
@@ -880,13 +1005,9 @@ enum CardOcrMatcher {
     }
 }
 
-// MARK: - Vision OCR 유틸리티 (일본어·영어 전용 · ROI 크롭 · 180° 상대 카드 · 원근 보정)
+// MARK: - Vision OCR 유틸리티 (일본어·영어 전용 · 제로카피 고속 인식)
 
 private enum VisionTextRecognizer {
-    private static let ciContext = CIContext(options: [.useSoftwareRenderer: false])
-    // 중앙 카드 가이드 프레임 기준 ROI (Vision bottom-left 정규화 좌표, 0°/180° 대칭)
-    private static let portraitGuideROI = CGRect(x: 0.08, y: 0.14, width: 0.84, height: 0.72)
-
     static func rotated180(_ orientation: CGImagePropertyOrientation) -> CGImagePropertyOrientation {
         switch orientation {
         case .up: return .down
@@ -901,82 +1022,15 @@ private enum VisionTextRecognizer {
         }
     }
 
-    static func rectifyCardImage(from orientedImage: CIImage, roi: CGRect?) -> CGImage? {
-        let extent = orientedImage.extent
-        guard extent.width >= 160, extent.height >= 160 else { return nil }
-
-        let rectRequest = VNDetectRectanglesRequest()
-        rectRequest.minimumAspectRatio = 0.45
-        rectRequest.maximumAspectRatio = 0.88
-        rectRequest.minimumSize = 0.16
-        rectRequest.maximumObservations = 1
-        rectRequest.minimumConfidence = 0.55
-        rectRequest.quadratureTolerance = 38.0
-        if let roi {
-            rectRequest.regionOfInterest = roi
-        }
-
-        let handler = VNImageRequestHandler(ciImage: orientedImage, orientation: .up, options: [:])
-        do {
-            try handler.perform([rectRequest])
-        } catch {
-            return nil
-        }
-
-        guard let obs = rectRequest.results?.first else { return nil }
-
-        // 정규화 좌표를 CIImage 픽셀 좌표로 변환 후 상단/하단·좌/우 정렬하여 뒤틀림 방지
-        let rawPoints: [CGPoint] = [obs.topLeft, obs.topRight, obs.bottomRight, obs.bottomLeft].map { pt in
-            CGPoint(
-                x: extent.origin.x + pt.x * extent.width,
-                y: extent.origin.y + pt.y * extent.height
-            )
-        }
-        let sortedByY = rawPoints.sorted { $0.y > $1.y }
-        let topPair = sortedByY.prefix(2).sorted { $0.x < $1.x }
-        let bottomPair = sortedByY.suffix(2).sorted { $0.x < $1.x }
-        guard topPair.count == 2, bottomPair.count == 2 else { return nil }
-
-        let tl = topPair[0]
-        let tr = topPair[1]
-        let bl = bottomPair[0]
-        let br = bottomPair[1]
-
-        guard let perspective = CIFilter(name: "CIPerspectiveCorrection") else { return nil }
-        perspective.setValue(orientedImage, forKey: kCIInputImageKey)
-        perspective.setValue(CIVector(cgPoint: tl), forKey: "inputTopLeft")
-        perspective.setValue(CIVector(cgPoint: tr), forKey: "inputTopRight")
-        perspective.setValue(CIVector(cgPoint: br), forKey: "inputBottomRight")
-        perspective.setValue(CIVector(cgPoint: bl), forKey: "inputBottomLeft")
-
-        guard var corrected = perspective.outputImage else { return nil }
-        guard corrected.extent.width >= 120, corrected.extent.height >= 160 else { return nil }
-
-        // 슬리브/호일 빛 반사 환경에서 글자 대비 보강
-        if let contrast = CIFilter(name: "CIColorControls") {
-            contrast.setValue(corrected, forKey: kCIInputImageKey)
-            contrast.setValue(1.12, forKey: kCIInputContrastKey)
-            if let enhanced = contrast.outputImage {
-                corrected = enhanced
-            }
-        }
-
-        return ciContext.createCGImage(corrected, from: corrected.extent)
-    }
-
     static func recognizeText(
         cgImage: CGImage,
         useLanguageCorrection: Bool,
-        orientation: CGImagePropertyOrientation = .up,
-        regionOfInterest: CGRect? = nil
+        orientation: CGImagePropertyOrientation = .up
     ) -> String {
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
         request.usesLanguageCorrection = useLanguageCorrection
         request.recognitionLanguages = ["ja-JP", "en-US"]
-        if let roi = regionOfInterest {
-            request.regionOfInterest = roi
-        }
         let handler = VNImageRequestHandler(cgImage: cgImage, orientation: orientation, options: [:])
         do {
             try handler.perform([request])
@@ -989,68 +1043,47 @@ private enum VisionTextRecognizer {
             .joined(separator: "\n")
     }
 
-    static func recognizeText(pixelBuffer: CVPixelBuffer, upsideDown: Bool) -> (text: String, rectified: Bool) {
-        let orientation: CGImagePropertyOrientation = upsideDown ? .left : .right
-
-        // 1) 기울어진 카드 사각형이 감지되면 원근 보정(정면 펴기) 후 OCR 수행
-        let orientedCI = CIImage(cvPixelBuffer: pixelBuffer).oriented(orientation)
-        if let rectifiedImage = rectifyCardImage(from: orientedCI, roi: portraitGuideROI) {
-            let rectifiedText = recognizeText(
-                cgImage: rectifiedImage,
-                useLanguageCorrection: false,
-                orientation: .up
-            )
-            if !rectifiedText.isEmpty {
-                return (rectifiedText, true)
-            }
-        }
-
-        // 2) 사각형 미감지 시 중앙 카드 가이드 ROI 영역만 크롭해 OCR 수행 (주변 카드 간섭 차단)
+    static func recognizeText(pixelBuffer: CVPixelBuffer, upsideDown: Bool) -> String {
         let request = VNRecognizeTextRequest()
         // Apple Vision의 .fast 모드는 라틴 문자만 지원하므로 일본어(ja-JP)·영어(en-US) 실시간 인식에 .accurate 사용
         request.recognitionLevel = .accurate
         request.usesLanguageCorrection = false
         request.recognitionLanguages = ["ja-JP", "en-US"]
-        request.regionOfInterest = portraitGuideROI
+        let orientation: CGImagePropertyOrientation = upsideDown ? .left : .right
         let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: orientation, options: [:])
         do {
             try handler.perform([request])
         } catch {
-            return ("", false)
+            return ""
         }
         let observations = request.results ?? []
-        let text = observations
+        return observations
             .compactMap { $0.topCandidates(1).first?.string }
             .joined(separator: "\n")
-        return (text, false)
     }
 }
 
-// MARK: - 실시간 카메라 컨트롤러 (초점/노출 조정 + 0°/180° 상대 카드 지원)
+// MARK: - 실시간 카메라 컨트롤러 (초점/노출 조정 지원)
 
 private final class CardCameraController: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     let session = AVCaptureSession()
     @Published var cameraAvailable = false
     @Published var permissionDenied = false
     @Published var torchEnabled = false
-    @Published var opponentMode = false
 
-    var onFrameResult: ((String, Bool, Bool) -> Void)?
+    var onFrameText: ((String, Bool) -> Void)?
     private let sessionQueue = DispatchQueue(label: "com.smalltyrant.hocgh.ocr.camera")
     private let analysisQueue = DispatchQueue(label: "com.smalltyrant.hocgh.ocr.vision", qos: .userInitiated)
     private var lastAnalysisTime: CFTimeInterval = 0
     private var isAnalyzing = false
     private var isConfigured = false
-    private var analysisOpponentMode = false
-    private var autoFlipToggle = false
+    private var frameCounter: Int = 0
+    private var stickyUpsideDownFrames: Int = 0
     private var videoDevice: AVCaptureDevice?
 
-    func toggleOpponentMode() {
-        let next = !opponentMode
-        opponentMode = next
+    func markUpsideDownCandidateHit() {
         analysisQueue.async { [weak self] in
-            self?.analysisOpponentMode = next
-            self?.autoFlipToggle = false
+            self?.stickyUpsideDownFrames = 3
         }
     }
 
@@ -1211,24 +1244,25 @@ private final class CardCameraController: NSObject, ObservableObject, AVCaptureV
         from connection: AVCaptureConnection
     ) {
         let now = CACurrentMediaTime()
-        guard !isAnalyzing, now - lastAnalysisTime >= 0.22 else { return }
+        guard !isAnalyzing, now - lastAnalysisTime >= 0.15 else { return }
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
 
         isAnalyzing = true
         lastAnalysisTime = now
         let upsideDown: Bool
-        if analysisOpponentMode {
+        if stickyUpsideDownFrames > 0 {
+            stickyUpsideDownFrames -= 1
             upsideDown = true
         } else {
-            upsideDown = autoFlipToggle
-            autoFlipToggle.toggle()
+            frameCounter += 1
+            upsideDown = (frameCounter % 4) == 0
         }
-        let outcome = VisionTextRecognizer.recognizeText(pixelBuffer: pixelBuffer, upsideDown: upsideDown)
+        let text = VisionTextRecognizer.recognizeText(pixelBuffer: pixelBuffer, upsideDown: upsideDown)
         isAnalyzing = false
 
-        if !outcome.text.isEmpty {
+        if !text.isEmpty {
             DispatchQueue.main.async { [weak self] in
-                self?.onFrameResult?(outcome.text, upsideDown, outcome.rectified)
+                self?.onFrameText?(text, upsideDown)
             }
         }
     }
@@ -1286,17 +1320,10 @@ struct CardOcrScannerSheet: View {
     let onSearchQueryRecognized: (String) -> Void
     let onDismiss: () -> Void
 
-    private struct BufferedOcrFrame {
-        let uptime: TimeInterval
-        let text: String
-    }
-
     @StateObject private var camera = CardCameraController()
     @State private var selectedPhotoItem: PhotosPickerItem?
-    @State private var statusText = "내 카드·상대 카드(180°) 자동 인식 · 각도 보정 지원"
+    @State private var statusText = "일본어 카드명·스킬명 또는 영문 카드번호를 비추면 바로 검색으로 이동합니다"
     @State private var liveCandidates: [OcrScoredCandidate] = []
-    @State private var uprightFrames: [BufferedOcrFrame] = []
-    @State private var invertedFrames: [BufferedOcrFrame] = []
     @State private var streakPrintId: Int64 = -1
     @State private var streakCount: Int = 0
     @State private var sharedNameStreakKey: String = ""
@@ -1305,52 +1332,6 @@ struct CardOcrScannerSheet: View {
     @State private var focusClearTask: Task<Void, Never>?
     @State private var isProcessing = false
     @State private var didMatch = false
-
-    private func resetRecognitionBuffers() {
-        uprightFrames.removeAll()
-        invertedFrames.removeAll()
-        streakPrintId = -1
-        streakCount = 0
-        sharedNameStreakKey = ""
-        sharedNameStreakCount = 0
-    }
-
-    private func appendAndMergeFrames(rawText: String, upsideDown: Bool) -> (merged: String, count: Int) {
-        let now = ProcessInfo.processInfo.systemUptime
-        let window: TimeInterval = 1.4
-        var buffer = upsideDown ? invertedFrames : uprightFrames
-        buffer.removeAll { now - $0.uptime > window }
-        buffer.append(BufferedOcrFrame(uptime: now, text: rawText))
-        if buffer.count > 4 {
-            buffer.removeFirst(buffer.count - 4)
-        }
-        if upsideDown {
-            invertedFrames = buffer
-        } else {
-            uprightFrames = buffer
-        }
-
-        var seenLines = Set<String>()
-        var lines: [String] = []
-        for frame in buffer {
-            for rawLine in frame.text.components(separatedBy: .newlines) {
-                let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-                if trimmed.isEmpty { continue }
-                if seenLines.insert(trimmed).inserted {
-                    lines.append(trimmed)
-                }
-            }
-        }
-        return (lines.joined(separator: "\n"), buffer.count)
-    }
-
-    private func pickStrongerMatch(_ a: OcrMatchResult, _ b: OcrMatchResult) -> OcrMatchResult {
-        if a.autoMatched != nil { return a }
-        if b.autoMatched != nil { return b }
-        let aScore = a.candidates.first?.score ?? -1
-        let bScore = b.candidates.first?.score ?? -1
-        return bScore > aScore ? b : a
-    }
 
     var body: some View {
         ZStack {
@@ -1362,7 +1343,6 @@ struct CardOcrScannerSheet: View {
                     onTapDevicePoint: { devicePt, viewPt in
                         camera.focus(at: devicePt)
                         showFocusRing(at: viewPt)
-                        resetRecognitionBuffers()
                     }
                 )
                 .ignoresSafeArea()
@@ -1377,7 +1357,7 @@ struct CardOcrScannerSheet: View {
                 }
             }
 
-            // 전체 오버레이: 상단 바 -> 가변 높이 카드 프레임 -> 후보/상태 -> 하단 2버튼(좌: 사진 불러오기 / 우: 초점 조절) + 하단 마진
+            // 전체 오버레이 (이전 깔끔한 디자인 복원)
             VStack(spacing: 10) {
                 // 1. 상단 컨트롤 바
                 HStack {
@@ -1394,32 +1374,6 @@ struct CardOcrScannerSheet: View {
                     Spacer()
 
                     if camera.cameraAvailable {
-                        Button {
-                            camera.toggleOpponentMode()
-                            resetRecognitionBuffers()
-                            statusText = camera.opponentMode
-                                ? "상대 카드(180°) 고정 모드 · 카드를 프레임에 맞춰주세요"
-                                : "자동(0°/180°) 모드 · 내 카드와 상대 카드 모두 인식합니다"
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "arrow.up.arrow.down")
-                                    .font(.caption.weight(.bold))
-                                Text(camera.opponentMode ? "180°" : "자동")
-                                    .font(.caption2.weight(.bold))
-                            }
-                            .foregroundColor(camera.opponentMode ? .cyan : .white)
-                            .padding(.horizontal, 10)
-                            .frame(height: 40)
-                            .background {
-                                if camera.opponentMode {
-                                    focusGlassCapsule
-                                } else {
-                                    scannerGlassCapsule
-                                }
-                            }
-                        }
-                        .accessibilityLabel(camera.opponentMode ? "상대 카드 180도 모드 해제" : "상대 카드 180도 모드 켜기")
-
                         Button {
                             camera.toggleTorch()
                         } label: {
@@ -1440,7 +1394,7 @@ struct CardOcrScannerSheet: View {
                 }
                 .padding(.top, 8)
 
-                // 2. 가변 높이 카드 가이드 프레임 영역
+                // 2. 가변 높이 카드 가이드 프레임 영역 (영역 구분선·라벨 없는 이전 깔끔한 프레임)
                 ZStack {
                     if camera.cameraAvailable {
                         RoundedRectangle(cornerRadius: 22, style: .continuous)
@@ -1455,7 +1409,7 @@ struct CardOcrScannerSheet: View {
                             .aspectRatio(63.0 / 88.0, contentMode: .fit)
                             .padding(.horizontal, 26)
                             .overlay(alignment: .bottom) {
-                                Text("가이드 안 카드를 비추세요 · 180° 상대 카드/각도 보정 자동 지원")
+                                Text("일본어 카드명·스킬명·카드번호 자동 인식 (화면 탭 초점)")
                                     .font(.caption2.weight(.semibold))
                                     .foregroundColor(.white)
                                     .multilineTextAlignment(.center)
@@ -1553,7 +1507,6 @@ struct CardOcrScannerSheet: View {
                     if camera.cameraAvailable {
                         Button {
                             camera.focus(at: CGPoint(x: 0.5, y: 0.5))
-                            resetRecognitionBuffers()
                             statusText = "초점을 맞췄습니다 · 카드를 프레임에 맞춰주세요"
                         } label: {
                             HStack(spacing: 7) {
@@ -1578,21 +1531,11 @@ struct CardOcrScannerSheet: View {
             .padding(.horizontal, 16)
         }
         .onAppear {
-            camera.onFrameResult = { rawText, upsideDown, rectified in
+            camera.onFrameText = { rawText, upsideDown in
                 guard !didMatch, !isProcessing else { return }
                 Task {
-                    let singleResult = await onMatchOcrText(rawText, false)
+                    let result = await onMatchOcrText(rawText, false)
                     guard !didMatch else { return }
-
-                    var result = singleResult
-                    if result.autoMatched == nil {
-                        let merged = appendAndMergeFrames(rawText: rawText, upsideDown: upsideDown)
-                        if merged.count >= 2 {
-                            let mergedResult = await onMatchOcrText(merged.merged, false)
-                            guard !didMatch else { return }
-                            result = pickStrongerMatch(singleResult, mergedResult)
-                        }
-                    }
 
                     if let auto = result.autoMatched {
                         didMatch = true
@@ -1602,11 +1545,14 @@ struct CardOcrScannerSheet: View {
                     }
 
                     if !result.candidates.isEmpty {
+                        if upsideDown {
+                            camera.markUpsideDownCandidateHit()
+                        }
                         liveCandidates = result.candidates
                         let top = result.candidates[0]
                         let second = result.candidates.count > 1 ? result.candidates[1].score : 0
                         let margin = top.score - second
-                        if top.score >= 70 && margin >= 16 {
+                        if top.isAutoLockable && top.score >= 70 && margin >= 16 {
                             sharedNameStreakKey = ""
                             sharedNameStreakCount = 0
                             if streakPrintId == top.row.printId {
@@ -1644,8 +1590,7 @@ struct CardOcrScannerSheet: View {
                             }
                         }
                         let topLabel = !top.row.nameKo.isEmpty ? top.row.nameKo : top.row.nameJa
-                        let modeTag = upsideDown ? " [180°]" : (rectified ? " [보정]" : "")
-                        statusText = "인식 중\(modeTag): \(top.row.cardNumber) \(topLabel)"
+                        statusText = "인식 중: \(top.row.cardNumber) \(topLabel)"
                     }
                 }
             }
@@ -1736,50 +1681,47 @@ struct CardOcrScannerSheet: View {
             let invertedOrientation = VisionTextRecognizer.rotated180(orientation)
 
             // 1) 정방향 원본 인식
-            let rawText0 = await Task.detached(priority: .userInitiated) {
-                VisionTextRecognizer.recognizeText(cgImage: cgImage, useLanguageCorrection: true, orientation: orientation)
+            let raw0 = await Task.detached(priority: .userInitiated) {
+                VisionTextRecognizer.recognizeText(
+                    cgImage: cgImage,
+                    useLanguageCorrection: true,
+                    orientation: orientation
+                )
             }.value
-            var bestResult = await onMatchOcrText(rawText0, true)
+            var result = await onMatchOcrText(raw0, true)
 
-            // 2) 미확정 시 기울어진 카드 원근 보정(0°) 및 상대 카드(180°) 재시도
-            if bestResult.autoMatched == nil {
-                let extraTexts = await Task.detached(priority: .userInitiated) { () -> [String] in
-                    var out: [String] = []
-                    let oriented0 = CIImage(cgImage: cgImage).oriented(orientation)
-                    if let rect0 = VisionTextRecognizer.rectifyCardImage(from: oriented0, roi: nil) {
-                        let t = VisionTextRecognizer.recognizeText(cgImage: rect0, useLanguageCorrection: true, orientation: .up)
-                        if !t.isEmpty { out.append(t) }
-                    }
-                    let t180 = VisionTextRecognizer.recognizeText(cgImage: cgImage, useLanguageCorrection: true, orientation: invertedOrientation)
-                    if !t180.isEmpty { out.append(t180) }
-                    let oriented180 = CIImage(cgImage: cgImage).oriented(invertedOrientation)
-                    if let rect180 = VisionTextRecognizer.rectifyCardImage(from: oriented180, roi: nil) {
-                        let t = VisionTextRecognizer.recognizeText(cgImage: rect180, useLanguageCorrection: true, orientation: .up)
-                        if !t.isEmpty { out.append(t) }
-                    }
-                    return out
+            // 2) 미매칭 시 거꾸로 찍힌 상대 카드(180°) 1회 폴백
+            if result.autoMatched == nil && result.candidates.isEmpty {
+                let raw180 = await Task.detached(priority: .userInitiated) {
+                    VisionTextRecognizer.recognizeText(
+                        cgImage: cgImage,
+                        useLanguageCorrection: true,
+                        orientation: invertedOrientation
+                    )
                 }.value
-
-                for extra in extraTexts {
-                    let res = await onMatchOcrText(extra, true)
-                    bestResult = pickStrongerMatch(bestResult, res)
-                    if bestResult.autoMatched != nil { break }
+                if !raw180.isEmpty {
+                    result = await onMatchOcrText(raw180, true)
                 }
             }
 
-            let result = bestResult
             isProcessing = false
             if let matched = result.autoMatched, !didMatch {
                 didMatch = true
                 camera.stop()
                 onCardRecognized(matched)
             } else if !result.candidates.isEmpty, !didMatch {
-                didMatch = true
-                camera.stop()
+                let top = result.candidates[0]
                 if let sharedName = sharedJapaneseName(from: result.candidates), result.candidates.count > 1 {
+                    didMatch = true
+                    camera.stop()
                     onSearchQueryRecognized(sharedName)
+                } else if top.isAutoLockable {
+                    didMatch = true
+                    camera.stop()
+                    onCardRecognized(top.row)
                 } else {
-                    onCardRecognized(result.candidates[0].row)
+                    liveCandidates = result.candidates
+                    statusText = "아래 후보에서 카드를 선택하거나 더 선명한 사진을 선택해 주세요."
                 }
             } else {
                 statusText = "카드를 인식하지 못했습니다. 일본어 카드명이나 카드번호가 선명한 사진을 선택해 주세요."
