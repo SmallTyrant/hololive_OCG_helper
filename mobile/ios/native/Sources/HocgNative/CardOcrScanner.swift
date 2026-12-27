@@ -1041,7 +1041,7 @@ private final class CardCameraController: NSObject, ObservableObject, AVCaptureV
     private var lastAnalysisTime: CFTimeInterval = 0
     private var isAnalyzing = false
     private var isConfigured = false
-    private var _opponentMode = false
+    private var analysisOpponentMode = false
     private var autoFlipToggle = false
     private var videoDevice: AVCaptureDevice?
 
@@ -1049,7 +1049,7 @@ private final class CardCameraController: NSObject, ObservableObject, AVCaptureV
         let next = !opponentMode
         opponentMode = next
         analysisQueue.async { [weak self] in
-            self?._opponentMode = next
+            self?.analysisOpponentMode = next
             self?.autoFlipToggle = false
         }
     }
@@ -1217,7 +1217,7 @@ private final class CardCameraController: NSObject, ObservableObject, AVCaptureV
         isAnalyzing = true
         lastAnalysisTime = now
         let upsideDown: Bool
-        if _opponentMode {
+        if analysisOpponentMode {
             upsideDown = true
         } else {
             upsideDown = autoFlipToggle
@@ -1410,7 +1410,13 @@ struct CardOcrScannerSheet: View {
                             .foregroundColor(camera.opponentMode ? .cyan : .white)
                             .padding(.horizontal, 10)
                             .frame(height: 40)
-                            .background(camera.opponentMode ? focusGlassCapsule : scannerGlassCapsule)
+                            .background {
+                                if camera.opponentMode {
+                                    focusGlassCapsule
+                                } else {
+                                    scannerGlassCapsule
+                                }
+                            }
                         }
                         .accessibilityLabel(camera.opponentMode ? "상대 카드 180도 모드 해제" : "상대 카드 180도 모드 켜기")
 
